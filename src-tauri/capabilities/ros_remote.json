@@ -110,6 +110,8 @@
     "allow-clipboard-write-image",
     "allow-ros-native-fetch-bytes",
     "allow-app-version",
+    "allow-check-ros-update",
+    "allow-ros-channel-status",
     "allow-wallpaper-save",
     "allow-wallpaper-url",
     "allow-wallpaper-clear",
