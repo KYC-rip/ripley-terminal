@@ -220,6 +220,7 @@ pub fn run() {
             // Initialize Tor client
             let tor_state = tor::TorState::new();
             app.manage(tor_state);
+            app.manage(commands::linux_net::LinuxNetState::new());
 
             // Background sync pool ("Sync all wallets")
             app.manage(wallet::SyncPool::new());
@@ -583,6 +584,12 @@ pub fn run() {
             commands::tor::get_tor_status,
             commands::tor::tor_circuit,
             commands::tor::restart_tor,
+            // Linux Subsystem isolated Tor NetBackend (Phase A2, ROS windows only)
+            commands::linux_net::linux_net_session_open,
+            commands::linux_net::linux_net_session_close,
+            commands::linux_net::linux_net_connect,
+            commands::linux_net::linux_net_write,
+            commands::linux_net::linux_net_close,
             // VPN (unprivileged client of the root-owned broker)
             commands::vpn::vpn_status,
             commands::vpn::vpn_probe_endpoints,
@@ -638,6 +645,9 @@ pub fn run() {
     app.run(|app, event| {
         // Quit with a Local AI model loaded used to end in SIGABRT (see NativeLocalAiState::shutdown).
         if let tauri::RunEvent::Exit = event {
+            if let Some(net) = app.try_state::<commands::linux_net::LinuxNetState>() {
+                tauri::async_runtime::block_on(net.shutdown());
+            }
             if let Some(state) = app.try_state::<commands::local_ai::NativeLocalAiState>() {
                 let _unloaded = state.shutdown(std::time::Duration::from_secs(2));
                 // Still generating after 2 s: skip ALL remaining process cleanup (atexit handlers, C++ static
@@ -729,7 +739,18 @@ mod ipc_manifest_tests {
     /// RipleyOS-only surface (platform/native.ts): both ROS windows, never the classic one.
     #[test]
     fn ros_only_commands_are_granted_to_both_ros_windows() {
-        let ros_only = ["allow-ros-native-fetch-bytes", "allow-app-version", "allow-wallpaper-save", "allow-wallpaper-url", "allow-wallpaper-clear"];
+        let ros_only = [
+            "allow-ros-native-fetch-bytes",
+            "allow-app-version",
+            "allow-wallpaper-save",
+            "allow-wallpaper-url",
+            "allow-wallpaper-clear",
+            "allow-linux-net-session-open",
+            "allow-linux-net-session-close",
+            "allow-linux-net-connect",
+            "allow-linux-net-write",
+            "allow-linux-net-close",
+        ];
         for cap in [include_str!("../capabilities/ros_local.json"), include_str!("../capabilities/ros_remote.json")] {
             for perm in ros_only {
                 assert!(cap.contains(&format!("\"{perm}\"")), "{perm} missing from a RipleyOS capability");

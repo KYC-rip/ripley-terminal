@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-linux-net-session-open"
+description = "Enables the linux_net_session_open command without any pre-configured scope."
+commands.allow = ["linux_net_session_open"]
+
+[[permission]]
+identifier = "deny-linux-net-session-open"
+description = "Denies the linux_net_session_open command without any pre-configured scope."
+commands.deny = ["linux_net_session_open"]

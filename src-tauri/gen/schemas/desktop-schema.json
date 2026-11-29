@@ -2667,6 +2667,36 @@
           "markdownDescription": "Enables the inspect_seed command without any pre-configured scope."
         },
         {
+          "description": "Enables the linux_net_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-close",
+          "markdownDescription": "Enables the linux_net_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_connect command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-connect",
+          "markdownDescription": "Enables the linux_net_connect command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_session_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-session-close",
+          "markdownDescription": "Enables the linux_net_session_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_session_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-session-open",
+          "markdownDescription": "Enables the linux_net_session_open command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-write",
+          "markdownDescription": "Enables the linux_net_write command without any pre-configured scope."
+        },
+        {
           "description": "Enables the local_ai_clear_all command without any pre-configured scope.",
           "type": "string",
           "const": "allow-local-ai-clear-all",
@@ -3697,6 +3727,36 @@
           "type": "string",
           "const": "deny-inspect-seed",
           "markdownDescription": "Denies the inspect_seed command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-close",
+          "markdownDescription": "Denies the linux_net_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_connect command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-connect",
+          "markdownDescription": "Denies the linux_net_connect command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_session_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-session-close",
+          "markdownDescription": "Denies the linux_net_session_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_session_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-session-open",
+          "markdownDescription": "Denies the linux_net_session_open command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-write",
+          "markdownDescription": "Denies the linux_net_write command without any pre-configured scope."
         },
         {
           "description": "Denies the local_ai_clear_all command without any pre-configured scope.",

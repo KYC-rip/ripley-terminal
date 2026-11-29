@@ -121,6 +121,12 @@ const APP_COMMANDS: &[&str] = &[
     "get_tor_status",
     "tor_circuit",
     "restart_tor",
+    // Linux Subsystem isolated Tor NetBackend (Phase A2, ROS windows only)
+    "linux_net_session_open",
+    "linux_net_session_close",
+    "linux_net_connect",
+    "linux_net_write",
+    "linux_net_close",
     // VPN (unprivileged client of the root-owned broker)
     "vpn_status",
     "vpn_probe_endpoints",
