@@ -207,6 +207,7 @@ async fn socks_http(
         .uri(path)
         .header(hyper::header::HOST, host)
         .header(hyper::header::CONTENT_LENGTH, content_length)
+        .header(hyper::header::CONNECTION, "close")
         .body(Full::new(Bytes::from(body)))
         .map_err(|e| format!("Failed to build request: {e}"))?;
 
@@ -243,6 +244,7 @@ pub async fn tor_http(
         .uri(path)
         .header(hyper::header::HOST, host)
         .header(hyper::header::CONTENT_LENGTH, content_length)
+        .header(hyper::header::CONNECTION, "close")
         .body(Full::new(Bytes::from(body)))
         .map_err(|e| format!("Failed to build request: {e}"))?;
 

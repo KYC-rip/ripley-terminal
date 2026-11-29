@@ -262,6 +262,33 @@ fn validate_agent_web_url(raw: &str) -> Result<tauri::Url, String> {
     Ok(url)
 }
 
+/// Normalize a custom proxy address for `reqwest::Proxy::all`: bare `host:port` and
+/// `socks5://host:port` become `socks5h://host:port` so DNS (including `.onion`) always
+/// resolves remotely at the proxy without leaking locally.
+pub(crate) fn normalize_socks5h_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("socks5h://{trimmed}")
+    }
+}
+
+/// Resolve the effective transport route for a URL given the user's configured routing mode.
+/// In `custom` mode (Whonix / external SOCKS5h), EVERY target — including `.onion` — goes
+/// through the external SOCKS5h proxy, never embedded arti (avoids Tor-over-Tor).
+pub(crate) fn resolve_fetch_route<'a>(mode: &'a str, target_url: &str) -> &'a str {
+    if mode == "custom" {
+        "custom"
+    } else if is_onion(target_url) {
+        "tor"
+    } else {
+        mode
+    }
+}
+
 async fn agent_web_client(
     url: &tauri::Url,
     proxy: Option<&str>,
@@ -279,7 +306,8 @@ async fn agent_web_client(
             env!("CARGO_PKG_VERSION")
         ));
     if let Some(proxy) = proxy {
-        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| e.to_string())?);
+        let normalized = normalize_socks5h_proxy(proxy);
+        builder = builder.proxy(reqwest::Proxy::all(&normalized).map_err(|e| e.to_string())?);
     } else if host.parse::<IpAddr>().is_err() {
         let uri = url
             .as_str()
@@ -382,7 +410,7 @@ async fn agent_web_read_reqwest(
 pub async fn agent_web_read(app: AppHandle, url: String) -> Result<AgentWebReadResponse, String> {
     let parsed = validate_agent_web_url(&url)?;
     let mode = crate::wallet::scanner::read_routing_mode(&app);
-    if mode == "tor" || is_onion(parsed.as_str()) {
+    if mode == "tor" || (mode != "custom" && is_onion(parsed.as_str())) {
         let bytes = proxied_get_bytes(
             &app,
             parsed.as_str(),
@@ -440,14 +468,10 @@ pub async fn proxied_get_bytes(
         url.to_string()
     };
 
-    // A .onion is only reachable over Tor — force it through Tor regardless of the
-    // configured mode, and REFUSE (never fall back to clearnet) if Tor isn't up, so
-    // an onion target can never leak to the system resolver / a direct connection.
-    let route = if is_onion(&target) {
-        "tor"
-    } else {
-        mode.as_str()
-    };
+    // A .onion is only reachable over Tor — force it through Tor when not in custom
+    // SOCKS5h mode (in custom/Whonix mode the external SOCKS5h proxy resolves .onion
+    // remotely; forcing embedded arti would fail with Tor-over-Tor).
+    let route = resolve_fetch_route(&mode, &target);
     // The cap is enforced DURING body collection on every route (Limited for Tor/SOCKS,
     // a chunk loop for clearnet), so an oversized/hostile response is aborted mid-stream
     // rather than fully buffered first.
@@ -542,14 +566,9 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
         req.url.clone()
     };
 
-    // A .onion is only reachable over Tor — force it through Tor regardless of the
-    // routing mode (so first-party api.kyc.rip → onion, and any explicit .onion, stay
-    // on Tor even in clearnet mode; general clearnet traffic still goes direct).
-    let route = if is_onion(&target) {
-        "tor"
-    } else {
-        mode.as_str()
-    };
+    // A .onion is only reachable over Tor — in clearnet/tor mode route via embedded
+    // arti, while in custom mode route via the user's SOCKS5h proxy (no Tor-over-Tor).
+    let route = resolve_fetch_route(&mode, &target);
     let outcome: Result<(u16, Vec<u8>), String> = match route {
         "tor" => match app.state::<crate::tor::TorState>().get_client().await {
             Some(tor) => {
@@ -582,8 +601,9 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
             if proxy.trim().is_empty() {
                 Err("Custom routing selected but no proxy address is set".into())
             } else {
-                // reqwest's `socks` feature routes any method through the SOCKS5 proxy.
-                match reqwest::Proxy::all(&proxy) {
+                // Normalize bare host:port → socks5h://host:port so .onion & DNS resolve remotely.
+                let normalized = normalize_socks5h_proxy(&proxy);
+                match reqwest::Proxy::all(&normalized) {
                     Ok(px) => {
                         ros_reqwest(
                             reqwest::Client::builder().proxy(px),
@@ -1276,7 +1296,32 @@ fn version_gt(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_onion, resolve_browser_proxy, validate_agent_web_url, version_gt};
+    use super::{
+        is_onion, normalize_socks5h_proxy, resolve_browser_proxy, resolve_fetch_route,
+        validate_agent_web_url, version_gt,
+    };
+
+    #[test]
+    fn custom_socks_mode_routes_onion_through_custom_not_embedded_tor() {
+        // Ticket #8175618389 (Qubes/Whonix): custom SOCKS5h resolves .onion remotely.
+        // Forcing embedded arti would fail with Tor-over-Tor.
+        assert_eq!(
+            resolve_fetch_route("custom", "http://rosriprqvi346zjxaxdxfhntf7l2gdba45ou2skk24waewizo3fttdqd.onion/ota/manifest.json"),
+            "custom"
+        );
+        assert_eq!(resolve_fetch_route("custom", "https://example.com"), "custom");
+        assert_eq!(resolve_fetch_route("clearnet", "http://abcdefghij.onion/api"), "tor");
+        assert_eq!(resolve_fetch_route("clearnet", "https://example.com"), "clearnet");
+        assert_eq!(resolve_fetch_route("tor", "https://example.com"), "tor");
+    }
+
+    #[test]
+    fn normalizes_bare_custom_proxy_to_socks5h() {
+        assert_eq!(normalize_socks5h_proxy("10.152.152.10:9050"), "socks5h://10.152.152.10:9050");
+        assert_eq!(normalize_socks5h_proxy("socks5://10.152.152.10:9050"), "socks5h://10.152.152.10:9050");
+        assert_eq!(normalize_socks5h_proxy("socks5h://10.152.152.10:9050"), "socks5h://10.152.152.10:9050");
+        assert_eq!(normalize_socks5h_proxy("http://127.0.0.1:8118"), "http://127.0.0.1:8118");
+    }
 
     #[test]
     fn detects_onion_case_insensitively() {

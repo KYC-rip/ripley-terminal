@@ -16,11 +16,15 @@ pub fn is_rate_limited(err: &str) -> bool {
     err.contains(RATE_LIMITED)
 }
 
-/// Fast-sync streams for a fresh node: 4, or 3 on mnr.network (its Pro tokens allow 3
-/// concurrent .bin streams; Free 1 — the controller walks down to it on the first 429).
+/// Fast-sync streams for a fresh node: 4 on clearnet, 3 on mnr.network (Pro cap),
+/// and 2 on `.onion` nodes (where 4 simultaneous `get_blocks.bin` streams overwhelm
+/// a single Tor/Whonix circuit — ticket #8175618389).
 pub fn initial_streams(url: &str) -> usize {
-    if host_of(url) == "rpc.mnr.network" {
+    let host = host_of(url);
+    if host == "rpc.mnr.network" {
         3
+    } else if host.ends_with(".onion") {
+        2
     } else {
         4
     }
@@ -81,6 +85,16 @@ impl NodeHealth {
         self.clean = 0;
         self.fails = self.fails.saturating_add(1);
         backoff_secs(self.fails)
+    }
+
+    /// A fetch timed out (circuit/node saturated): halve concurrent streams down to 1
+    /// so we immediately stop hammering a slow or `.onion` node with parallel transfers
+    /// (ticket #8175618389), and return `(wait_secs, new_streams)`.
+    pub fn timeout_backoff(&mut self) -> (u64, usize) {
+        self.streams = (self.streams / 2).max(1);
+        self.clean = 0;
+        self.fails = self.fails.saturating_add(1);
+        (backoff_secs(self.fails), self.streams)
     }
 }
 
@@ -266,5 +280,16 @@ mod tests {
     fn rate_limit_marker() {
         assert!(is_rate_limited("InterfaceError(\"RATE_LIMITED: node returned HTTP 429\")"));
         assert!(!is_rate_limited("InterfaceError(\"returned HTTP 502 Bad Gateway\")"));
+    }
+
+    #[test]
+    fn onion_nodes_start_at_two_streams_and_timeout_halves_to_one() {
+        assert_eq!(initial_streams("http://example1234567890.onion:18089"), 2);
+        let mut h = NodeHealth::new(initial_streams("http://example1234567890.onion:18089"));
+        assert_eq!(h.streams, 2);
+        let (wait1, s1) = h.timeout_backoff();
+        assert_eq!((wait1, s1), (0, 1));
+        let (wait2, s2) = h.timeout_backoff();
+        assert_eq!((wait2, s2), (15, 1));
     }
 }

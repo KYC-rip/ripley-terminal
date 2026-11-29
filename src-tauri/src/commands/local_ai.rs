@@ -238,7 +238,8 @@ async fn download_client(app: &AppHandle, allow_clearnet: bool) -> Result<reqwes
             if proxy.trim().is_empty() {
                 return Err("Custom routing is selected but no proxy is configured.".into());
             }
-            builder = builder.proxy(reqwest::Proxy::all(&proxy).map_err(|e| e.to_string())?);
+            let normalized = crate::commands::system::normalize_socks5h_proxy(&proxy);
+            builder = builder.proxy(reqwest::Proxy::all(&normalized).map_err(|e| e.to_string())?);
         }
         _ => {}
     }

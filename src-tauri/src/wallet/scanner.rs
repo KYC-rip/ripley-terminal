@@ -542,11 +542,17 @@ pub(crate) async fn ensure_tor(app: &AppHandle) -> Option<TorClient<PreferredRun
             tor_state.get_client().await
         }
         Err(e) => {
+            let mode = read_routing_mode(app);
+            let suffix = if mode == "tor" {
+                " Sync paused — check your connection or switch to clearnet."
+            } else {
+                " (Embedded Tor unavailable; clearnet/custom routing continues.)"
+            };
             emit_log(
                 app,
                 "Tor",
                 "error",
-                &format!("❌ Tor bootstrap failed: {}. Sync paused — check your connection or switch to clearnet.", e),
+                &format!("❌ Tor bootstrap failed: {}.{}", e, suffix),
             );
             None
         }
@@ -678,51 +684,64 @@ async fn run_outer<C: DaemonConnector>(app_clone: AppHandle, generation: u64, co
 const RINGCT_FORK_HEIGHT: u64 = 1_220_516;
 
 /// Validated per-block fetch of a contiguous range, pipelined round-robin across
-/// the connection pool (buffered = pool size). This is the trustless default path
-/// and the fast-sync fallback.
-async fn parallel_per_block<T>(
+/// the connection pool with a hard `FETCH_DEADLINE`. Preserves any contiguous prefix
+/// of blocks that completed before a timeout or mid-batch error so slow Tor/Whonix
+/// routes never discard blocks that already arrived (ticket #8175618389).
+async fn parallel_per_block_deadline<T>(
     pool: &[MoneroDaemon<T>],
     range: RangeInclusive<usize>,
-) -> Result<Vec<ScannableBlock>, InterfaceError>
+) -> Result<(Vec<ScannableBlock>, Option<String>), String>
 where
     T: HttpTransport + Clone + Send + Sync + 'static,
 {
     use futures::stream::StreamExt;
     let pool_n = pool.len().max(1);
-    futures::stream::iter(range.enumerate())
+    // Even on a single custom node, pipeline 2 blocks in flight so each block's 4 RPC
+    // round-trips overlap instead of stalling strictly serially across 80 round-trips.
+    let concurrency = pool_n.max(2);
+    let mut stream = futures::stream::iter(range.enumerate())
         .map(|(i, n)| {
-            let d = &pool[i % pool_n];
-            async move { ProvidesScannableBlocks::scannable_block_by_number(d, n).await }
+            let d = pool[i % pool_n].clone();
+            async move { ProvidesScannableBlocks::scannable_block_by_number(&d, n).await }
         })
-        .buffered(pool_n)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect()
+        .buffered(concurrency);
+
+    let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+    let mut blocks = Vec::new();
+    let mut err: Option<String> = None;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(blk))) => blocks.push(blk),
+            Ok(Some(Err(e))) => {
+                err = Some(format!("{e:?}"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                err = Some(format!(
+                    "watchdog: fetch exceeded {}s — node/circuit stalled, recovering",
+                    FETCH_DEADLINE.as_secs()
+                ));
+                break;
+            }
+        }
+    }
+    if blocks.is_empty() {
+        Err(err.unwrap_or_else(|| "empty per-block batch".into()))
+    } else {
+        Ok((blocks, err))
+    }
 }
 
-/// Fast-sync bulk fetch, parallelized. Splits `range` into consecutive sub-ranges
-/// of up to `sub_size` blocks and fetches them CONCURRENTLY (`streams` in flight)
-/// against the SAME trusted node, reassembled in order. Over Tor the bottleneck is
-/// circuit latency, not bandwidth, so overlapping fetches multiplies throughput
-/// while the scanner stays idle far less. `buffered` yields results in input
-/// (height) order, so the concatenated stream is contiguous from `range.start()` —
-/// the downstream scan loop (`block_height = scan_height + i`) is unchanged.
-///
-/// One trusted node × K circuits (rather than K different nodes): in fast-sync we
-/// already trust this node, so a single node keeps the trust model identical and
-/// avoids any cross-node tip/reorg mismatch in the reassembled stream. arti reuses
-/// circuits internally, so concurrent calls on clones spread across Tor streams.
-/// Returns the contiguous run of sub-ranges that arrived, from the start, plus the
-/// first failure (fetch_health::ok_prefix) — so a node that turns down one stream
-/// (HTTP 429) doesn't cost the ones it served. Only an empty prefix is an error →
-/// the caller's shrink/narrow-and-retry / per-block fallback handles it.
-async fn bulk_parallel<T>(
+/// Fast-sync bulk fetch, parallelized with a hard `FETCH_DEADLINE`. Preserves any
+/// contiguous sub-range prefix that completed before a later stream timed out or
+/// failed (ticket #8175618389).
+async fn bulk_parallel_deadline<T>(
     daemon: &MoneroDaemon<T>,
     range: RangeInclusive<usize>,
     sub_size: usize,
     streams: usize,
-) -> Result<(Vec<ScannableBlock>, Option<InterfaceError>), InterfaceError>
+) -> Result<(Vec<ScannableBlock>, Option<String>), String>
 where
     T: HttpTransport + Clone + Send + Sync + 'static,
 {
@@ -736,17 +755,37 @@ where
         subs.push(s..=e);
         s = e + 1;
     }
-    let results: Vec<Result<Vec<ScannableBlock>, InterfaceError>> = futures::stream::iter(subs)
+    let mut stream = futures::stream::iter(subs)
         .map(|sub| {
             let d = daemon.clone();
             async move { d.bulk_scannable_blocks_trusting_node(sub).await }
         })
-        .buffered(streams.max(1))
-        .collect::<Vec<_>>()
-        .await;
-    match super::fetch_health::ok_prefix(results) {
-        (blocks, Some(e)) if blocks.is_empty() => Err(e),
-        (blocks, err) => Ok((blocks, err)),
+        .buffered(streams.max(1));
+
+    let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+    let mut blocks = Vec::new();
+    let mut err: Option<String> = None;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => blocks.extend(chunk),
+            Ok(Some(Err(e))) => {
+                err = Some(format!("{e:?}"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                err = Some(format!(
+                    "watchdog: fetch exceeded {}s — node/circuit stalled, recovering",
+                    FETCH_DEADLINE.as_secs()
+                ));
+                break;
+            }
+        }
+    }
+    if blocks.is_empty() {
+        Err(err.unwrap_or_else(|| "empty bulk batch".into()))
+    } else {
+        Ok((blocks, err))
     }
 }
 
@@ -755,8 +794,10 @@ where
 /// so a normal batch never trips either and a stall still does.
 const PROXIED_BATCH_SECS: f64 = 30.0;
 /// Per-block (validated) batches on a proxied route before throughput is known,
-/// and their floor.
+/// and their floor. Single-node proxied pools (custom `.onion` in Whonix) start
+/// at 5 blocks so 5 × 4 RPCs complete well inside the 75 s watchdog.
 const PROXIED_PER_BLOCK_START: u64 = 20;
+const PROXIED_PER_BLOCK_SINGLE_NODE: u64 = 5;
 const PROXIED_PER_BLOCK_MIN: u64 = 5;
 /// Clearnet per-block fallback slice (it used to take the whole bulk-sized batch).
 const PER_BLOCK_FALLBACK_MAX: u64 = 100;
@@ -912,27 +953,6 @@ fn start_beyond_tip(scan_height: u64, daemon_height: u64) -> bool {
 /// Healthy bulk/per-block batches finish in ~10–50s even over Tor; this only trips
 /// on a genuinely stalled node/circuit.
 const FETCH_DEADLINE: Duration = Duration::from_secs(75);
-
-/// Watchdog wrapper: bound a fetch by FETCH_DEADLINE. Over Tor a dead circuit can
-/// make a request hang with NO transport-level timeout — `buffered()` then waits on
-/// the stuck future forever, the scan loop never returns, and the outer re-race
-/// never fires (a true deadlock, not a slow sync). Converting the hang into an Err
-/// lets the existing retry/shrink/re-race recover, so the app self-heals across
-/// flaky networks instead of freezing. Returns `String` errors so the caller's
-/// recovery is identical whether the cause was an RPC error or a stall.
-async fn with_deadline<F, V>(fut: F) -> Result<V, String>
-where
-    F: Future<Output = Result<V, InterfaceError>>,
-{
-    match tokio::time::timeout(FETCH_DEADLINE, fut).await {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(format!("{:?}", e)),
-        Err(_) => Err(format!(
-            "watchdog: fetch exceeded {}s — node/circuit stalled, recovering",
-            FETCH_DEADLINE.as_secs()
-        )),
-    }
-}
 
 /// Ask the daemon which key images are spent via the `is_key_image_spent` RPC.
 /// Returns the spent_status array (0 = unspent, 1 = spent on-chain, 2 = spent in
@@ -1130,6 +1150,7 @@ async fn scan_loop<C: DaemonConnector>(
     // so the steady state settles at the sustainable size instead of bouncing.
     let mut bulk_ceiling: u64 = MAX_BULK_BATCH;
     let mut bulk_streak: u32 = 0;
+    let mut bulk_disabled_for_node = false;
     const GROW_PROBE_STREAK: u32 = 6;
 
     // One-shot spend-detection diagnostics (filter the console for "KIDIAG"):
@@ -1354,11 +1375,17 @@ async fn scan_loop<C: DaemonConnector>(
             Some(b) => bulk_batch.min((b / bulk_streams as u64).max(min_bulk)),
             None => bulk_batch,
         };
-        let batch_size: u64 = if fast_sync {
-            // K sub-ranges of `sub_size`, fetched concurrently (see bulk_parallel).
+        let use_bulk = fast_sync && !bulk_disabled_for_node;
+        let per_block_default = if proxied && pool.len() == 1 {
+            PROXIED_PER_BLOCK_SINGLE_NODE
+        } else {
+            PROXIED_PER_BLOCK_START
+        };
+        let batch_size: u64 = if use_bulk {
+            // K sub-ranges of `sub_size`, fetched concurrently (see bulk_parallel_deadline).
             (sub_size * bulk_streams as u64).min(gap)
         } else if proxied {
-            budget.unwrap_or(PROXIED_PER_BLOCK_START).clamp(PROXIED_PER_BLOCK_MIN, 100).min(gap.max(1))
+            budget.unwrap_or(per_block_default).clamp(PROXIED_PER_BLOCK_MIN, 100).min(gap.max(1))
         } else if gap > 1_000 {
             100
         } else {
@@ -1423,22 +1450,20 @@ async fn scan_loop<C: DaemonConnector>(
         // Set when only a prefix of a fast-sync batch arrived (fetch_health::partial
         // already recorded it — it isn't a clean batch).
         let mut partial_batch = false;
-        // Fast sync: one bulk get_blocks.bin call for the whole batch (trusting the
-        // node). Normal mode uses the validated per-block path across the pool.
-        let parallel_result = if fast_sync {
-            match with_deadline(bulk_parallel(
+        // Fast sync: bulk get_blocks.bin (trusting the node). Normal mode — or a single
+        // custom node where even 1-stream floor bulk timed out — uses validated per-block.
+        let parallel_result = if use_bulk {
+            match bulk_parallel_deadline(
                 &daemon,
                 range.clone(),
                 sub_size as usize,
                 bulk_streams,
-            ))
+            )
             .await
             {
                 Ok((blocks, Some(e))) => {
                     // Some streams arrived, a later one didn't: scan what's contiguous,
-                    // fetch the rest next round. Progress, but not a clean batch: a 429
-                    // drops a stream, anything else halves the size; neither grows.
-                    let e = format!("{:?}", e);
+                    // fetch the rest next round. Progress, but not a clean batch.
                     let rl = super::fetch_health::is_rate_limited(&e);
                     super::fetch_health::with(&node_url, |h| h.partial(rl));
                     partial_batch = true;
@@ -1452,10 +1477,6 @@ async fn scan_loop<C: DaemonConnector>(
                     Ok(blocks)
                 }
                 Ok((blocks, None)) => {
-                    // Grow the sub-range size after a clean fetch, but never straight
-                    // back into a size that just timed out (see bulk_ceiling). Stay
-                    // at/under the known-good ceiling; only probe above it after a
-                    // streak of clean fetches earns it (then a timeout knocks it back).
                     bulk_streak = bulk_streak.saturating_add(1);
                     let want = (bulk_batch * 2).min(MAX_BULK_BATCH);
                     if want <= bulk_ceiling {
@@ -1468,8 +1489,6 @@ async fn scan_loop<C: DaemonConnector>(
                     Ok(blocks)
                 }
                 Err(e) if super::fetch_health::is_rate_limited(&e) => {
-                    // The node turned down a stream (429): smaller batches won't help —
-                    // fewer streams at once and a growing pause will.
                     let (wait, streams) = super::fetch_health::with(&node_url, |h| (h.failed(true), h.streams));
                     emit_log(&app, "Sync", "warn", &format!("⚡ {} is limiting us ({}) — {} stream(s) at once from now on", node_label, e, streams));
                     if !backoff_wait(&app, &node_label, wait, generation, streams).await {
@@ -1477,28 +1496,28 @@ async fn scan_loop<C: DaemonConnector>(
                     }
                     continue;
                 }
-                Err(e) if sub_size > min_bulk => {
-                    // K concurrent responses of this size overwhelmed the circuit/timeout.
-                    // HALVE and retry bulk (stay on the fast path), and remember the
-                    // halved size as the ceiling so we don't immediately grow back into
-                    // the size that just failed.
+                Err(e) if sub_size > min_bulk || bulk_streams > 1 => {
+                    // Concurrent responses overwhelmed the circuit/node: shrink batch size
+                    // AND halve concurrent streams on timeout down to 1 stream so a slow
+                    // `.onion` or pre-0.18.4.3 node isn't hammered in parallel.
                     bulk_batch = (sub_size / 2).max(min_bulk);
                     bulk_ceiling = bulk_batch;
                     bulk_streak = 0;
-                    emit_log(&app, "Sync", "warn", &format!("⚡ Bulk fetch failed ({:?}) — shrinking to {} blocks per stream ({} per batch) and retrying bulk", e, bulk_batch, bulk_batch * bulk_streams as u64));
+                    let (wait, next_streams) = if is_timeout(&e) {
+                        super::fetch_health::with(&node_url, |h| h.timeout_backoff())
+                    } else {
+                        (super::fetch_health::with(&node_url, |h| h.failed(false)), bulk_streams)
+                    };
+                    emit_log(&app, "Sync", "warn", &format!("⚡ Bulk fetch failed ({:?}) — shrinking to {} blocks × {} stream(s) ({} per batch) and retrying bulk", e, bulk_batch, next_streams, bulk_batch * next_streams as u64));
                     proxied_timeout_pause(&app, proxied, &e).await;
-                    let wait = super::fetch_health::with(&node_url, |h| h.failed(false));
-                    if !backoff_wait(&app, &node_label, wait, generation, bulk_streams).await {
+                    if !backoff_wait(&app, &node_label, wait, generation, next_streams).await {
                         return Ok(());
                     }
                     continue;
                 }
                 Err(e) => {
-                    // Even a floor-sized bulk failed: this node can't serve bulk. Serve
-                    // THIS batch via the validated per-block path so we still progress,
-                    // then re-race to hunt for a node that CAN bulk (resetting the batch
-                    // size) — never grinding the slow path forever.
-                    emit_log(&app, "Sync", "warn", &format!("⚡ Bulk unavailable on {} even at {} blocks ({:?}) — one validated per-block batch, then re-racing", node_label, min_bulk, e));
+                    // Even 1-stream floor bulk failed: this node can't serve bulk within
+                    // the deadline (e.g. monerod < 0.18.4.3 ignoring max_block_count over Tor).
                     if pool.len() == 1 {
                         pool = build_fallback_pool(
                             &app,
@@ -1515,27 +1534,54 @@ async fn scan_loop<C: DaemonConnector>(
                             &format!("🔗 Fallback pool ready: {} nodes", pool.len()),
                         );
                     }
-                    reraise_for_bulk = true;
-                    bulk_batch = start_bulk;
-                    bulk_ceiling = MAX_BULK_BATCH;
-                    bulk_streak = 0;
+                    if pool.len() == 1 {
+                        // Single pinned/custom node: no other node to re-race to, so stay
+                        // on validated per-block rather than looping doomed bulk fetches.
+                        bulk_disabled_for_node = true;
+                        reraise_for_bulk = false;
+                        emit_log(&app, "Sync", "warn", &format!("⚡ Bulk unavailable on {} even at 1 stream × {} blocks ({:?}) — switching to validated per-block sync", node_label, min_bulk, e));
+                    } else {
+                        reraise_for_bulk = true;
+                        bulk_batch = start_bulk;
+                        bulk_ceiling = MAX_BULK_BATCH;
+                        bulk_streak = 0;
+                        emit_log(&app, "Sync", "warn", &format!("⚡ Bulk unavailable on {} even at {} blocks ({:?}) — one validated per-block batch, then re-racing", node_label, min_bulk, e));
+                    }
                     proxied_timeout_pause(&app, proxied, &e).await;
                     paused_this_batch = proxied && is_timeout(&e);
-                    // Per-block costs several round-trips per block; over Tor a whole
-                    // bulk-sized range can't finish under the watchdog, so take a
-                    // per-block-sized slice of it (the rest is the next batch's).
-                    // On clearnet too: 400 one-by-one blocks through a proxy can't
-                    // finish under the 75 s watchdog either (2026-10-23 loop).
-                    let per_block_max = if proxied { PROXIED_PER_BLOCK_START } else { PER_BLOCK_FALLBACK_MAX };
+                    let per_block_max = if proxied && pool.len() == 1 {
+                        PROXIED_PER_BLOCK_SINGLE_NODE
+                    } else if proxied {
+                        PROXIED_PER_BLOCK_START
+                    } else {
+                        PER_BLOCK_FALLBACK_MAX
+                    };
                     batch_end = batch_end.min(scan_height + per_block_max - 1);
                     emit_log(&app, "Sync", "info", &format!("📥 Per-block blocks {}-{} / {}", scan_height, batch_end, daemon_height));
-                    // Time only the per-block fetch, not the failed bulk + pause.
                     fetch_start = std::time::Instant::now();
-                    with_deadline(parallel_per_block(&pool, (scan_height as usize)..=(batch_end as usize))).await
+                    match parallel_per_block_deadline(&pool, (scan_height as usize)..=(batch_end as usize)).await {
+                        Ok((blocks, Some(pe))) => {
+                            partial_batch = true;
+                            batch_end = scan_height + blocks.len() as u64 - 1;
+                            emit_log(&app, "Sync", "warn", &format!("⚡ Kept per-block {}-{}; later block failed ({}) — continuing from {}", scan_height, batch_end, pe, batch_end + 1));
+                            Ok(blocks)
+                        }
+                        Ok((blocks, None)) => Ok(blocks),
+                        Err(pe) => Err(pe),
+                    }
                 }
             }
         } else {
-            with_deadline(parallel_per_block(&pool, range.clone())).await
+            match parallel_per_block_deadline(&pool, range.clone()).await {
+                Ok((blocks, Some(pe))) => {
+                    partial_batch = true;
+                    batch_end = scan_height + blocks.len() as u64 - 1;
+                    emit_log(&app, "Sync", "warn", &format!("⚡ Kept per-block {}-{}; later block failed ({}) — continuing from {}", scan_height, batch_end, pe, batch_end + 1));
+                    Ok(blocks)
+                }
+                Ok((blocks, None)) => Ok(blocks),
+                Err(pe) => Err(pe),
+            }
         };
         match parallel_result {
             Ok(blocks) => {

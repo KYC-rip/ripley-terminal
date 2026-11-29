@@ -251,10 +251,16 @@ pub fn run() {
             // arti's bootstrap is idempotent, so it won't fight the lazy path.
             let tor_boot = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                // Bootstrap Tor at startup regardless of routing mode: .onion domains
-                // (first-party api.kyc.rip and explicit onions) route over Tor even in
-                // clearnet mode, so the client must be ready. This makes Tor AVAILABLE,
-                // not forced — general clearnet traffic still goes direct.
+                // In `custom` SOCKS mode (e.g. Qubes/Whonix), Tor runs OUTSIDE the app and
+                // direct outbound TCP to Tor guards is blocked by design (no Tor-over-Tor).
+                // Never bootstrap embedded arti in `custom` mode — all .onion and clearnet
+                // traffic routes through the configured SOCKS5h proxy instead.
+                if crate::wallet::scanner::read_routing_mode(&tor_boot) == "custom" {
+                    log::info!("[tor] custom SOCKS routing active — skipping embedded arti bootstrap");
+                    return;
+                }
+                // Otherwise (tor/clearnet), bootstrap embedded arti so .onion domains
+                // (first-party api.kyc.rip and explicit onions) work without leaking DNS.
                 let _ = crate::wallet::scanner::ensure_tor(&tor_boot).await;
             });
 
