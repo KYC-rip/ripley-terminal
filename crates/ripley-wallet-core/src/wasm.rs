@@ -21,13 +21,21 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Headers, Request, RequestInit, RequestMode, Response, WorkerGlobalScope};
 use zeroize::Zeroizing;
 
+use crate::chains::{
+    btc_compressed_pubkey_hex, btc_p2wpkh_address_from_secret, evm_address_from_secret,
+    sign_btc_digest_der, sign_btc_legacy_message, sign_evm_digest, sign_evm_message,
+    sign_sol_bytes, sign_sol_message_base58, sol_address_from_secret,
+};
 use crate::crypto::{
     open_cache_blob, open_v2_wrap, random_bytes, seal_cache_blob, seal_v2_wrap,
     seal_v2_wrap_with_key, TicketGate, V2Wrap, AUTH_WINDOW_MS, DEFAULT_KDF_ITER,
 };
 use crate::host::NetworkKind;
 use crate::monero::{CoreSnapshot, MoneroCoreWallet};
+use crate::nostr::{pubkey_hex_from_secret, sign_nostr_event};
 use crate::rpc::{WalletRpcRequest, WalletRpcResponse};
+use crate::seed::{derive_btc_child, derive_nostr_nip06, derive_wallet, mnemonic_to_seed, WalletKind};
+use sha2::{Digest as _, Sha256};
 
 const OUTPUT_DISTRIBUTION_ROUTE: &str = "get_output_distribution.bin";
 
@@ -187,9 +195,22 @@ impl OpenWalletSession {
     }
 }
 
+struct RootVaultSession {
+    seed: Zeroizing<[u8; 64]>,
+}
+
+fn parse_digest32(hex_str: &str) -> Result<[u8; 32], String> {
+    let clean = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
+    let bytes = hex::decode(clean).map_err(|_| "bad digest hex".to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "digest must be exactly 32 bytes".to_string())
+}
+
 #[derive(Default)]
 struct WorkerState {
     sessions: HashMap<String, OpenWalletSession>,
+    vaults: HashMap<String, RootVaultSession>,
     tickets: TicketGate,
 }
 
@@ -591,6 +612,164 @@ async fn handle_request(req: WalletRpcRequest) -> Result<serde_json::Value, Stri
             });
             Ok(json!(true))
         }
+        WalletRpcRequest::OpenRootVault {
+            vault_id,
+            mnemonic,
+            passphrase,
+        } => {
+            let seed = mnemonic_to_seed(&mnemonic, &passphrase)?;
+            let fp = hex::encode(&Sha256::digest(&*seed)[..8]);
+            STATE.with(|s| {
+                s.borrow_mut()
+                    .vaults
+                    .insert(vault_id, RootVaultSession { seed });
+            });
+            Ok(json!({ "fingerprint": fp }))
+        }
+        WalletRpcRequest::CloseRootVault { vault_id } => {
+            STATE.with(|s| {
+                s.borrow_mut().vaults.remove(&vault_id);
+            });
+            Ok(json!(true))
+        }
+        WalletRpcRequest::VaultDeriveEvmAddress { vault_id, index } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let derived = derive_wallet(&*v.seed, WalletKind::Evm, index)?;
+            let address = evm_address_from_secret(&derived.key)?;
+            Ok(json!({ "address": address, "path": derived.path }))
+        }),
+        WalletRpcRequest::VaultDeriveSolAddress { vault_id, index } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let derived = derive_wallet(&*v.seed, WalletKind::Solana, index)?;
+            let address = sol_address_from_secret(&derived.key);
+            Ok(json!({ "address": address, "path": derived.path }))
+        }),
+        WalletRpcRequest::VaultDeriveBtcAddress {
+            vault_id,
+            account,
+            chain,
+            index,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let key = derive_btc_child(&*v.seed, account, chain, index)?;
+            let address = btc_p2wpkh_address_from_secret(&key)?;
+            let pubkey_hex = btc_compressed_pubkey_hex(&key)?;
+            let path = format!("m/84'/0'/{account}'/{chain}/{index}");
+            Ok(json!({ "address": address, "pubkeyHex": pubkey_hex, "path": path }))
+        }),
+        WalletRpcRequest::VaultDeriveNostrPubkey { vault_id, account } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let key = derive_nostr_nip06(&*v.seed, account)?;
+            let pubkey = pubkey_hex_from_secret(&key)?;
+            let path = format!("m/44'/1237'/{account}'/0/0");
+            Ok(json!({ "pubkey": pubkey, "path": path }))
+        }),
+        WalletRpcRequest::VaultSignEvmMessage {
+            vault_id,
+            index,
+            message,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let derived = derive_wallet(&*v.seed, WalletKind::Evm, index)?;
+            let address = evm_address_from_secret(&derived.key)?;
+            let signature = sign_evm_message(&derived.key, &message)?;
+            Ok(json!({ "address": address, "signature": signature }))
+        }),
+        WalletRpcRequest::VaultSignEvmDigest {
+            vault_id,
+            index,
+            digest_hex,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let digest = parse_digest32(&digest_hex)?;
+            let derived = derive_wallet(&*v.seed, WalletKind::Evm, index)?;
+            let address = evm_address_from_secret(&derived.key)?;
+            let signature = sign_evm_digest(&derived.key, &digest)?;
+            Ok(json!({ "address": address, "signature": signature }))
+        }),
+        WalletRpcRequest::VaultSignBtcLegacyMessage {
+            vault_id,
+            account,
+            chain,
+            index,
+            message,
+            kind,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let key = derive_btc_child(&*v.seed, account, chain, index)?;
+            let address = btc_p2wpkh_address_from_secret(&key)?;
+            let signature = sign_btc_legacy_message(&key, &message, kind)?;
+            Ok(json!({ "address": address, "signature": signature }))
+        }),
+        WalletRpcRequest::VaultSignBtcDigestDer {
+            vault_id,
+            account,
+            chain,
+            index,
+            digest_hex,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let digest = parse_digest32(&digest_hex)?;
+            let key = derive_btc_child(&*v.seed, account, chain, index)?;
+            let address = btc_p2wpkh_address_from_secret(&key)?;
+            let pubkey_hex = btc_compressed_pubkey_hex(&key)?;
+            let signature_der_hex = sign_btc_digest_der(&key, &digest)?;
+            Ok(json!({
+                "address": address,
+                "pubkeyHex": pubkey_hex,
+                "signatureDerHex": signature_der_hex,
+            }))
+        }),
+        WalletRpcRequest::VaultSignSolMessage {
+            vault_id,
+            index,
+            message,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let derived = derive_wallet(&*v.seed, WalletKind::Solana, index)?;
+            let address = sol_address_from_secret(&derived.key);
+            let signature = sign_sol_message_base58(&derived.key, &message);
+            Ok(json!({ "address": address, "signature": signature }))
+        }),
+        WalletRpcRequest::VaultSignSolBytes {
+            vault_id,
+            index,
+            payload_b64,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let payload = crate::crypto::b64_decode(&payload_b64)?;
+            let derived = derive_wallet(&*v.seed, WalletKind::Solana, index)?;
+            let address = sol_address_from_secret(&derived.key);
+            let sig = sign_sol_bytes(&derived.key, &payload);
+            let sig_b64 = crate::crypto::b64_encode(&sig);
+            let sig_b58 = bs58::encode(sig).into_string();
+            Ok(json!({
+                "address": address,
+                "signatureB64": sig_b64,
+                "signatureB58": sig_b58,
+            }))
+        }),
+        WalletRpcRequest::VaultSignNostrEvent {
+            vault_id,
+            account,
+            event,
+        } => STATE.with(|s| {
+            let st = s.borrow();
+            let v = st.vaults.get(&vault_id).ok_or("ros_vault_not_open")?;
+            let key = derive_nostr_nip06(&*v.seed, account)?;
+            let signed = sign_nostr_event(&key, &event)?;
+            Ok(serde_json::to_value(signed).map_err(|e| e.to_string())?)
+        }),
     }
 }
 

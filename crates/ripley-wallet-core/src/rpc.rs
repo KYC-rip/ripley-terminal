@@ -3,8 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::chains::BtcLegacyKind;
 use crate::crypto::{CipherBlob, V2Wrap};
 use crate::host::NetworkKind;
+use crate::nostr::UnsignedNostrEvent;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
@@ -133,6 +135,97 @@ pub enum WalletRpcRequest {
     CloseWallet {
         wallet_id: String,
     },
+
+    // ── Multi-chain Root Vault (all private keys stay in Wasm linear memory) ──
+    OpenRootVault {
+        vault_id: String,
+        mnemonic: String,
+        #[serde(default)]
+        passphrase: String,
+    },
+    CloseRootVault {
+        vault_id: String,
+    },
+    VaultDeriveEvmAddress {
+        vault_id: String,
+        #[serde(default)]
+        index: u32,
+    },
+    VaultDeriveSolAddress {
+        vault_id: String,
+        #[serde(default)]
+        index: u32,
+    },
+    VaultDeriveBtcAddress {
+        vault_id: String,
+        #[serde(default)]
+        account: u32,
+        #[serde(default)]
+        chain: u32,
+        #[serde(default)]
+        index: u32,
+    },
+    VaultDeriveNostrPubkey {
+        vault_id: String,
+        #[serde(default)]
+        account: u32,
+    },
+    VaultSignEvmMessage {
+        vault_id: String,
+        #[serde(default)]
+        index: u32,
+        message: String,
+    },
+    VaultSignEvmDigest {
+        vault_id: String,
+        #[serde(default)]
+        index: u32,
+        digest_hex: String,
+    },
+    VaultSignBtcLegacyMessage {
+        vault_id: String,
+        #[serde(default)]
+        account: u32,
+        #[serde(default)]
+        chain: u32,
+        #[serde(default)]
+        index: u32,
+        message: String,
+        #[serde(default = "default_btc_p2wpkh")]
+        kind: BtcLegacyKind,
+    },
+    VaultSignBtcDigestDer {
+        vault_id: String,
+        #[serde(default)]
+        account: u32,
+        #[serde(default)]
+        chain: u32,
+        #[serde(default)]
+        index: u32,
+        digest_hex: String,
+    },
+    VaultSignSolMessage {
+        vault_id: String,
+        #[serde(default)]
+        index: u32,
+        message: String,
+    },
+    VaultSignSolBytes {
+        vault_id: String,
+        #[serde(default)]
+        index: u32,
+        payload_b64: String,
+    },
+    VaultSignNostrEvent {
+        vault_id: String,
+        #[serde(default)]
+        account: u32,
+        event: UnsignedNostrEvent,
+    },
+}
+
+fn default_btc_p2wpkh() -> BtcLegacyKind {
+    BtcLegacyKind::P2wpkh
 }
 
 fn default_mainnet() -> NetworkKind {

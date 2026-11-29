@@ -8,6 +8,9 @@ pub mod rpc;
 #[cfg(feature = "seed")]
 pub mod seed;
 
+#[cfg(feature = "chains")]
+pub mod chains;
+
 #[cfg(feature = "nostr")]
 pub mod nostr;
 

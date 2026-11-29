@@ -9,8 +9,9 @@ license = "MIT"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["monero", "seed", "nostr"]
+default = ["monero", "seed", "nostr", "chains"]
 seed = ["dep:hmac", "dep:k256", "dep:bs58"]
+chains = ["seed", "dep:tiny-keccak", "dep:ed25519-dalek", "dep:ripemd"]
 monero = [
     "dep:monero-wallet",
     "dep:monero-oxide",
@@ -48,10 +49,12 @@ sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom = { version = "0.2", optional = true }
 
-# Unified BIP39 / BIP32 / SLIP-0010 & Nostr BIP-340 Schnorr
+# Unified BIP39 / BIP32 / SLIP-0010, Multi-Chain Signing (EVM/BTC/SOL) & Nostr BIP-340 Schnorr
 hmac = { version = "0.12", optional = true }
 k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "schnorr", "std"], optional = true }
 bs58 = { version = "0.5", optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"], optional = true }
+ripemd = { version = "0.1", default-features = false, optional = true }
 
 # Pure-Rust Monero engine (pinned to the exact vendored KYC-rip/monero-oxide fork in src-tauri/vendor)
 monero-wallet = { path = "../../src-tauri/vendor/monero-oxide/monero-oxide/wallet", optional = true }

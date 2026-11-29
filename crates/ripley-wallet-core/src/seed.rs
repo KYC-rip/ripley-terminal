@@ -252,10 +252,39 @@ pub fn derive_wallet(seed: &[u8], kind: WalletKind, index: u32) -> Result<Derive
 /// Explicit opt-in NIP-06 Nostr derivation (`m/44'/1237'/0'/0/0` — contains an unhardened tail
 /// per NIP-06 spec; isolated here so `derive_secp256k1` remains strictly hardened-only).
 pub fn derive_nostr_nip06(seed: &[u8], account: u32) -> Result<Zeroizing<[u8; 32]>, String> {
-    let base = derive_secp256k1(seed, &format!("m/44'/1237'/{account}'"))?;
+    derive_secp256k1_unhardened_tail(seed, &format!("m/44'/1237'/{account}'"), &[0, 0])
+}
+
+/// Narrow BTC-only opt-in for BIP84 unhardened `/chain/index` children below a strictly
+/// hardened account node (`m/84'/0'/{account}'`). Matches `seed.ts` `btcChildPrivateKeys`.
+pub fn derive_btc_child(
+    seed: &[u8],
+    account: u32,
+    chain: u32,
+    index: u32,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if chain != 0 && chain != 1 {
+        return Err(format!("bad btc chain: {chain} (expected 0 or 1)"));
+    }
+    if index >= HARDENED_OFFSET {
+        return Err(format!("bad btc address index: {index}"));
+    }
+    let account_path = WalletKind::Bitcoin.path(account)?;
+    derive_secp256k1_unhardened_tail(seed, &account_path, &[chain, index])
+}
+
+fn derive_secp256k1_unhardened_tail(
+    seed: &[u8],
+    hardened_prefix: &str,
+    unhardened_tail: &[u32],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let base = derive_secp256k1(seed, hardened_prefix)?;
     let mut key = base.key;
     let mut chain = base.chain_code;
-    for child_idx in [0u32, 0u32] {
+    for &child_idx in unhardened_tail {
+        if child_idx >= HARDENED_OFFSET {
+            return Err(format!("tail index overflow: {child_idx}"));
+        }
         let sk = k256::SecretKey::from_slice(&*key).map_err(|_| "bad secp256k1 key")?;
         let pk_compressed = sk.public_key().to_sec1_bytes();
         let mut msg = [0u8; 37];
@@ -266,7 +295,7 @@ pub fn derive_nostr_nip06(seed: &[u8], account: u32) -> Result<Zeroizing<[u8; 32
         let parent = SecpScalar::reduce(U256::from_be_slice(&*key));
         let child = il + parent;
         if bool::from(child.is_zero()) {
-            return Err("derived zero NIP-06 key".into());
+            return Err("derived zero secp256k1 child key".into());
         }
         key.copy_from_slice(&child.to_bytes());
         chain.copy_from_slice(&i[32..]);
