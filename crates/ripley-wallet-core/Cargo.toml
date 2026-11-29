@@ -1,0 +1,87 @@
+[package]
+name = "ripley-wallet-core"
+version = "0.1.0"
+edition = "2021"
+description = "Unified pure-Rust multi-chain wallet core for Ripley Terminal (Desktop/Android) and RipleyOS (wasm32 Worker)"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["monero", "seed", "nostr"]
+seed = ["dep:hmac", "dep:k256", "dep:bs58"]
+monero = [
+    "dep:monero-wallet",
+    "dep:monero-oxide",
+    "dep:monero-daemon-rpc",
+    "dep:monero-address",
+    "dep:monero-seed",
+    "dep:polyseed",
+    "dep:curve25519-dalek",
+    "dep:tiny-keccak",
+    "dep:futures",
+]
+nostr = ["dep:k256"]
+wasm = [
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "dep:getrandom",
+    "getrandom/js",
+]
+
+[dependencies]
+# Core serialization, error & zeroize hygiene
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zeroize = { version = "1.5", features = ["zeroize_derive"] }
+hex = "0.4"
+base64 = "0.21"
+
+# Authenticated vault encryption & KDF (A2 V2Wrap + CipherBlob compatible)
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { version = "0.2", optional = true }
+
+# Unified BIP39 / BIP32 / SLIP-0010 & Nostr BIP-340 Schnorr
+hmac = { version = "0.12", optional = true }
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa", "schnorr", "std"], optional = true }
+bs58 = { version = "0.5", optional = true }
+
+# Pure-Rust Monero engine (pinned to the exact vendored KYC-rip/monero-oxide fork in src-tauri/vendor)
+monero-wallet = { path = "../../src-tauri/vendor/monero-oxide/monero-oxide/wallet", optional = true }
+monero-oxide = { path = "../../src-tauri/vendor/monero-oxide/monero-oxide", optional = true }
+monero-daemon-rpc = { path = "../../src-tauri/vendor/monero-oxide/monero-oxide/interface/daemon", package = "monero-daemon-rpc", optional = true }
+monero-address = { path = "../../src-tauri/vendor/monero-oxide/monero-oxide/wallet/address", package = "monero-address", optional = true }
+monero-seed = { path = "../../src-tauri/vendor/monero-seed", optional = true }
+polyseed = { git = "https://github.com/kayabaNerve/monero-wallet-util", features = ["std"], optional = true }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize"], optional = true }
+tiny-keccak = { version = "2", features = ["keccak"], optional = true }
+futures = { version = "0.3", optional = true }
+
+# Browser Web Worker wasm32 bindings (no JSPI / SAB / COEP required — runs on Tor Browser & iOS Safari)
+wasm-bindgen = { version = "=0.2.130", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", features = [
+    "WorkerGlobalScope",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Headers",
+], optional = true }
+
+[dev-dependencies]
+futures = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
