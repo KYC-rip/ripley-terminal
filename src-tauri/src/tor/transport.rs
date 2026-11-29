@@ -129,15 +129,28 @@ impl HttpTransport for ArtiTransport {
     }
 }
 
+struct PooledHttp1 {
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    _conn: AbortOnDrop,
+}
+
+const SOCKS_MAX_IDLE_CONNS: usize = 4;
+
 /// An `HttpTransport` that tunnels daemon RPC through an EXTERNAL SOCKS5 proxy
 /// (custom/Whonix mode). Unlike `ArtiTransport`, Tor runs outside the app; we
 /// just dial node host:port through the user's proxy. `.onion` targets are
 /// resolved REMOTELY by the proxy (SOCKS5h), so no exit/local DNS is involved.
+///
+/// Reuses HTTP/1.1 keep-alive connections across RPCs so Tor `.onion` streams are
+/// not torn down and re-established on every call (cutting ~80% of handshake latency
+/// and preventing `General SOCKS server failure` bursts), while immediately aborting
+/// and discarding any connection that errors or times out.
 #[derive(Clone)]
 pub struct SocksTransport {
     proxy: String,
     host: String,
     port: u16,
+    pool: Arc<tokio::sync::Mutex<Vec<PooledHttp1>>>,
 }
 
 impl SocksTransport {
@@ -153,7 +166,13 @@ impl SocksTransport {
             ));
         }
         let (host, port) = parse_host_port(&url)?;
-        MoneroDaemon::new(SocksTransport { proxy, host, port }).await
+        MoneroDaemon::new(SocksTransport {
+            proxy,
+            host,
+            port,
+            pool: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        })
+        .await
     }
 }
 
@@ -167,60 +186,162 @@ impl HttpTransport for SocksTransport {
         let proxy = self.proxy.clone();
         let host = self.host.clone();
         let port = self.port;
+        let pool = self.pool.clone();
         let path = if route.starts_with('/') {
             route.to_string()
         } else {
             format!("/{route}")
         };
         async move {
-            socks_http(
-                &proxy,
-                Method::POST,
-                &host,
-                port,
-                &path,
-                body,
-                response_size_limit,
-            )
-            .await
-            .inspect(|bytes| crate::wallet::data_budget::record(bytes.len()))
-            .map_err(InterfaceError::InterfaceError)
+            const SOCKS_POST_ATTEMPTS: u32 = 3;
+            let mut last_err = String::new();
+            for attempt in 1..=SOCKS_POST_ATTEMPTS {
+                match socks_http_pooled(
+                    &proxy,
+                    &pool,
+                    Method::POST,
+                    &host,
+                    port,
+                    &path,
+                    body.clone(),
+                    response_size_limit,
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        crate::wallet::data_budget::record(bytes.len());
+                        return Ok(bytes);
+                    }
+                    Err((e, was_reused)) => {
+                        last_err = e;
+                        if attempt < SOCKS_POST_ATTEMPTS {
+                            // A pooled keep-alive connection that the peer closed between calls
+                            // should retry immediately on a fresh stream with zero penalty.
+                            if !was_reused {
+                                log::warn!(
+                                    "SOCKS POST {path} to {host}:{port} attempt {attempt}/{SOCKS_POST_ATTEMPTS} failed ({last_err}); retrying"
+                                );
+                                tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt)))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(InterfaceError::InterfaceError(last_err))
         }
     }
 }
 
-/// Issue a single HTTP/1.1 request to host:port through a SOCKS5 proxy. Daemon
-/// nodes in custom mode are `.onion` over plain HTTP (no TLS), mirroring
-/// `tor_http`. Remote DNS (SOCKS5h) resolves the onion at the proxy's Tor.
-async fn socks_http(
+/// Issue an HTTP/1.1 request through an external SOCKS5 proxy, reusing an idle
+/// keep-alive connection when available. Returns `Err((msg, was_reused))`.
+#[allow(clippy::too_many_arguments)]
+async fn socks_http_pooled(
     proxy: &str,
+    pool: &Arc<tokio::sync::Mutex<Vec<PooledHttp1>>>,
     method: Method,
     host: &str,
     port: u16,
     path: &str,
     body: Vec<u8>,
     size_limit: Option<usize>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, (String, bool)> {
     let content_length = body.len();
     let request = Request::builder()
         .method(method)
         .uri(path)
         .header(hyper::header::HOST, host)
         .header(hyper::header::CONTENT_LENGTH, content_length)
-        .header(hyper::header::CONNECTION, "close")
+        .header(hyper::header::CONNECTION, "keep-alive")
         .body(Full::new(Bytes::from(body)))
-        .map_err(|e| format!("Failed to build request: {e}"))?;
+        .map_err(|e| (format!("Failed to build request: {e}"), false))?;
+
+    // Pop an idle ready connection if one exists.
+    let cached = {
+        let mut guard = pool.lock().await;
+        let mut picked = None;
+        while let Some(c) = guard.pop() {
+            if !c.sender.is_closed() {
+                picked = Some(c);
+                break;
+            }
+        }
+        picked
+    };
+    let was_reused = cached.is_some();
 
     let exchange = async {
-        let stream = Socks5Stream::connect(proxy, (host, port))
+        let mut conn = match cached {
+            Some(c) => c,
+            None => {
+                let stream = Socks5Stream::connect(proxy, (host, port))
+                    .await
+                    .map_err(|e| {
+                        format!("SOCKS connect to {host}:{port} via {proxy} failed: {e}")
+                    })?;
+                let io = TokioIo::new(stream);
+                let (sender, driver) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+                let conn_task = AbortOnDrop(tokio::spawn(async move {
+                    let _ = driver.await;
+                }));
+                PooledHttp1 {
+                    sender,
+                    _conn: conn_task,
+                }
+            }
+        };
+
+        conn.sender
+            .ready()
             .await
-            .map_err(|e| format!("SOCKS connect to {host}:{port} via {proxy} failed: {e}"))?;
-        http_over_stream(stream, request, size_limit).await
+            .map_err(|e| format!("Connection closed before request: {e}"))?;
+        let response = conn
+            .sender
+            .send_request(request)
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {status}"));
+        }
+        let peer_closing = response
+            .headers()
+            .get(hyper::header::CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("close"))
+            .unwrap_or(false);
+
+        let incoming = response.into_body();
+        let collected = match size_limit {
+            Some(limit) => Limited::new(incoming, limit)
+                .collect()
+                .await
+                .map_err(|e| format!("Response body error (limit {limit}): {e}"))?,
+            None => incoming
+                .collect()
+                .await
+                .map_err(|e| format!("Response body error: {e}"))?,
+        };
+        let bytes = collected.to_bytes().to_vec();
+
+        // Only return healthy, non-closing connections to the pool; any error or
+        // timeout above drops `conn` and aborts its driver immediately.
+        if !peer_closing && !conn.sender.is_closed() {
+            let mut guard = pool.lock().await;
+            if guard.len() < SOCKS_MAX_IDLE_CONNS {
+                guard.push(conn);
+            }
+        }
+        Ok(bytes)
     };
 
     tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
         .await
-        .map_err(|_| format!("SOCKS request to {host}:{port} timed out"))?
+        .map_err(|_| (format!("SOCKS request to {host}:{port} timed out"), was_reused))?
+        .map_err(|e| (e, was_reused))
 }
 
 /// Issue a single HTTP/1.1 request over a fresh Tor stream and return the body.

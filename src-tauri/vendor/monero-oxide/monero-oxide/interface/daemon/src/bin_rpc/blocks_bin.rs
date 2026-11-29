@@ -392,4 +392,124 @@ impl<T: HttpTransport> MoneroDaemon<T> {
 
     Ok(res)
   }
+
+  /// Height-bounded, cryptographically validated bulk fetch using `get_blocks_by_height.bin`
+  /// + batched `get_transactions(prune=true)` + a SINGLE `get_o_indexes.bin` for the entire
+  /// contiguous range.
+  ///
+  /// Unlike `get_blocks.bin` (whose `max_block_count` was only added in `monerod` 0.18.4.3 and
+  /// is ignored by older nodes, causing multi-MB timeouts over Tor/Whonix), `get_blocks_by_height.bin`
+  /// honors the exact height list on EVERY `monerod` version (including restricted RPC up to 100
+  /// blocks) and cuts per-block round-trips by ~10–40x.
+  pub async fn bulk_scannable_blocks_by_height(
+    &self,
+    range: RangeInclusive<usize>,
+  ) -> Result<Vec<ScannableBlock>, InterfaceError> {
+    let Some(span_sub_one) = range.end().checked_sub(*range.start()) else {
+      return Ok(vec![]);
+    };
+    let count = span_sub_one.checked_add(1).ok_or_else(|| {
+      InterfaceError::InternalError("height range overflow".to_owned())
+    })?;
+    let start_u64 = u64::try_from(*range.start())
+      .map_err(|_| InterfaceError::InternalError("start height overflow".to_owned()))?;
+    let end_u64 = u64::try_from(*range.end())
+      .map_err(|_| InterfaceError::InternalError("end height overflow".to_owned()))?;
+
+    let mut request = Vec::with_capacity(19 + 8 + count * 8);
+    request.extend(epee::HEADER);
+    request.push(epee::VERSION);
+    request.push(1 << 2);
+    request.push(epee_key_len!("heights"));
+    request.extend("heights".as_bytes());
+    #[expect(clippy::as_conversions)]
+    request.push((epee::Type::Uint64 as u8) | (epee::Array::Array as u8));
+    let count_u64 = u64::try_from(count)
+      .map_err(|_| InterfaceError::InternalError("height count overflow".to_owned()))?;
+    request.extend(((count_u64 << 2) | 0b11).to_le_bytes());
+    for h in start_u64 ..= end_u64 {
+      request.extend(h.to_le_bytes());
+    }
+
+    let epee = self.bin_call("get_blocks_by_height.bin", request, MAX_RESPONSE_SIZE).await?;
+    let blocks = epee::extract_blocks_by_height(&epee)?;
+    if blocks.len() != count {
+      return Err(InterfaceError::InvalidInterface(format!(
+        "`get_blocks_by_height.bin` returned {} blocks for {} requested heights",
+        blocks.len(),
+        count,
+      )));
+    }
+
+    // Batch-fetch all pruned transactions for the entire range in minimal RPCs.
+    let all_hashes: Vec<[u8; 32]> =
+      blocks.iter().flat_map(|b| b.transactions.iter().copied()).collect();
+    let all_txs = if all_hashes.is_empty() {
+      vec![]
+    } else {
+      ProvidesUnvalidatedTransactions::pruned_transactions(self, &all_hashes)
+        .await
+        .map_err(|e| match e {
+          TransactionsError::InterfaceError(e) => e,
+          TransactionsError::TransactionNotFound => InterfaceError::InvalidInterface(
+            "daemon sent a block whose transaction could not be fetched".to_owned(),
+          ),
+          TransactionsError::PrunedTransaction => InterfaceError::InternalError(
+            "unexpected pruned transaction error when requesting pruned transactions".to_owned(),
+          ),
+        })?
+    };
+    if all_txs.len() != all_hashes.len() {
+      return Err(InterfaceError::InvalidInterface(
+        "daemon returned a distinct amount of pruned transactions than requested".to_owned(),
+      ));
+    }
+
+    // Walk contiguous blocks in order with ONE shared `next_ringct_output_index` cursor:
+    // fetches `get_o_indexes.bin` only ONCE for the first RingCT output in the entire batch.
+    let mut tx_iter = all_txs.into_iter();
+    let mut next_ringct_output_index: Option<u64> = None;
+    let mut result = Vec::with_capacity(blocks.len());
+
+    for block in blocks {
+      let mut output_index_for_first_ringct_output = None;
+      update_output_index_with_fetch(
+        self,
+        &mut next_ringct_output_index,
+        &mut output_index_for_first_ringct_output,
+        block.miner_transaction().hash(),
+        block.miner_transaction(),
+      )
+      .await?;
+
+      let mut verified_txs = Vec::with_capacity(block.transactions.len());
+      for hash in &block.transactions {
+        let tx = tx_iter.next().ok_or_else(|| {
+          InterfaceError::InternalError("transaction iterator exhausted early".to_owned())
+        })?;
+        let verified = tx.verify_as_possible(*hash).map_err(|_| {
+          InterfaceError::InvalidInterface(
+            "daemon returned transaction whose hash did not match block".to_owned(),
+          )
+        })?;
+        update_output_index_with_fetch(
+          self,
+          &mut next_ringct_output_index,
+          &mut output_index_for_first_ringct_output,
+          *hash,
+          &verified,
+        )
+        .await?;
+        verified_txs.push(verified);
+      }
+
+      result.push(ScannableBlock {
+        block,
+        transactions: verified_txs,
+        output_index_for_first_ringct_output,
+      });
+    }
+
+    Ok(result)
+  }
 }

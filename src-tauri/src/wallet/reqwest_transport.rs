@@ -460,4 +460,51 @@ mod tests {
         let big = vec![b' '; ENVELOPE_MAX + 1];
         assert!(!is_json_rpc_envelope(&big));
     }
+
+    /// Live parity test against a real restricted `monerod` (`node.kyc.rip`): proves
+    /// `bulk_scannable_blocks_by_height` produces byte-for-byte identical block hashes,
+    /// transaction counts, and RingCT global output indices as `get_blocks.bin`.
+    #[tokio::test]
+    #[ignore]
+    async fn height_bulk_matches_blocks_bin_live() {
+        let daemon = ReqwestTransport::connect(
+            "https://node.kyc.rip".to_string(),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("connect to node.kyc.rip");
+        let range = 3_787_251..=3_787_260;
+        let t0 = std::time::Instant::now();
+        let via_height = daemon
+            .bulk_scannable_blocks_by_height(range.clone())
+            .await
+            .expect("bulk_scannable_blocks_by_height");
+        let height_ms = t0.elapsed().as_millis();
+
+        let t1 = std::time::Instant::now();
+        let via_bin = daemon
+            .bulk_scannable_blocks_trusting_node(range)
+            .await
+            .expect("bulk_scannable_blocks_trusting_node");
+        let bin_ms = t1.elapsed().as_millis();
+
+        assert_eq!(via_height.len(), 10);
+        assert_eq!(via_height.len(), via_bin.len());
+        for (i, (a, b)) in via_height.iter().zip(via_bin.iter()).enumerate() {
+            assert_eq!(a.block.hash(), b.block.hash(), "block {i} hash mismatch");
+            assert_eq!(
+                a.transactions.len(),
+                b.transactions.len(),
+                "block {i} tx count mismatch"
+            );
+            assert_eq!(
+                a.output_index_for_first_ringct_output,
+                b.output_index_for_first_ringct_output,
+                "block {i} first RingCT output index mismatch"
+            );
+        }
+        eprintln!(
+            "LIVE PARITY OK: 10 blocks (3787251..=3787260) — get_blocks_by_height.bin={height_ms}ms vs get_blocks.bin={bin_ms}ms"
+        );
+    }
 }

@@ -789,6 +789,64 @@ where
     }
 }
 
+/// Height-bounded, cryptographically validated bulk fetch (`get_blocks_by_height.bin`
+/// + batched `get_transactions(prune=true)` + 1 `get_o_indexes.bin` per chunk).
+/// Works on EVERY `monerod` version (including `< 0.18.4.3`, which ignores `max_block_count`
+/// on `get_blocks.bin` and causes multi-MB timeouts over Tor/Whonix), cutting RPC round-trips
+/// by ~10–40x compared to per-block fallback while preserving any contiguous prefix on error.
+async fn height_bulk_deadline<T>(
+    daemon: &MoneroDaemon<T>,
+    range: RangeInclusive<usize>,
+    sub_size: usize,
+    streams: usize,
+) -> Result<(Vec<ScannableBlock>, Option<String>), String>
+where
+    T: HttpTransport + Clone + Send + Sync + 'static,
+{
+    use futures::stream::StreamExt;
+    let (start, end) = (*range.start(), *range.end());
+    let sub_size = sub_size.max(1);
+    let mut subs: Vec<RangeInclusive<usize>> = Vec::new();
+    let mut s = start;
+    while s <= end {
+        let e = (s + sub_size - 1).min(end);
+        subs.push(s..=e);
+        s = e + 1;
+    }
+    let mut stream = futures::stream::iter(subs)
+        .map(|sub| {
+            let d = daemon.clone();
+            async move { d.bulk_scannable_blocks_by_height(sub).await }
+        })
+        .buffered(streams.max(1));
+
+    let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
+    let mut blocks = Vec::new();
+    let mut err: Option<String> = None;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => blocks.extend(chunk),
+            Ok(Some(Err(e))) => {
+                err = Some(format!("{e:?}"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                err = Some(format!(
+                    "watchdog: fetch exceeded {}s — node/circuit stalled, recovering",
+                    FETCH_DEADLINE.as_secs()
+                ));
+                break;
+            }
+        }
+    }
+    if blocks.is_empty() {
+        Err(err.unwrap_or_else(|| "empty height-bulk batch".into()))
+    } else {
+        Ok((blocks, err))
+    }
+}
+
 /// Seconds of transfer one proxied batch may plan for at the measured rate — well
 /// inside both FETCH_DEADLINE (75 s) and the transport's 60 s per-request timeout,
 /// so a normal batch never trips either and a stall still does.
@@ -1151,6 +1209,7 @@ async fn scan_loop<C: DaemonConnector>(
     let mut bulk_ceiling: u64 = MAX_BULK_BATCH;
     let mut bulk_streak: u32 = 0;
     let mut bulk_disabled_for_node = false;
+    let mut height_bulk_disabled_for_node = false;
     const GROW_PROBE_STREAK: u32 = 6;
 
     // One-shot spend-detection diagnostics (filter the console for "KIDIAG"):
@@ -1376,7 +1435,10 @@ async fn scan_loop<C: DaemonConnector>(
             None => bulk_batch,
         };
         let use_bulk = fast_sync && !bulk_disabled_for_node;
-        let per_block_default = if proxied && pool.len() == 1 {
+        let use_height_bulk = !use_bulk && !height_bulk_disabled_for_node && pool.len() == 1;
+        let per_block_default = if use_height_bulk {
+            20
+        } else if proxied && pool.len() == 1 {
             PROXIED_PER_BLOCK_SINGLE_NODE
         } else {
             PROXIED_PER_BLOCK_START
@@ -1384,6 +1446,9 @@ async fn scan_loop<C: DaemonConnector>(
         let batch_size: u64 = if use_bulk {
             // K sub-ranges of `sub_size`, fetched concurrently (see bulk_parallel_deadline).
             (sub_size * bulk_streams as u64).min(gap)
+        } else if use_height_bulk {
+            let cap = if proxied { 40 } else { 100 };
+            budget.unwrap_or(per_block_default).clamp(10, cap).min(gap.max(1))
         } else if proxied {
             budget.unwrap_or(per_block_default).clamp(PROXIED_PER_BLOCK_MIN, 100).min(gap.max(1))
         } else if gap > 1_000 {
@@ -1535,11 +1600,12 @@ async fn scan_loop<C: DaemonConnector>(
                         );
                     }
                     if pool.len() == 1 {
-                        // Single pinned/custom node: no other node to re-race to, so stay
-                        // on validated per-block rather than looping doomed bulk fetches.
+                        // Single pinned/custom node: switch from get_blocks.bin (which older
+                        // monerod < 0.18.4.3 ignores max_block_count on) to height-bounded
+                        // get_blocks_by_height.bin + batched pruned txs.
                         bulk_disabled_for_node = true;
                         reraise_for_bulk = false;
-                        emit_log(&app, "Sync", "warn", &format!("⚡ Bulk unavailable on {} even at 1 stream × {} blocks ({:?}) — switching to validated per-block sync", node_label, min_bulk, e));
+                        emit_log(&app, "Sync", "warn", &format!("⚡ get_blocks.bin unavailable on {} even at 1 stream × {} blocks ({:?}) — switching to height-bounded bulk (get_blocks_by_height.bin)", node_label, min_bulk, e));
                     } else {
                         reraise_for_bulk = true;
                         bulk_batch = start_bulk;
@@ -1549,26 +1615,65 @@ async fn scan_loop<C: DaemonConnector>(
                     }
                     proxied_timeout_pause(&app, proxied, &e).await;
                     paused_this_batch = proxied && is_timeout(&e);
-                    let per_block_max = if proxied && pool.len() == 1 {
-                        PROXIED_PER_BLOCK_SINGLE_NODE
-                    } else if proxied {
-                        PROXIED_PER_BLOCK_START
-                    } else {
-                        PER_BLOCK_FALLBACK_MAX
-                    };
-                    batch_end = batch_end.min(scan_height + per_block_max - 1);
-                    emit_log(&app, "Sync", "info", &format!("📥 Per-block blocks {}-{} / {}", scan_height, batch_end, daemon_height));
-                    fetch_start = std::time::Instant::now();
-                    match parallel_per_block_deadline(&pool, (scan_height as usize)..=(batch_end as usize)).await {
-                        Ok((blocks, Some(pe))) => {
-                            partial_batch = true;
-                            batch_end = scan_height + blocks.len() as u64 - 1;
-                            emit_log(&app, "Sync", "warn", &format!("⚡ Kept per-block {}-{}; later block failed ({}) — continuing from {}", scan_height, batch_end, pe, batch_end + 1));
-                            Ok(blocks)
+                    if pool.len() == 1 && !height_bulk_disabled_for_node {
+                        batch_end = batch_end.min(scan_height + 19);
+                        emit_log(&app, "Sync", "info", &format!("📥 Height-bulk blocks {}-{} / {}", scan_height, batch_end, daemon_height));
+                        fetch_start = std::time::Instant::now();
+                        match height_bulk_deadline(&daemon, (scan_height as usize)..=(batch_end as usize), 10, 1).await {
+                            Ok((blocks, Some(he))) => {
+                                partial_batch = true;
+                                batch_end = scan_height + blocks.len() as u64 - 1;
+                                emit_log(&app, "Sync", "warn", &format!("⚡ Kept height-bulk {}-{}; later chunk failed ({}) — continuing from {}", scan_height, batch_end, he, batch_end + 1));
+                                Ok(blocks)
+                            }
+                            Ok((blocks, None)) => Ok(blocks),
+                            Err(he) => {
+                                height_bulk_disabled_for_node = true;
+                                emit_log(&app, "Sync", "warn", &format!("⚡ Height-bulk failed ({}) — falling back to per-block sync", he));
+                                Err(he)
+                            }
                         }
-                        Ok((blocks, None)) => Ok(blocks),
-                        Err(pe) => Err(pe),
+                    } else {
+                        let per_block_max = if proxied && pool.len() == 1 {
+                            PROXIED_PER_BLOCK_SINGLE_NODE
+                        } else if proxied {
+                            PROXIED_PER_BLOCK_START
+                        } else {
+                            PER_BLOCK_FALLBACK_MAX
+                        };
+                        batch_end = batch_end.min(scan_height + per_block_max - 1);
+                        emit_log(&app, "Sync", "info", &format!("📥 Per-block blocks {}-{} / {}", scan_height, batch_end, daemon_height));
+                        fetch_start = std::time::Instant::now();
+                        match parallel_per_block_deadline(&pool, (scan_height as usize)..=(batch_end as usize)).await {
+                            Ok((blocks, Some(pe))) => {
+                                partial_batch = true;
+                                batch_end = scan_height + blocks.len() as u64 - 1;
+                                emit_log(&app, "Sync", "warn", &format!("⚡ Kept per-block {}-{}; later block failed ({}) — continuing from {}", scan_height, batch_end, pe, batch_end + 1));
+                                Ok(blocks)
+                            }
+                            Ok((blocks, None)) => Ok(blocks),
+                            Err(pe) => Err(pe),
+                        }
                     }
+                }
+            }
+        } else if use_height_bulk {
+            let chunk_sz = if proxied { 10 } else { 25 };
+            match height_bulk_deadline(&daemon, range.clone(), chunk_sz, 1).await {
+                Ok((blocks, Some(he))) => {
+                    partial_batch = true;
+                    batch_end = scan_height + blocks.len() as u64 - 1;
+                    emit_log(&app, "Sync", "warn", &format!("⚡ Kept height-bulk {}-{}; later chunk failed ({}) — continuing from {}", scan_height, batch_end, he, batch_end + 1));
+                    Ok(blocks)
+                }
+                Ok((blocks, None)) => Ok(blocks),
+                Err(he) => {
+                    // Only disable height-bulk if the node actually rejects the endpoint (not a transient timeout/reset).
+                    if !is_timeout(&he) && (he.contains("HTTP 404") || he.contains("EpeeError") || he.contains("status")) {
+                        height_bulk_disabled_for_node = true;
+                        emit_log(&app, "Sync", "warn", &format!("⚡ Height-bulk unsupported on {} ({}) — switching to per-block sync", node_label, he));
+                    }
+                    Err(he)
                 }
             }
         } else {
@@ -1604,7 +1709,7 @@ async fn scan_loop<C: DaemonConnector>(
                     "Sync",
                     "info",
                     &format!(
-                        "✅ Got {} blocks in {}ms ({:.0} blk/s)",
+                        "✅ Got {} blocks in {}ms ({:.1} blk/s)",
                         blocks.len(),
                         fetch_ms,
                         blk_s

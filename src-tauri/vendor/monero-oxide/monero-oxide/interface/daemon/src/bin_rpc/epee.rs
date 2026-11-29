@@ -570,3 +570,29 @@ pub(super) fn extract_output_indexes(epee: &[u8]) -> Result<Vec<u64>, InterfaceE
   }
   Ok(res)
 }
+
+/// Extract raw `Block`s from a `get_blocks_by_height.bin` response (`blocks: [{ block }]`).
+/// Works on every `monerod` version (including restricted RPC and `< 0.18.4.3`, which ignores
+/// `max_block_count` on `get_blocks.bin`).
+pub(super) fn extract_blocks_by_height(epee: &[u8]) -> Result<Vec<Block>, InterfaceError> {
+  let mut epee = Epee::new(epee).map_err(EpeeError)?;
+  let mut epee = epee.entry().map_err(EpeeError)?.fields().map_err(EpeeError)?;
+  let Some(mut blocks) = optional_field!(epee, "blocks", EpeeEntry::iterate)? else {
+    return Ok(vec![]);
+  };
+
+  let mut res = vec![];
+  while let Some(entry) = blocks.next() {
+    let mut fields = entry.map_err(EpeeError)?.fields().map_err(EpeeError)?;
+    let mut encoding = field!(fields, "block", EpeeEntry::to_str)?.consume();
+    let block = Block::read(&mut encoding)
+      .map_err(|e| InterfaceError::InvalidInterface(format!("invalid block: {e:?}")))?;
+    if !encoding.is_empty() {
+      Err(InterfaceError::InvalidInterface(
+        "block had extraneous bytes after it".to_owned(),
+      ))?;
+    }
+    res.push(block);
+  }
+  Ok(res)
+}
