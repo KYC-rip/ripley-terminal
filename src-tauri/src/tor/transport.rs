@@ -180,7 +180,8 @@ impl HttpTransport for SocksTransport {
         };
         async move {
             const SOCKS_POST_ATTEMPTS: u32 = 3;
-            let mut last_err = String::new();
+            let is_bin = path.ends_with(".bin");
+            let mut attempt_errors: Vec<String> = Vec::with_capacity(SOCKS_POST_ATTEMPTS as usize);
             for attempt in 1..=SOCKS_POST_ATTEMPTS {
                 match socks_http(
                     &proxy,
@@ -200,39 +201,134 @@ impl HttpTransport for SocksTransport {
                         return Ok(bytes);
                     }
                     Err(e) => {
-                        last_err = e;
                         if attempt < SOCKS_POST_ATTEMPTS {
                             log::warn!(
-                                "SOCKS POST {path} to {host}:{port} attempt {attempt}/{SOCKS_POST_ATTEMPTS} failed ({last_err}); retrying on a fresh stream"
+                                "SOCKS POST {path} to {host}:{port} attempt {attempt}/{SOCKS_POST_ATTEMPTS} failed ({e}); retrying on a fresh stream"
                             );
-                            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt)))
-                                .await;
+                            let delay_ms = if is_bin {
+                                1000 * u64::from(attempt)
+                            } else {
+                                300 * u64::from(attempt)
+                            };
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         }
+                        attempt_errors.push(format!("{attempt}/{SOCKS_POST_ATTEMPTS}: {e}"));
                     }
                 }
             }
             Err(InterfaceError::InterfaceError(format!(
-                "{last_err} (after {SOCKS_POST_ATTEMPTS} SOCKS attempts)"
+                "SOCKS POST {path} failed after {SOCKS_POST_ATTEMPTS} attempts [{}]",
+                attempt_errors.join(" | ")
             )))
         }
     }
 }
 
-static LAST_SOCKS_TIMING: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+/// Format an error together with its full `source()` chain so Hyper's generic
+/// `"error reading a body from connection"` exposes the underlying IO/HTTP cause
+/// (e.g. `unexpected EOF`, `Connection reset by peer`, `incomplete message`).
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cur = src.source();
+    }
+    out
+}
 
-fn record_socks_timing(summary: String) {
-    let lock = LAST_SOCKS_TIMING.get_or_init(|| std::sync::Mutex::new(None));
+#[derive(Clone, Debug)]
+struct SocksCallRecord {
+    path: String,
+    bytes: usize,
+    conn_ms: u128,
+    ttfb_ms: u128,
+    body_ms: u128,
+    total_ms: u128,
+    attempt: u32,
+    max_attempts: u32,
+}
+
+static SOCKS_BATCH_CALLS: OnceLock<std::sync::Mutex<Vec<SocksCallRecord>>> = OnceLock::new();
+
+fn record_socks_call(rec: SocksCallRecord) {
+    let lock = SOCKS_BATCH_CALLS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     if let Ok(mut g) = lock.lock() {
-        *g = Some(summary);
+        // Cap unbounded growth if called outside a batch reset (e.g. background tip poll).
+        if g.len() >= 128 {
+            g.clear();
+        }
+        g.push(rec);
     }
 }
 
-/// Take the most recent SOCKS `.bin`/slow request phase breakdown for the app's Sync log.
-pub fn take_last_socks_timing() -> Option<String> {
-    LAST_SOCKS_TIMING
+/// Reset per-batch SOCKS RPC timing accumulator before starting a sync batch.
+pub fn reset_socks_batch_stats() {
+    if let Some(lock) = SOCKS_BATCH_CALLS.get() {
+        if let Ok(mut g) = lock.lock() {
+            g.clear();
+        }
+    }
+}
+
+/// Summarize all SOCKS RPCs completed during the most recent batch (single `.bin`
+/// call prints conn/ttfb/body verbatim; multi-RPC batches like `height-bulk` print
+/// total calls, total KB, and per-endpoint count/KB/duration breakdown).
+pub fn take_socks_batch_summary() -> Option<String> {
+    let calls: Vec<SocksCallRecord> = SOCKS_BATCH_CALLS
         .get()
         .and_then(|m| m.lock().ok())
-        .and_then(|mut g| g.take())
+        .map(|mut g| std::mem::take(&mut *g))?;
+    format_socks_batch_summary(&calls)
+}
+
+fn format_socks_batch_summary(calls: &[SocksCallRecord]) -> Option<String> {
+    if calls.is_empty() {
+        return None;
+    }
+    if calls.len() == 1 {
+        let c = &calls[0];
+        let retry_tag = if c.attempt > 1 {
+            format!(", try={}/{}", c.attempt, c.max_attempts)
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "{} {:.1} KB (conn={}ms, ttfb={}ms, body={}ms{})",
+            c.path,
+            c.bytes as f64 / 1024.0,
+            c.conn_ms,
+            c.ttfb_ms,
+            c.body_ms,
+            retry_tag,
+        ));
+    }
+    let total_bytes: usize = calls.iter().map(|c| c.bytes).sum();
+    // Preserve first-seen route order for readable logs.
+    let mut by_route: Vec<(String, usize, usize, u128)> = Vec::new();
+    for c in calls {
+        if let Some(entry) = by_route.iter_mut().find(|(p, _, _, _)| p == &c.path) {
+            entry.1 += 1;
+            entry.2 += c.bytes;
+            entry.3 += c.total_ms;
+        } else {
+            by_route.push((c.path.clone(), 1, c.bytes, c.total_ms));
+        }
+    }
+    let parts: Vec<String> = by_route
+        .into_iter()
+        .map(|(p, n, b, ms)| format!("{p}×{n} {:.1} KB {:.1}s", b as f64 / 1024.0, ms as f64 / 1000.0))
+        .collect();
+    Some(format!(
+        "{} RPCs · {:.1} KB ({})",
+        calls.len(),
+        total_bytes as f64 / 1024.0,
+        parts.join(", "),
+    ))
 }
 
 /// Connect + handshake + response headers ceiling for an external SOCKS5 stream.
@@ -284,9 +380,12 @@ async fn socks_http(
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
-            .map_err(|e| format!("HTTP handshake failed (conn={}ms): {e}", connect_ms))?;
+            .map_err(|e| format!("HTTP handshake failed (conn={}ms): {}", connect_ms, format_error_chain(&e)))?;
+        let (conn_err_tx, conn_err_rx) = tokio::sync::oneshot::channel::<String>();
         let conn_task = AbortOnDrop(tokio::spawn(async move {
-            let _ = conn.await;
+            if let Err(e) = conn.await {
+                let _ = conn_err_tx.send(format_error_chain(&e));
+            }
         }));
 
         let t_req = std::time::Instant::now();
@@ -295,9 +394,10 @@ async fn socks_http(
             .await
             .map_err(|e| {
                 format!(
-                    "Request failed (conn={}ms, req={}ms): {e}",
+                    "Request failed (conn={}ms, req={}ms): {}",
                     connect_ms,
-                    t_req.elapsed().as_millis()
+                    t_req.elapsed().as_millis(),
+                    format_error_chain(&e)
                 )
             })?;
         let ttfb_ms = t_req.elapsed().as_millis();
@@ -309,10 +409,10 @@ async fn socks_http(
                 connect_ms, ttfb_ms
             ));
         }
-        Ok((response, conn_task, connect_ms, ttfb_ms))
+        Ok((response, sender, conn_task, conn_err_rx, connect_ms, ttfb_ms))
     };
 
-    let (response, conn_task, connect_ms, ttfb_ms) =
+    let (response, _sender, conn_task, mut conn_err_rx, connect_ms, ttfb_ms) =
         tokio::time::timeout(SOCKS_HEADER_TIMEOUT, header_phase)
             .await
             .map_err(|_| {
@@ -366,8 +466,17 @@ async fn socks_http(
                 let lim = size_limit
                     .map(|l| format!(" (limit {l})"))
                     .unwrap_or_default();
+                let mut detail = format_error_chain(&e);
+                // Yield briefly once if conn_task is about to report its underlying IO error.
+                if let Ok(conn_detail) = conn_err_rx.try_recv() {
+                    if !detail.contains(&conn_detail) {
+                        detail.push_str(" [conn: ");
+                        detail.push_str(&conn_detail);
+                        detail.push(']');
+                    }
+                }
                 return Err(format!(
-                    "Response body error{lim} after {:.1} KB (conn={}ms, ttfb={}ms, body={}ms): {e}",
+                    "Response body error{lim} after {:.1} KB (conn={}ms, ttfb={}ms, body={}ms): {detail}",
                     bytes.len() as f64 / 1024.0,
                     connect_ms,
                     ttfb_ms,
@@ -400,24 +509,34 @@ async fn socks_http(
     }
 
     let body_ms = t_body.elapsed().as_millis();
+    let total_ms = t0.elapsed().as_millis();
+    drop(_sender);
     drop(conn_task);
 
+    record_socks_call(SocksCallRecord {
+        path: path.to_string(),
+        bytes: bytes.len(),
+        conn_ms: connect_ms,
+        ttfb_ms,
+        body_ms,
+        total_ms,
+        attempt,
+        max_attempts,
+    });
     if path.ends_with(".bin") || t0.elapsed() >= Duration::from_secs(5) {
         let retry_tag = if attempt > 1 {
             format!(", try={attempt}/{max_attempts}")
         } else {
             String::new()
         };
-        let summary = format!(
-            "{path} {:.1} KB (conn={}ms, ttfb={}ms, body={}ms{})",
+        log::info!(
+            "SOCKS {path} {:.1} KB (conn={}ms, ttfb={}ms, body={}ms{})",
             bytes.len() as f64 / 1024.0,
             connect_ms,
             ttfb_ms,
             body_ms,
             retry_tag,
         );
-        log::info!("SOCKS {summary}");
-        record_socks_timing(summary);
     }
     Ok(bytes)
 }
@@ -1000,6 +1119,95 @@ mod tests {
         );
         assert!(parse_url("ftp://x").is_err());
         assert!(parse_url("https://").is_err());
+    }
+
+    #[test]
+    fn socks_batch_summary_formats_single_and_multi_rpc_batches() {
+        let single = vec![SocksCallRecord {
+            path: "/get_blocks.bin".into(),
+            bytes: 10 * 1024 * 1024,
+            conn_ms: 468,
+            ttfb_ms: 641,
+            body_ms: 41404,
+            total_ms: 42513,
+            attempt: 2,
+            max_attempts: 3,
+        }];
+        assert_eq!(
+            format_socks_batch_summary(&single).unwrap(),
+            "/get_blocks.bin 10240.0 KB (conn=468ms, ttfb=641ms, body=41404ms, try=2/3)"
+        );
+
+        let multi = vec![
+            SocksCallRecord {
+                path: "/get_blocks_by_height.bin".into(),
+                bytes: 102_400,
+                conn_ms: 500,
+                ttfb_ms: 600,
+                body_ms: 900,
+                total_ms: 2000,
+                attempt: 1,
+                max_attempts: 3,
+            },
+            SocksCallRecord {
+                path: "/gettransactions".into(),
+                bytes: 307_200,
+                conn_ms: 450,
+                ttfb_ms: 800,
+                body_ms: 1750,
+                total_ms: 3000,
+                attempt: 1,
+                max_attempts: 3,
+            },
+            SocksCallRecord {
+                path: "/gettransactions".into(),
+                bytes: 204_800,
+                conn_ms: 450,
+                ttfb_ms: 700,
+                body_ms: 1350,
+                total_ms: 2500,
+                attempt: 1,
+                max_attempts: 3,
+            },
+            SocksCallRecord {
+                path: "/get_o_indexes.bin".into(),
+                bytes: 102,
+                conn_ms: 500,
+                ttfb_ms: 500,
+                body_ms: 0,
+                total_ms: 1000,
+                attempt: 1,
+                max_attempts: 3,
+            },
+        ];
+        assert_eq!(
+            format_socks_batch_summary(&multi).unwrap(),
+            "4 RPCs · 600.1 KB (/get_blocks_by_height.bin×1 100.0 KB 2.0s, /gettransactions×2 500.0 KB 5.5s, /get_o_indexes.bin×1 0.1 KB 1.0s)"
+        );
+    }
+
+    #[test]
+    fn error_chain_includes_nested_source() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error reading a body from connection")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let err = Outer(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected eof",
+        ));
+        assert_eq!(
+            format_error_chain(&err),
+            "error reading a body from connection: unexpected eof"
+        );
     }
 
     /// Live smoke test against a known monero .onion node. Ignored by default

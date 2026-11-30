@@ -936,6 +936,113 @@ fn proxied_batch_budget(measured_bps: f64) -> u64 {
     ((measured_bps * PROXIED_BATCH_SECS).floor() as u64).max(1)
 }
 
+/// Maximum consecutive failed `/get_blocks.bin` batches tolerated on a node
+/// where bulk has ALREADY succeeded before temporarily switching to height-bulk.
+const MAX_TRANSIENT_BULK_RETRIES: u32 = 3;
+/// Height-bulk batches to complete before automatically re-probing `/get_blocks.bin`
+/// after a transient demotion (backs off 3 → 6 → 10 on consecutive failed re-probes,
+/// resets to 3 as soon as `/get_blocks.bin` succeeds again).
+const BULK_REPROBE_INITIAL_BATCHES: u32 = 3;
+const BULK_REPROBE_MAX_BATCHES: u32 = 10;
+
+/// True when the daemon explicitly rejected `/get_blocks.bin` at the protocol level
+/// (permanent incompatibility) rather than suffering a transient Tor/stream drop.
+fn is_hard_bulk_unsupported(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("http 405")
+        || lower.contains("http 501")
+        || lower.contains("epeeerror")
+        || lower.contains("invalidinterface")
+}
+
+/// Tracks `/get_blocks.bin` health & automatic recovery for the current node so
+/// a single transient Tor/SOCKS body drop never permanently traps a greedy 8+ blk/s
+/// sync in 0.3–0.6 blk/s height-bulk mode.
+#[derive(Debug, Clone)]
+struct BulkRecoveryState {
+    disabled: bool,
+    hard_unsupported: bool,
+    succeeded_count: u64,
+    transient_failures: u32,
+    reprobe_countdown: u32,
+    reprobe_interval: u32,
+    in_reprobe: bool,
+}
+
+impl BulkRecoveryState {
+    fn new() -> Self {
+        Self {
+            disabled: false,
+            hard_unsupported: false,
+            succeeded_count: 0,
+            transient_failures: 0,
+            reprobe_countdown: 0,
+            reprobe_interval: BULK_REPROBE_INITIAL_BATCHES,
+            in_reprobe: false,
+        }
+    }
+
+    fn on_bulk_success(&mut self) {
+        self.succeeded_count = self.succeeded_count.saturating_add(1);
+        self.transient_failures = 0;
+        self.reprobe_countdown = 0;
+        self.reprobe_interval = BULK_REPROBE_INITIAL_BATCHES;
+        self.in_reprobe = false;
+    }
+
+    /// True if this error should retry `/get_blocks.bin` directly with backoff
+    /// rather than demoting immediately to height-bulk.
+    fn can_retry_transient(&self, err: &str) -> bool {
+        !is_hard_bulk_unsupported(err)
+            && !self.in_reprobe
+            && self.succeeded_count > 0
+            && self.transient_failures < MAX_TRANSIENT_BULK_RETRIES
+    }
+
+    /// Record a transient bulk failure and return `(attempt_idx, backoff_secs)`.
+    fn record_transient_failure(&mut self) -> (u32, u64) {
+        self.transient_failures = self.transient_failures.saturating_add(1);
+        let wait_secs = match self.transient_failures {
+            1 => 4,
+            2 => 8,
+            _ => 15,
+        };
+        (self.transient_failures, wait_secs)
+    }
+
+    /// Demote `/get_blocks.bin` to height-bulk. Returns `Some(batches)` when a
+    /// future automatic re-probe is scheduled, or `None` on hard protocol rejection.
+    fn demote(&mut self, err: &str) -> Option<u32> {
+        self.disabled = true;
+        self.in_reprobe = false;
+        if is_hard_bulk_unsupported(err) {
+            self.hard_unsupported = true;
+            self.reprobe_countdown = 0;
+            None
+        } else {
+            self.reprobe_countdown = self.reprobe_interval;
+            Some(self.reprobe_countdown)
+        }
+    }
+
+    /// Advance cooldown after a successful height-bulk batch; returns `true` when
+    /// it's time to re-probe `/get_blocks.bin` on the next batch.
+    fn on_height_bulk_success(&mut self) -> bool {
+        if self.disabled && !self.hard_unsupported && self.reprobe_countdown > 0 {
+            self.reprobe_countdown -= 1;
+            if self.reprobe_countdown == 0 {
+                self.disabled = false;
+                self.transient_failures = 0;
+                self.in_reprobe = true;
+                self.reprobe_interval = (self.reprobe_interval * 2).min(BULK_REPROBE_MAX_BATCHES);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Which blocks of an in-memory batch still need scanning when the watched subaddress
 /// window can widen mid-batch. Each widening bumps a version; a block is (re)visited
 /// while the window version it was last scanned with is older than the current one.
@@ -1285,8 +1392,9 @@ async fn scan_loop<C: DaemonConnector>(
     // so the steady state settles at the sustainable size instead of bouncing.
     let mut bulk_ceiling: u64 = MAX_BULK_BATCH;
     let mut bulk_streak: u32 = 0;
-    let mut bulk_disabled_for_node = false;
+    let mut bulk_recovery = BulkRecoveryState::new();
     let mut height_bulk_disabled_for_node = false;
+    let mut fallback_pool_checked = !fast_sync;
     const GROW_PROBE_STREAK: u32 = 6;
 
     // One-shot spend-detection diagnostics (filter the console for "KIDIAG"):
@@ -1519,7 +1627,7 @@ async fn scan_loop<C: DaemonConnector>(
                 None => bulk_batch,
             }
         };
-        let use_bulk = fast_sync && !bulk_disabled_for_node;
+        let use_bulk = fast_sync && !bulk_recovery.disabled;
         let use_height_bulk = !use_bulk && !height_bulk_disabled_for_node && pool.len() == 1;
         let per_block_default = if use_height_bulk {
             20
@@ -1589,6 +1697,9 @@ async fn scan_loop<C: DaemonConnector>(
             ),
         );
 
+        if proxied {
+            crate::tor::reset_socks_batch_stats();
+        }
         let mut fetch_start = std::time::Instant::now();
         // Set when a timeout pause already ran for this batch (the fallback branch),
         // so its own failure doesn't pause a second time.
@@ -1616,6 +1727,7 @@ async fn scan_loop<C: DaemonConnector>(
                 Ok((blocks, Some(e), ignored)) => {
                     // Some streams arrived, a later one didn't: scan what's contiguous,
                     // fetch the rest next round. Progress, but not a clean batch.
+                    bulk_recovery.on_bulk_success();
                     let rl = super::fetch_health::is_rate_limited(&e);
                     let drop_stream = rl || is_stream_congestion(&e);
                     super::fetch_health::with(&node_url, |h| {
@@ -1635,6 +1747,7 @@ async fn scan_loop<C: DaemonConnector>(
                     Ok(blocks)
                 }
                 Ok((blocks, None, ignored)) => {
+                    bulk_recovery.on_bulk_success();
                     batch_end = scan_height + blocks.len() as u64 - 1;
                     if ignored {
                         let first_detect = super::fetch_health::with(&node_url, |h| {
@@ -1677,7 +1790,7 @@ async fn scan_loop<C: DaemonConnector>(
                     }
                     continue;
                 }
-                Err(e) if (!ignores_max_block_count && sub_size > min_bulk) || bulk_streams > 1 => {
+                Err(e) if !is_hard_bulk_unsupported(&e) && ((!ignores_max_block_count && sub_size > min_bulk) || bulk_streams > 1) => {
                     // Concurrent responses overwhelmed the circuit/node: shrink batch size
                     // AND halve concurrent streams on timeout/stall/body-drop down to 1 stream
                     // so a slow `.onion` or pre-0.18.4.3 node isn't hammered in parallel.
@@ -1696,10 +1809,45 @@ async fn scan_loop<C: DaemonConnector>(
                     }
                     continue;
                 }
+                Err(e) if bulk_recovery.can_retry_transient(&e) => {
+                    // `get_blocks.bin` already proved it works on this node (e.g. delivering
+                    // ~500 blocks/batch at ~8 blk/s). One transient Tor/stream drop must NOT
+                    // demote us to slow height-bulk: back off briefly and retry bulk directly
+                    // (without shrinking sub_size when the node ignores max_block_count).
+                    let (attempt_idx, wait_secs) = bulk_recovery.record_transient_failure();
+                    emit_log(
+                        &app,
+                        "Sync",
+                        "warn",
+                        &format!(
+                            "⚡ get_blocks.bin transient failure {}/{} on {} ({:?}) — retrying bulk in {}s ({} prior bulk batch(es) succeeded)",
+                            attempt_idx,
+                            MAX_TRANSIENT_BULK_RETRIES,
+                            node_label,
+                            e,
+                            wait_secs,
+                            bulk_recovery.succeeded_count,
+                        ),
+                    );
+                    if !backoff_wait(
+                        &app,
+                        &node_label,
+                        wait_secs,
+                        generation,
+                        bulk_streams,
+                    )
+                    .await
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 Err(e) => {
-                    // Even 1-stream floor bulk failed: this node can't serve bulk within
-                    // the deadline (e.g. monerod < 0.18.4.3 ignoring max_block_count over Tor).
-                    if pool.len() == 1 {
+                    // Persistent bulk failure (or hard endpoint rejection): check fallback
+                    // pool once (only logs when extra nodes are actually available — never
+                    // claims a fallback pool when pinned to a single custom node).
+                    if pool.len() == 1 && !fallback_pool_checked {
+                        fallback_pool_checked = true;
                         pool = build_fallback_pool(
                             &app,
                             connector,
@@ -1708,20 +1856,43 @@ async fn scan_loop<C: DaemonConnector>(
                             fetch_concurrency,
                         )
                         .await;
-                        emit_log(
-                            &app,
-                            "Sync",
-                            "info",
-                            &format!("🔗 Fallback pool ready: {} nodes", pool.len()),
-                        );
+                        if pool.len() > 1 {
+                            emit_log(
+                                &app,
+                                "Sync",
+                                "info",
+                                &format!("🔗 Fallback pool ready: {} nodes", pool.len()),
+                            );
+                        }
                     }
                     if pool.len() == 1 {
-                        // Single pinned/custom node: switch from get_blocks.bin (which older
-                        // monerod < 0.18.4.3 ignores max_block_count on) to height-bounded
-                        // get_blocks_by_height.bin + batched pruned txs.
-                        bulk_disabled_for_node = true;
+                        // Single pinned/custom node: switch to height-bounded bulk
+                        // (`get_blocks_by_height.bin`). Reset EMA so ETA immediately reflects
+                        // height-bulk throughput; for transient errors, schedule automatic
+                        // re-probe of `get_blocks.bin` after a short cooldown.
+                        throughput_measured = false;
                         reraise_for_bulk = false;
-                        emit_log(&app, "Sync", "warn", &format!("⚡ get_blocks.bin unavailable on {} even at 1 stream × {} blocks ({:?}) — switching to height-bounded bulk (get_blocks_by_height.bin)", node_label, min_bulk, e));
+                        if let Some(reprobe_after) = bulk_recovery.demote(&e) {
+                            emit_log(
+                                &app,
+                                "Sync",
+                                "warn",
+                                &format!(
+                                    "⚡ get_blocks.bin failed on {} ({:?}) — temporarily switching to height-bounded bulk (will re-probe get_blocks.bin after {} height-bulk batches)",
+                                    node_label, e, reprobe_after
+                                ),
+                            );
+                        } else {
+                            emit_log(
+                                &app,
+                                "Sync",
+                                "warn",
+                                &format!(
+                                    "⚡ get_blocks.bin unsupported on {} ({:?}) — switching to height-bounded bulk (get_blocks_by_height.bin)",
+                                    node_label, e
+                                ),
+                            );
+                        }
                     } else {
                         reraise_for_bulk = true;
                         bulk_batch = start_bulk;
@@ -1734,6 +1905,9 @@ async fn scan_loop<C: DaemonConnector>(
                     if pool.len() == 1 && !height_bulk_disabled_for_node {
                         batch_end = batch_end.min(scan_height + 19);
                         emit_log(&app, "Sync", "info", &format!("📥 Height-bulk blocks {}-{} / {}", scan_height, batch_end, daemon_height));
+                        if proxied {
+                            crate::tor::reset_socks_batch_stats();
+                        }
                         fetch_start = std::time::Instant::now();
                         match height_bulk_deadline(&daemon, (scan_height as usize)..=(batch_end as usize), 10, 1).await {
                             Ok((blocks, Some(he))) => {
@@ -1745,6 +1919,7 @@ async fn scan_loop<C: DaemonConnector>(
                             Ok((blocks, None)) => Ok(blocks),
                             Err(he) => {
                                 height_bulk_disabled_for_node = true;
+                                throughput_measured = false;
                                 emit_log(&app, "Sync", "warn", &format!("⚡ Height-bulk failed ({}) — falling back to per-block sync", he));
                                 Err(he)
                             }
@@ -1759,6 +1934,9 @@ async fn scan_loop<C: DaemonConnector>(
                         };
                         batch_end = batch_end.min(scan_height + per_block_max - 1);
                         emit_log(&app, "Sync", "info", &format!("📥 Per-block blocks {}-{} / {}", scan_height, batch_end, daemon_height));
+                        if proxied {
+                            crate::tor::reset_socks_batch_stats();
+                        }
                         fetch_start = std::time::Instant::now();
                         match parallel_per_block_deadline(&pool, (scan_height as usize)..=(batch_end as usize)).await {
                             Ok((blocks, Some(pe))) => {
@@ -1780,13 +1958,24 @@ async fn scan_loop<C: DaemonConnector>(
                     partial_batch = true;
                     batch_end = scan_height + blocks.len() as u64 - 1;
                     emit_log(&app, "Sync", "warn", &format!("⚡ Kept height-bulk {}-{}; later chunk failed ({}) — continuing from {}", scan_height, batch_end, he, batch_end + 1));
+                    if bulk_recovery.on_height_bulk_success() {
+                        throughput_measured = false;
+                        emit_log(&app, "Sync", "info", &format!("🔄 Re-probing get_blocks.bin on {} after height-bulk cooldown", node_label));
+                    }
                     Ok(blocks)
                 }
-                Ok((blocks, None)) => Ok(blocks),
+                Ok((blocks, None)) => {
+                    if bulk_recovery.on_height_bulk_success() {
+                        throughput_measured = false;
+                        emit_log(&app, "Sync", "info", &format!("🔄 Re-probing get_blocks.bin on {} after height-bulk cooldown", node_label));
+                    }
+                    Ok(blocks)
+                }
                 Err(he) => {
                     // Only disable height-bulk if the node actually rejects the endpoint (not a transient timeout/reset).
                     if !is_timeout(&he) && (he.contains("HTTP 404") || he.contains("EpeeError") || he.contains("status")) {
                         height_bulk_disabled_for_node = true;
+                        throughput_measured = false;
                         emit_log(&app, "Sync", "warn", &format!("⚡ Height-bulk unsupported on {} ({}) — switching to per-block sync", node_label, he));
                     }
                     Err(he)
@@ -1821,7 +2010,7 @@ async fn scan_loop<C: DaemonConnector>(
                     0.0
                 };
                 let timing_suffix = if proxied {
-                    crate::tor::take_last_socks_timing()
+                    crate::tor::take_socks_batch_summary()
                         .map(|s| format!(" · {s}"))
                         .unwrap_or_default()
                 } else {
@@ -2799,5 +2988,74 @@ mod pinned_hint_tests {
         assert!(pinned_hint("rpc.mnr.network", "node refused: HTTP 401 · unknown token (-32600)").unwrap().contains("new token"));
         assert_eq!(pinned_hint("rpc.mnr.network", "daemon init failed: timeout"), None);
         assert_eq!(pinned_hint("node.example.org", expired), None);
+    }
+}
+
+#[cfg(test)]
+mod bulk_recovery_tests {
+    use super::{is_hard_bulk_unsupported, BulkRecoveryState, MAX_TRANSIENT_BULK_RETRIES};
+
+    #[test]
+    fn transient_body_drops_retry_before_demoting_and_reprobe_back_to_bulk() {
+        let mut st = BulkRecoveryState::new();
+        let body_err = "Response body error after 1140.3 KB: error reading a body from connection: unexpected EOF";
+        assert!(!is_hard_bulk_unsupported(body_err));
+
+        // Before any bulk batch has ever succeeded, a floor failure demotes immediately
+        // (handled by shrink loop earlier) — but schedules an automatic re-probe.
+        assert!(!st.can_retry_transient(body_err));
+
+        // Once bulk succeeds (e.g. greedy ~500 blocks/batch), transient failures retry 3x
+        // with escalating backoff instead of demoting on the first drop.
+        st.on_bulk_success();
+        let mut waits = Vec::new();
+        for expected_try in 1..=MAX_TRANSIENT_BULK_RETRIES {
+            assert!(st.can_retry_transient(body_err));
+            let (idx, wait) = st.record_transient_failure();
+            assert_eq!(idx, expected_try);
+            waits.push(wait);
+        }
+        assert_eq!(waits, vec![4, 8, 15]);
+        assert!(!st.can_retry_transient(body_err));
+
+        // After 3 consecutive transient batch failures, temporarily demote with 3-batch cooldown.
+        assert_eq!(st.demote(body_err), Some(3));
+        assert!(st.disabled);
+
+        // 3 successful height-bulk batches trigger automatic re-probe of get_blocks.bin.
+        assert!(!st.on_height_bulk_success());
+        assert!(!st.on_height_bulk_success());
+        assert!(st.on_height_bulk_success());
+        assert!(!st.disabled);
+        assert!(st.in_reprobe);
+
+        // A failed re-probe returns immediately to height-bulk (no 3x retry loop) with
+        // backed-off cooldown (6 batches).
+        assert!(!st.can_retry_transient(body_err));
+        assert_eq!(st.demote(body_err), Some(6));
+
+        // Once re-probe succeeds, cooldown resets back to 3 batches.
+        for _ in 0..5 {
+            assert!(!st.on_height_bulk_success());
+        }
+        assert!(st.on_height_bulk_success());
+        st.on_bulk_success();
+        assert!(!st.in_reprobe);
+        assert_eq!(st.reprobe_interval, 3);
+    }
+
+    #[test]
+    fn hard_protocol_rejection_demotes_permanently_without_reprobe() {
+        let mut st = BulkRecoveryState::new();
+        st.on_bulk_success();
+        let hard = "InterfaceError(\"HTTP 404 (conn=100ms, ttfb=200ms)\")";
+        assert!(is_hard_bulk_unsupported(hard));
+        assert!(!st.can_retry_transient(hard));
+        assert_eq!(st.demote(hard), None);
+        assert!(st.hard_unsupported);
+        for _ in 0..20 {
+            assert!(!st.on_height_bulk_success());
+        }
+        assert!(st.disabled);
     }
 }
