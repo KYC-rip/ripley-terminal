@@ -393,6 +393,92 @@ impl<T: HttpTransport> MoneroDaemon<T> {
     Ok(res)
   }
 
+  /// Like [`Self::bulk_scannable_blocks_trusting_node`], but performs a SINGLE
+  /// `get_blocks.bin` call starting at `start` (hinting `max_block_count = hint_count`)
+  /// and **keeps every contiguous block the daemon returns** up to `max_end` instead of
+  /// discarding surplus blocks when a daemon (`monerod < 0.18.4.3`) ignores
+  /// `max_block_count`.
+  ///
+  /// Returns `(blocks, server_ignored_limit)` where `server_ignored_limit` is `true`
+  /// when the daemon returned strictly more blocks than requested (`hint_count` clamped
+  /// to `max_end - start + 1`).
+  pub async fn bulk_scannable_blocks_trusting_node_greedy(
+    &self,
+    start: usize,
+    max_end: usize,
+    hint_count: usize,
+  ) -> Result<(Vec<ScannableBlock>, bool), InterfaceError> {
+    if start == 0 {
+      Err(InterfaceError::InternalError(
+        "attempting to fetch contiguous blocks from 0".to_owned(),
+      ))?;
+    }
+    let Some(span_sub_one) = max_end.checked_sub(start) else {
+      return Ok((vec![], false));
+    };
+    let Some(max_possible) = span_sub_one.checked_add(1) else {
+      Err(InterfaceError::InternalError(
+        "requested more blocks than representable in a `usize`".to_owned(),
+      ))?
+    };
+    let requested = hint_count.max(1).min(max_possible);
+
+    let Ok(start_u64) = u64::try_from(start) else {
+      Err(InterfaceError::InternalError("start block wasn't representable in a `u64`".to_owned()))?
+    };
+    let Ok(requested_u64) = u64::try_from(requested) else {
+      Err(InterfaceError::InternalError(
+        "amount of requested blocks wasn't representable in a `u64`".to_owned(),
+      ))?
+    };
+
+    let expected_request_header_len = 32;
+    let expected_request_len = expected_request_header_len + 8 + 25;
+    let mut request = Vec::with_capacity(expected_request_len);
+    request.extend(epee::HEADER);
+    request.push(epee::VERSION);
+    request.push(3 << 2);
+
+    request.push(epee_key_len!("prune"));
+    request.extend("prune".as_bytes());
+    #[expect(clippy::as_conversions)]
+    request.push(epee::Type::Bool as u8);
+    request.push(1);
+    request.push(epee_key_len!("start_height"));
+    request.extend("start_height".as_bytes());
+    #[expect(clippy::as_conversions)]
+    request.push(epee::Type::Uint64 as u8);
+    debug_assert_eq!(expected_request_header_len, request.len());
+
+    request.extend(start_u64.to_le_bytes());
+
+    request.push(epee_key_len!("max_block_count"));
+    request.extend("max_block_count".as_bytes());
+    #[expect(clippy::as_conversions)]
+    request.push(epee::Type::Uint64 as u8);
+    request.extend(requested_u64.to_le_bytes());
+    debug_assert_eq!(expected_request_len, request.len());
+
+    let epee = self.bin_call("get_blocks.bin", request, MAX_RESPONSE_SIZE).await?;
+
+    let Some(mut blocks) = epee::extract_scannable_blocks_trusting_node(&epee)? else {
+      return Err(InterfaceError::InvalidInterface(
+        "node returned no blocks for get_blocks.bin".to_owned(),
+      ));
+    };
+    if blocks.is_empty() {
+      Err(InterfaceError::InvalidInterface(
+        "received zero blocks when requesting multiple".to_owned(),
+      ))?;
+    }
+    let server_ignored_limit = blocks.len() > requested;
+    if blocks.len() > max_possible {
+      blocks.truncate(max_possible);
+    }
+
+    Ok((blocks, server_ignored_limit))
+  }
+
   /// Height-bounded, cryptographically validated bulk fetch using `get_blocks_by_height.bin`
   /// + batched `get_transactions(prune=true)` + a SINGLE `get_o_indexes.bin` for the entire
   /// contiguous range.

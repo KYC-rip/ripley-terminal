@@ -190,6 +190,8 @@ impl HttpTransport for SocksTransport {
                     &path,
                     body.clone(),
                     response_size_limit,
+                    attempt,
+                    SOCKS_POST_ATTEMPTS,
                 )
                 .await
                 {
@@ -233,8 +235,19 @@ pub fn take_last_socks_timing() -> Option<String> {
         .and_then(|mut g| g.take())
 }
 
+/// Connect + handshake + response headers ceiling for an external SOCKS5 stream.
+const SOCKS_HEADER_TIMEOUT: Duration = Duration::from_secs(45);
+/// Per-chunk idle/stall ceiling while streaming a response body over SOCKS5:
+/// aborts dead/stalled sockets in 25 s instead of waiting 60 s, while allowing
+/// steady ~10.7 MB `.bin` transfers over slow Tor circuits to finish cleanly.
+const SOCKS_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Overall body ceiling for large binary RPCs (e.g. `get_blocks.bin`, `get_output_distribution.bin`).
+const SOCKS_BIN_BODY_CAP: Duration = Duration::from_secs(120);
+
 /// Issue a single HTTP/1.1 request to host:port through a fresh SOCKS5h stream
-/// with `Connection: close` and per-phase timing diagnostics (connect / headers / body).
+/// with `Connection: close`, phase-aware streaming timeouts, and per-phase
+/// diagnostics (`conn`, `ttfb`, `body`, bytes received) on both success and failure.
+#[allow(clippy::too_many_arguments)]
 async fn socks_http(
     proxy: &str,
     method: Method,
@@ -243,6 +256,8 @@ async fn socks_http(
     path: &str,
     body: Vec<u8>,
     size_limit: Option<usize>,
+    attempt: u32,
+    max_attempts: u32,
 ) -> Result<Vec<u8>, String> {
     let content_length = body.len();
     let request = Request::builder()
@@ -255,16 +270,21 @@ async fn socks_http(
         .map_err(|e| format!("Failed to build request: {e}"))?;
 
     let t0 = std::time::Instant::now();
-    let exchange = async {
+    let header_phase = async {
         let stream = Socks5Stream::connect(proxy, (host, port))
             .await
-            .map_err(|e| format!("SOCKS connect to {host}:{port} via {proxy} failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "SOCKS connect to {host}:{port} via {proxy} failed ({}ms): {e}",
+                    t0.elapsed().as_millis()
+                )
+            })?;
         let connect_ms = t0.elapsed().as_millis();
 
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
-            .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+            .map_err(|e| format!("HTTP handshake failed (conn={}ms): {e}", connect_ms))?;
         let conn_task = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
         }));
@@ -273,52 +293,133 @@ async fn socks_http(
         let response = sender
             .send_request(request)
             .await
-            .map_err(|e| format!("Request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Request failed (conn={}ms, req={}ms): {e}",
+                    connect_ms,
+                    t_req.elapsed().as_millis()
+                )
+            })?;
         let ttfb_ms = t_req.elapsed().as_millis();
 
         let status = response.status();
         if !status.is_success() {
-            return Err(format!("HTTP {status}"));
+            return Err(format!(
+                "HTTP {status} (conn={}ms, ttfb={}ms)",
+                connect_ms, ttfb_ms
+            ));
         }
+        Ok((response, conn_task, connect_ms, ttfb_ms))
+    };
 
-        let t_body = std::time::Instant::now();
-        let incoming = response.into_body();
-        let collected = match size_limit {
-            Some(limit) => Limited::new(incoming, limit)
-                .collect()
-                .await
-                .map_err(|e| format!("Response body error (limit {limit}): {e}"))?,
-            None => incoming
-                .collect()
-                .await
-                .map_err(|e| format!("Response body error: {e}"))?,
-        };
-        let body_ms = t_body.elapsed().as_millis();
-        drop(conn_task);
+    let (response, conn_task, connect_ms, ttfb_ms) =
+        tokio::time::timeout(SOCKS_HEADER_TIMEOUT, header_phase)
+            .await
+            .map_err(|_| {
+                format!(
+                    "SOCKS headers to {host}:{port}{path} timed out after {}s",
+                    SOCKS_HEADER_TIMEOUT.as_secs()
+                )
+            })??;
 
-        let bytes = collected.to_bytes().to_vec();
-        if path.ends_with(".bin") || t0.elapsed() >= Duration::from_secs(5) {
-            let summary = format!(
-                "{path} {:.1} KB (conn={}ms, ttfb={}ms, body={}ms)",
+    let t_body = std::time::Instant::now();
+    let body_cap = if path.ends_with(".bin") {
+        SOCKS_BIN_BODY_CAP
+    } else {
+        TOR_REQUEST_TIMEOUT
+    };
+    let body_deadline = tokio::time::Instant::now() + body_cap;
+    let mut incoming = response.into_body();
+    let mut bytes: Vec<u8> = Vec::new();
+
+    loop {
+        let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "SOCKS body to {host}:{port}{path} timed out after {}s at {:.1} KB (conn={}ms, ttfb={}ms, body={}ms)",
+                body_cap.as_secs(),
                 bytes.len() as f64 / 1024.0,
                 connect_ms,
                 ttfb_ms,
-                body_ms,
-            );
-            log::info!("SOCKS {summary}");
-            record_socks_timing(summary);
+                t_body.elapsed().as_millis(),
+            ));
         }
-        Ok(bytes)
-    };
+        let step_timeout = SOCKS_BODY_IDLE_TIMEOUT.min(remaining);
+        match tokio::time::timeout(step_timeout, incoming.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if let Some(limit) = size_limit {
+                        if bytes.len().saturating_add(data.len()) > limit {
+                            return Err(format!(
+                                "Response body error (limit {limit}): length limit exceeded at {:.1} KB (conn={}ms, ttfb={}ms, body={}ms)",
+                                (bytes.len() + data.len()) as f64 / 1024.0,
+                                connect_ms,
+                                ttfb_ms,
+                                t_body.elapsed().as_millis(),
+                            ));
+                        }
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+            }
+            Ok(Some(Err(e))) => {
+                let lim = size_limit
+                    .map(|l| format!(" (limit {l})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Response body error{lim} after {:.1} KB (conn={}ms, ttfb={}ms, body={}ms): {e}",
+                    bytes.len() as f64 / 1024.0,
+                    connect_ms,
+                    ttfb_ms,
+                    t_body.elapsed().as_millis(),
+                ));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                let body_ms = t_body.elapsed().as_millis();
+                if remaining <= SOCKS_BODY_IDLE_TIMEOUT {
+                    return Err(format!(
+                        "SOCKS body to {host}:{port}{path} timed out after {}s at {:.1} KB (conn={}ms, ttfb={}ms, body={}ms)",
+                        body_cap.as_secs(),
+                        bytes.len() as f64 / 1024.0,
+                        connect_ms,
+                        ttfb_ms,
+                        body_ms,
+                    ));
+                }
+                return Err(format!(
+                    "SOCKS body to {host}:{port}{path} stalled ({}s idle) after {:.1} KB (conn={}ms, ttfb={}ms, body={}ms)",
+                    SOCKS_BODY_IDLE_TIMEOUT.as_secs(),
+                    bytes.len() as f64 / 1024.0,
+                    connect_ms,
+                    ttfb_ms,
+                    body_ms,
+                ));
+            }
+        }
+    }
 
-    tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
-        .await
-        .map_err(|_| {
-            format!(
-                "SOCKS request to {host}:{port}{path} timed out after {}s",
-                TOR_REQUEST_TIMEOUT.as_secs()
-            )
-        })?
+    let body_ms = t_body.elapsed().as_millis();
+    drop(conn_task);
+
+    if path.ends_with(".bin") || t0.elapsed() >= Duration::from_secs(5) {
+        let retry_tag = if attempt > 1 {
+            format!(", try={attempt}/{max_attempts}")
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "{path} {:.1} KB (conn={}ms, ttfb={}ms, body={}ms{})",
+            bytes.len() as f64 / 1024.0,
+            connect_ms,
+            ttfb_ms,
+            body_ms,
+            retry_tag,
+        );
+        log::info!("SOCKS {summary}");
+        record_socks_timing(summary);
+    }
+    Ok(bytes)
 }
 
 /// Issue a single HTTP/1.1 request over a fresh Tor stream and return the body.

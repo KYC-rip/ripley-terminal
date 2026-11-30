@@ -17,14 +17,16 @@ pub fn is_rate_limited(err: &str) -> bool {
 }
 
 /// Fast-sync streams for a fresh node: 4 on clearnet, 3 on mnr.network (Pro cap),
-/// and 2 on `.onion` nodes (where 4 simultaneous `get_blocks.bin` streams overwhelm
-/// a single Tor/Whonix circuit — ticket #8175618389).
+/// and 1 on `.onion` nodes. All streams to a `.onion` hidden service share one
+/// 6-hop rendezvous circuit (~250–350 KB/s), so 2+ concurrent multi-MB `get_blocks.bin`
+/// transfers double in-flight bytes, cause mid-body drops, and waste 100% of Stream 2
+/// on `monerod < 0.18.4.3` nodes that ignore `max_block_count` (ticket #8175618389).
 pub fn initial_streams(url: &str) -> usize {
     let host = host_of(url);
     if host == "rpc.mnr.network" {
         3
     } else if host.ends_with(".onion") {
-        2
+        1
     } else {
         4
     }
@@ -41,6 +43,10 @@ pub struct NodeHealth {
     /// Consecutive failed fetches with no progress in between.
     pub fails: u32,
     pub streams: usize,
+    /// True once the node returned more blocks than `max_block_count` on
+    /// `get_blocks.bin` (`monerod < 0.18.4.3`). Pins `streams = 1` permanently
+    /// so we never issue overlapping ~10.7 MB responses in parallel.
+    pub ignores_max_block_count: bool,
     start_streams: usize,
     clean: u32,
 }
@@ -48,7 +54,23 @@ pub struct NodeHealth {
 impl NodeHealth {
     pub fn new(start_streams: usize) -> Self {
         let s = start_streams.max(1);
-        Self { fails: 0, streams: s, start_streams: s, clean: 0 }
+        Self {
+            fails: 0,
+            streams: s,
+            ignores_max_block_count: false,
+            start_streams: s,
+            clean: 0,
+        }
+    }
+
+    /// Record that this node ignores `max_block_count` on `get_blocks.bin`,
+    /// pinning it to 1 greedy stream permanently so we keep all ~500–1000
+    /// returned blocks without launching redundant overlapping streams.
+    pub fn mark_ignores_max_block_count(&mut self) {
+        self.ignores_max_block_count = true;
+        self.streams = 1;
+        self.start_streams = 1;
+        self.clean = 0;
     }
 
     /// Blocks arrived (a whole batch or a prefix of one).
@@ -283,13 +305,27 @@ mod tests {
     }
 
     #[test]
-    fn onion_nodes_start_at_two_streams_and_timeout_halves_to_one() {
-        assert_eq!(initial_streams("http://example1234567890.onion:18089"), 2);
-        let mut h = NodeHealth::new(initial_streams("http://example1234567890.onion:18089"));
-        assert_eq!(h.streams, 2);
-        let (wait1, s1) = h.timeout_backoff();
-        assert_eq!((wait1, s1), (0, 1));
-        let (wait2, s2) = h.timeout_backoff();
-        assert_eq!((wait2, s2), (15, 1));
+    fn onion_nodes_start_at_one_stream_and_timeout_halves_multi_stream() {
+        assert_eq!(initial_streams("http://example1234567890.onion:18089"), 1);
+        let mut onion = NodeHealth::new(initial_streams("http://example1234567890.onion:18089"));
+        assert_eq!(onion.streams, 1);
+        assert_eq!(onion.timeout_backoff(), (0, 1));
+        assert_eq!(onion.timeout_backoff(), (15, 1));
+
+        let mut clear = NodeHealth::new(4);
+        assert_eq!(clear.timeout_backoff(), (0, 2));
+        assert_eq!(clear.timeout_backoff(), (15, 1));
+    }
+
+    #[test]
+    fn ignores_max_block_count_pins_single_stream_permanently() {
+        let mut h = NodeHealth::new(4);
+        h.mark_ignores_max_block_count();
+        assert!(h.ignores_max_block_count);
+        assert_eq!(h.streams, 1);
+        for _ in 0..20 {
+            h.progress();
+        }
+        assert_eq!(h.streams, 1);
     }
 }

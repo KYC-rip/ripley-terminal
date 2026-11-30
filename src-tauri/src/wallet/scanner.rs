@@ -733,20 +733,62 @@ where
     }
 }
 
-/// Fast-sync bulk fetch, parallelized with a hard `FETCH_DEADLINE`. Preserves any
+/// Fast-sync bulk fetch, parallelized with a hard deadline. Preserves any
 /// contiguous sub-range prefix that completed before a later stream timed out or
-/// failed (ticket #8175618389).
+/// failed (ticket #8175618389), AND keeps every extra block a daemon returns when
+/// it ignores `max_block_count` (`monerod < 0.18.4.3`) instead of discarding 95%+
+/// of a ~10.7 MB `/get_blocks.bin` response.
+///
+/// Returns `Ok((blocks, optional_tail_error, server_ignored_limit))`.
 async fn bulk_parallel_deadline<T>(
     daemon: &MoneroDaemon<T>,
     range: RangeInclusive<usize>,
+    max_end: usize,
     sub_size: usize,
     streams: usize,
-) -> Result<(Vec<ScannableBlock>, Option<String>), String>
+    proxied: bool,
+) -> Result<(Vec<ScannableBlock>, Option<String>, bool), String>
 where
     T: HttpTransport + Clone + Send + Sync + 'static,
 {
     use futures::stream::StreamExt;
     let (start, end) = (*range.start(), *range.end());
+    let max_end = max_end.max(end);
+    let streams = streams.max(1);
+
+    // Single-stream path (`.onion` nodes, nodes that ignore `max_block_count`, or
+    // degraded 1-stream fallback): one greedy `/get_blocks.bin` call that keeps
+    // every contiguous block the node returns up to `max_end` (never throwing away
+    // ~450–990 already-downloaded blocks), with headroom for slow Tor circuits
+    // (while `socks_http` still aborts dead sockets in 25 s via its idle timeout).
+    if streams == 1 {
+        let hint = end.saturating_sub(start).saturating_add(1);
+        let limit = if proxied {
+            GREEDY_BULK_DEADLINE
+        } else {
+            FETCH_DEADLINE
+        };
+        return match tokio::time::timeout(
+            limit,
+            daemon.bulk_scannable_blocks_trusting_node_greedy(start, max_end, hint),
+        )
+        .await
+        {
+            Ok(Ok((blocks, ignored))) => {
+                if blocks.is_empty() {
+                    Err("empty bulk batch".into())
+                } else {
+                    Ok((blocks, None, ignored))
+                }
+            }
+            Ok(Err(e)) => Err(format!("{e:?}")),
+            Err(_) => Err(format!(
+                "watchdog: fetch exceeded {}s — node/circuit stalled, recovering",
+                limit.as_secs()
+            )),
+        };
+    }
+
     let sub_size = sub_size.max(1);
     let mut subs: Vec<RangeInclusive<usize>> = Vec::new();
     let mut s = start;
@@ -758,17 +800,42 @@ where
     let mut stream = futures::stream::iter(subs)
         .map(|sub| {
             let d = daemon.clone();
-            async move { d.bulk_scannable_blocks_trusting_node(sub).await }
+            let sub_start = *sub.start();
+            let expected = sub.end().saturating_sub(sub_start).saturating_add(1);
+            async move {
+                (
+                    expected,
+                    d.bulk_scannable_blocks_trusting_node_greedy(sub_start, max_end, expected)
+                        .await,
+                )
+            }
         })
-        .buffered(streams.max(1));
+        .buffered(streams);
 
     let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
     let mut blocks = Vec::new();
     let mut err: Option<String> = None;
+    let mut server_ignored_limit = false;
     loop {
         match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Ok(chunk))) => blocks.extend(chunk),
-            Ok(Some(Err(e))) => {
+            Ok(Some((expected, Ok((chunk, ignored))))) => {
+                let got = chunk.len();
+                blocks.extend(chunk);
+                if ignored {
+                    // Node ignored `max_block_count` and returned a full ~10.7 MB
+                    // batch covering this sub-range and well beyond: keep every
+                    // block and drop any redundant parallel streams immediately.
+                    server_ignored_limit = true;
+                    break;
+                }
+                if got < expected {
+                    // Node hit its own tx-count cap (20,000 txs) before filling
+                    // `expected`; stop here so the returned slice stays strictly
+                    // contiguous with zero gap before the next sub-range.
+                    break;
+                }
+            }
+            Ok(Some((_, Err(e)))) => {
                 err = Some(format!("{e:?}"));
                 break;
             }
@@ -785,7 +852,7 @@ where
     if blocks.is_empty() {
         Err(err.unwrap_or_else(|| "empty bulk batch".into()))
     } else {
-        Ok((blocks, err))
+        Ok((blocks, err, server_ignored_limit))
     }
 }
 
@@ -932,7 +999,13 @@ impl DiscoveryCursor {
 const PROXIED_TIMEOUT_PAUSE: Duration = Duration::from_secs(20);
 
 fn is_timeout(err: &str) -> bool {
-    err.contains("watchdog") || err.contains("timed out")
+    err.contains("watchdog") || err.contains("timed out") || err.contains("stalled")
+}
+
+/// True when a stream error points to concurrent-stream / circuit saturation
+/// (timeout, stall, or mid-body connection drop) so we immediately shed a stream.
+fn is_stream_congestion(err: &str) -> bool {
+    is_timeout(err) || err.contains("Response body error") || err.contains("SOCKS")
 }
 
 async fn proxied_timeout_pause(app: &AppHandle, proxied: bool, err: &str) {
@@ -1011,6 +1084,10 @@ fn start_beyond_tip(scan_height: u64, daemon_height: u64) -> bool {
 /// Healthy bulk/per-block batches finish in ~10–50s even over Tor; this only trips
 /// on a genuinely stalled node/circuit.
 const FETCH_DEADLINE: Duration = Duration::from_secs(75);
+/// Ceiling for a single proxied greedy `/get_blocks.bin` transfer (~10.7 MB / ~500–1000
+/// blocks on nodes that ignore `max_block_count`). Dead sockets still abort in 25 s via
+/// `socks_http`'s per-frame idle timeout; this only caps steady low-KB/s transfers.
+const GREEDY_BULK_DEADLINE: Duration = Duration::from_secs(135);
 
 /// Ask the daemon which key images are spent via the `is_key_image_spent` RPC.
 /// Returns the spent_status array (0 = unspent, 1 = spent on-chain, 2 = spent in
@@ -1427,12 +1504,20 @@ async fn scan_loop<C: DaemonConnector>(
         // On a proxied route, once throughput is known, no batch may need more than
         // PROXIED_BATCH_SECS at that rate.
         let budget = (proxied && throughput_measured).then(|| proxied_batch_budget(measured_bps));
-        let bulk_streams = super::fetch_health::with(&node_url, |h| h.streams);
+        let (bulk_streams, ignores_max_block_count) = super::fetch_health::with(&node_url, |h| {
+            (h.streams, h.ignores_max_block_count)
+        });
         // Sub-range size for this bulk batch (fast sync): the adaptive size, clamped
-        // to the time budget split across the concurrent streams.
-        let sub_size: u64 = match budget {
-            Some(b) => bulk_batch.min((b / bulk_streams as u64).max(min_bulk)),
-            None => bulk_batch,
+        // to the time budget split across the concurrent streams. If the node is known
+        // to ignore `max_block_count`, hint up to `MAX_BULK_BATCH` on 1 greedy stream
+        // so the log reflects the real response size we're pulling.
+        let sub_size: u64 = if ignores_max_block_count {
+            MAX_BULK_BATCH.min(gap.max(1))
+        } else {
+            match budget {
+                Some(b) => bulk_batch.min((b / bulk_streams as u64).max(min_bulk)),
+                None => bulk_batch,
+            }
         };
         let use_bulk = fast_sync && !bulk_disabled_for_node;
         let use_height_bulk = !use_bulk && !height_bulk_disabled_for_node && pool.len() == 1;
@@ -1521,18 +1606,26 @@ async fn scan_loop<C: DaemonConnector>(
             match bulk_parallel_deadline(
                 &daemon,
                 range.clone(),
+                daemon_height as usize,
                 sub_size as usize,
                 bulk_streams,
+                proxied,
             )
             .await
             {
-                Ok((blocks, Some(e))) => {
+                Ok((blocks, Some(e), ignored)) => {
                     // Some streams arrived, a later one didn't: scan what's contiguous,
                     // fetch the rest next round. Progress, but not a clean batch.
                     let rl = super::fetch_health::is_rate_limited(&e);
-                    super::fetch_health::with(&node_url, |h| h.partial(rl));
+                    let drop_stream = rl || is_stream_congestion(&e);
+                    super::fetch_health::with(&node_url, |h| {
+                        if ignored {
+                            h.mark_ignores_max_block_count();
+                        }
+                        h.partial(drop_stream);
+                    });
                     partial_batch = true;
-                    if !rl {
+                    if !rl && !ignored {
                         bulk_batch = (sub_size / 2).max(min_bulk);
                         bulk_ceiling = bulk_batch;
                     }
@@ -1541,15 +1634,38 @@ async fn scan_loop<C: DaemonConnector>(
                     emit_log(&app, "Sync", "warn", &format!("⚡ Kept blocks {}-{}; the rest of the batch failed ({}) — refetching it next", scan_height, batch_end, e));
                     Ok(blocks)
                 }
-                Ok((blocks, None)) => {
-                    bulk_streak = bulk_streak.saturating_add(1);
-                    let want = (bulk_batch * 2).min(MAX_BULK_BATCH);
-                    if want <= bulk_ceiling {
-                        bulk_batch = want;
-                    } else if bulk_streak >= GROW_PROBE_STREAK {
-                        bulk_batch = want;
-                        bulk_ceiling = want;
-                        bulk_streak = 0;
+                Ok((blocks, None, ignored)) => {
+                    batch_end = scan_height + blocks.len() as u64 - 1;
+                    if ignored {
+                        let first_detect = super::fetch_health::with(&node_url, |h| {
+                            let prev = h.ignores_max_block_count;
+                            h.mark_ignores_max_block_count();
+                            !prev
+                        });
+                        if first_detect {
+                            emit_log(
+                                &app,
+                                "Sync",
+                                "info",
+                                &format!(
+                                    "⚡ {} ignored max_block_count — returned {} blocks ({}-{}) in one /get_blocks.bin response (keeping all; pinning 1 greedy stream)",
+                                    node_label,
+                                    blocks.len(),
+                                    scan_height,
+                                    batch_end,
+                                ),
+                            );
+                        }
+                    } else {
+                        bulk_streak = bulk_streak.saturating_add(1);
+                        let want = (bulk_batch * 2).min(MAX_BULK_BATCH);
+                        if want <= bulk_ceiling {
+                            bulk_batch = want;
+                        } else if bulk_streak >= GROW_PROBE_STREAK {
+                            bulk_batch = want;
+                            bulk_ceiling = want;
+                            bulk_streak = 0;
+                        }
                     }
                     Ok(blocks)
                 }
@@ -1561,14 +1677,14 @@ async fn scan_loop<C: DaemonConnector>(
                     }
                     continue;
                 }
-                Err(e) if sub_size > min_bulk || bulk_streams > 1 => {
+                Err(e) if (!ignores_max_block_count && sub_size > min_bulk) || bulk_streams > 1 => {
                     // Concurrent responses overwhelmed the circuit/node: shrink batch size
-                    // AND halve concurrent streams on timeout down to 1 stream so a slow
-                    // `.onion` or pre-0.18.4.3 node isn't hammered in parallel.
+                    // AND halve concurrent streams on timeout/stall/body-drop down to 1 stream
+                    // so a slow `.onion` or pre-0.18.4.3 node isn't hammered in parallel.
                     bulk_batch = (sub_size / 2).max(min_bulk);
                     bulk_ceiling = bulk_batch;
                     bulk_streak = 0;
-                    let (wait, next_streams) = if is_timeout(&e) {
+                    let (wait, next_streams) = if is_stream_congestion(&e) {
                         super::fetch_health::with(&node_url, |h| h.timeout_backoff())
                     } else {
                         (super::fetch_health::with(&node_url, |h| h.failed(false)), bulk_streams)
@@ -1716,8 +1832,10 @@ async fn scan_loop<C: DaemonConnector>(
                     "Sync",
                     "info",
                     &format!(
-                        "✅ Got {} blocks in {}ms ({:.1} blk/s){}",
+                        "✅ Got {} blocks ({}-{}) in {}ms ({:.1} blk/s){}",
                         blocks.len(),
+                        scan_height,
+                        batch_end,
                         fetch_ms,
                         blk_s,
                         timing_suffix,
@@ -2196,11 +2314,24 @@ async fn pool_loop<C: DaemonConnector>(
                     .collect();
                 r
             };
-            // Fast sync: one bulk get_blocks.bin call (trusting node). No per-block
-            // fallback here — re-fetching a failed 1000-block range block by block
-            // multiplied the waste (2026-10-24); back off and retry instead.
+            // Fast sync: one greedy bulk get_blocks.bin call (trusting node) — keeps every
+            // block returned up to `daemon_height` instead of discarding surplus blocks on
+            // `monerod < 0.18.4.3`. No per-block fallback here — back off and retry instead.
             let fetched = if fast_sync {
-                daemon.bulk_scannable_blocks_trusting_node(range.clone()).await
+                let hint = (*range.end()).saturating_sub(*range.start()).saturating_add(1);
+                daemon
+                    .bulk_scannable_blocks_trusting_node_greedy(
+                        *range.start(),
+                        daemon_height as usize,
+                        hint,
+                    )
+                    .await
+                    .map(|(blocks, ignored)| {
+                        if ignored {
+                            super::fetch_health::with(&node_url, |h| h.mark_ignores_max_block_count());
+                        }
+                        blocks
+                    })
             } else {
                 per_block().await
             };
@@ -2273,7 +2404,7 @@ async fn pool_loop<C: DaemonConnector>(
                 }
                 cursor.scanned(i, !growth.is_empty());
             }
-            scan_height = batch_end + 1;
+            scan_height = scan_height + blocks.len() as u64;
             cache.scan_height = scan_height;
             let _ = storage::save_output_cache(&data_dir, &identity_id, &cache);
             log::info!(
