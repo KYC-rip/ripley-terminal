@@ -340,9 +340,43 @@ const SOCKS_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Overall body ceiling for large binary RPCs (e.g. `get_blocks.bin`, `get_output_distribution.bin`).
 const SOCKS_BIN_BODY_CAP: Duration = Duration::from_secs(120);
 
+/// Build an HTTP/1.1 POST/GET request for `monerod`'s epee RPC server.
+///
+/// **CRITICAL — NEVER send `Connection: close` to `monerod`!**
+/// In `monero-project/monero`:
+/// - `contrib/epee/include/net/http_protocol_handler.inl` sets `m_want_close = true`
+///   on `Connection: close` and returns `false` from `handle_recv()` immediately after
+///   queuing the async `do_send()` of the response.
+/// - `contrib/epee/include/net/abstract_tcp_server2.inl` (`on_terminating()`) has
+///   `// if (m_state.socket.wait_write) return;` commented out, so it immediately calls
+///   `socket.shutdown(shutdown_both); socket.close();` while multi-MB responses
+///   (`/get_blocks.bin` ~10.7 MB, `/get_output_distribution.bin` ~20 MB) are still in
+///   the async write queue — truncating the body right at the kernel TCP send-buffer
+///   watermark (~600–1200 KB) with `"end of file before message length reached"`.
+///
+/// Using HTTP/1.1 keep-alive (while closing the fresh stream from the CLIENT side
+/// after Hyper finishes reading `Content-Length` bytes) avoids both `monerod`'s
+/// premature server-side close AND keep-alive reuse hangs.
+fn build_monerod_request(
+    method: Method,
+    host: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<Request<Full<Bytes>>, String> {
+    let content_length = body.len();
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(hyper::header::HOST, host)
+        .header(hyper::header::CONTENT_LENGTH, content_length)
+        .header(hyper::header::CONNECTION, "keep-alive")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|e| format!("Failed to build request: {e}"))
+}
+
 /// Issue a single HTTP/1.1 request to host:port through a fresh SOCKS5h stream
-/// with `Connection: close`, phase-aware streaming timeouts, and per-phase
-/// diagnostics (`conn`, `ttfb`, `body`, bytes received) on both success and failure.
+/// (closed client-side after reading `Content-Length`), with phase-aware streaming
+/// timeouts and per-phase diagnostics (`conn`, `ttfb`, `body`, bytes received).
 #[allow(clippy::too_many_arguments)]
 async fn socks_http(
     proxy: &str,
@@ -355,15 +389,7 @@ async fn socks_http(
     attempt: u32,
     max_attempts: u32,
 ) -> Result<Vec<u8>, String> {
-    let content_length = body.len();
-    let request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(hyper::header::HOST, host)
-        .header(hyper::header::CONTENT_LENGTH, content_length)
-        .header(hyper::header::CONNECTION, "close")
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|e| format!("Failed to build request: {e}"))?;
+    let request = build_monerod_request(method, host, path, body)?;
 
     let t0 = std::time::Instant::now();
     let header_phase = async {
@@ -556,15 +582,7 @@ pub async fn tor_http(
     body: Vec<u8>,
     size_limit: Option<usize>,
 ) -> Result<Vec<u8>, String> {
-    let content_length = body.len();
-    let request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(hyper::header::HOST, host)
-        .header(hyper::header::CONTENT_LENGTH, content_length)
-        .header(hyper::header::CONNECTION, "close")
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|e| format!("Failed to build request: {e}"))?;
+    let request = build_monerod_request(method, host, path, body)?;
 
     let exchange = async {
         // Open a stream through Tor. arti dials .onion natively; for clearnet
@@ -1208,6 +1226,26 @@ mod tests {
             format_error_chain(&err),
             "error reading a body from connection: unexpected eof"
         );
+    }
+
+    #[test]
+    fn monerod_requests_never_send_connection_close() {
+        // Guard against monerod epee `on_terminating()` truncating multi-MB responses
+        // when the client sends `Connection: close` (abstract_tcp_server2.inl:829).
+        let req = build_monerod_request(
+            Method::POST,
+            "example.onion",
+            "/get_blocks.bin",
+            vec![1, 2, 3],
+        )
+        .unwrap();
+        let conn = req
+            .headers()
+            .get(hyper::header::CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_ne!(conn.to_ascii_lowercase(), "close");
+        assert_eq!(conn, "keep-alive");
     }
 
     /// Live smoke test against a known monero .onion node. Ignored by default

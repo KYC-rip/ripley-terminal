@@ -1999,9 +1999,9 @@ async fn scan_loop<C: DaemonConnector>(
                 // Update rolling throughput (EMA) from this batch's real timing
                 if fetch_ms > 0 && !blocks.is_empty() {
                     let batch_bps = blocks.len() as f64 / (fetch_ms as f64 / 1000.0);
-                    // The first real timing replaces the seed outright — blending it
-                    // with an optimistic guess would size the next proxied batch too big.
-                    measured_bps = if throughput_measured { measured_bps * 0.6 + batch_bps * 0.4 } else { batch_bps };
+                    // The first real timing replaces the seed outright; subsequent batches
+                    // use a steady 80/20 EMA so single slow/fast batches don't swing ETA 3x.
+                    measured_bps = if throughput_measured { measured_bps * 0.8 + batch_bps * 0.2 } else { batch_bps };
                     throughput_measured = true;
                 }
                 let blk_s = if fetch_ms > 0 {
