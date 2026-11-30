@@ -129,28 +129,21 @@ impl HttpTransport for ArtiTransport {
     }
 }
 
-struct PooledHttp1 {
-    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-    _conn: AbortOnDrop,
-}
-
-const SOCKS_MAX_IDLE_CONNS: usize = 4;
-
 /// An `HttpTransport` that tunnels daemon RPC through an EXTERNAL SOCKS5 proxy
 /// (custom/Whonix mode). Unlike `ArtiTransport`, Tor runs outside the app; we
 /// just dial node host:port through the user's proxy. `.onion` targets are
 /// resolved REMOTELY by the proxy (SOCKS5h), so no exit/local DNS is involved.
 ///
-/// Reuses HTTP/1.1 keep-alive connections across RPCs so Tor `.onion` streams are
-/// not torn down and re-established on every call (cutting ~80% of handshake latency
-/// and preventing `General SOCKS server failure` bursts), while immediately aborting
-/// and discarding any connection that errors or times out.
+/// Connections are NOT reused across RPCs (matching `ArtiTransport`): `monerod`'s
+/// epee HTTP server silently drops/hangs reused keep-alive sockets after large
+/// `get_blocks.bin` responses, which caused a 60 s `TOR_REQUEST_TIMEOUT` stall
+/// before Attempt 2 succeeded in ~1.2 s on a fresh stream (ticket #8175618389).
+/// Tor/Whonix already reuses the underlying `.onion` circuit across streams.
 #[derive(Clone)]
 pub struct SocksTransport {
     proxy: String,
     host: String,
     port: u16,
-    pool: Arc<tokio::sync::Mutex<Vec<PooledHttp1>>>,
 }
 
 impl SocksTransport {
@@ -166,13 +159,7 @@ impl SocksTransport {
             ));
         }
         let (host, port) = parse_host_port(&url)?;
-        MoneroDaemon::new(SocksTransport {
-            proxy,
-            host,
-            port,
-            pool: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        })
-        .await
+        MoneroDaemon::new(SocksTransport { proxy, host, port }).await
     }
 }
 
@@ -186,7 +173,6 @@ impl HttpTransport for SocksTransport {
         let proxy = self.proxy.clone();
         let host = self.host.clone();
         let port = self.port;
-        let pool = self.pool.clone();
         let path = if route.starts_with('/') {
             route.to_string()
         } else {
@@ -196,9 +182,8 @@ impl HttpTransport for SocksTransport {
             const SOCKS_POST_ATTEMPTS: u32 = 3;
             let mut last_err = String::new();
             for attempt in 1..=SOCKS_POST_ATTEMPTS {
-                match socks_http_pooled(
+                match socks_http(
                     &proxy,
-                    &pool,
                     Method::POST,
                     &host,
                     port,
@@ -212,108 +197,91 @@ impl HttpTransport for SocksTransport {
                         crate::wallet::data_budget::record(bytes.len());
                         return Ok(bytes);
                     }
-                    Err((e, was_reused)) => {
+                    Err(e) => {
                         last_err = e;
                         if attempt < SOCKS_POST_ATTEMPTS {
-                            // A pooled keep-alive connection that the peer closed between calls
-                            // should retry immediately on a fresh stream with zero penalty.
-                            if !was_reused {
-                                log::warn!(
-                                    "SOCKS POST {path} to {host}:{port} attempt {attempt}/{SOCKS_POST_ATTEMPTS} failed ({last_err}); retrying"
-                                );
-                                tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt)))
-                                    .await;
-                            }
+                            log::warn!(
+                                "SOCKS POST {path} to {host}:{port} attempt {attempt}/{SOCKS_POST_ATTEMPTS} failed ({last_err}); retrying on a fresh stream"
+                            );
+                            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt)))
+                                .await;
                         }
                     }
                 }
             }
-            Err(InterfaceError::InterfaceError(last_err))
+            Err(InterfaceError::InterfaceError(format!(
+                "{last_err} (after {SOCKS_POST_ATTEMPTS} SOCKS attempts)"
+            )))
         }
     }
 }
 
-/// Issue an HTTP/1.1 request through an external SOCKS5 proxy, reusing an idle
-/// keep-alive connection when available. Returns `Err((msg, was_reused))`.
-#[allow(clippy::too_many_arguments)]
-async fn socks_http_pooled(
+static LAST_SOCKS_TIMING: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+
+fn record_socks_timing(summary: String) {
+    let lock = LAST_SOCKS_TIMING.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(summary);
+    }
+}
+
+/// Take the most recent SOCKS `.bin`/slow request phase breakdown for the app's Sync log.
+pub fn take_last_socks_timing() -> Option<String> {
+    LAST_SOCKS_TIMING
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.take())
+}
+
+/// Issue a single HTTP/1.1 request to host:port through a fresh SOCKS5h stream
+/// with `Connection: close` and per-phase timing diagnostics (connect / headers / body).
+async fn socks_http(
     proxy: &str,
-    pool: &Arc<tokio::sync::Mutex<Vec<PooledHttp1>>>,
     method: Method,
     host: &str,
     port: u16,
     path: &str,
     body: Vec<u8>,
     size_limit: Option<usize>,
-) -> Result<Vec<u8>, (String, bool)> {
+) -> Result<Vec<u8>, String> {
     let content_length = body.len();
     let request = Request::builder()
         .method(method)
         .uri(path)
         .header(hyper::header::HOST, host)
         .header(hyper::header::CONTENT_LENGTH, content_length)
-        .header(hyper::header::CONNECTION, "keep-alive")
+        .header(hyper::header::CONNECTION, "close")
         .body(Full::new(Bytes::from(body)))
-        .map_err(|e| (format!("Failed to build request: {e}"), false))?;
+        .map_err(|e| format!("Failed to build request: {e}"))?;
 
-    // Pop an idle ready connection if one exists.
-    let cached = {
-        let mut guard = pool.lock().await;
-        let mut picked = None;
-        while let Some(c) = guard.pop() {
-            if !c.sender.is_closed() {
-                picked = Some(c);
-                break;
-            }
-        }
-        picked
-    };
-    let was_reused = cached.is_some();
-
+    let t0 = std::time::Instant::now();
     let exchange = async {
-        let mut conn = match cached {
-            Some(c) => c,
-            None => {
-                let stream = Socks5Stream::connect(proxy, (host, port))
-                    .await
-                    .map_err(|e| {
-                        format!("SOCKS connect to {host}:{port} via {proxy} failed: {e}")
-                    })?;
-                let io = TokioIo::new(stream);
-                let (sender, driver) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|e| format!("HTTP handshake failed: {e}"))?;
-                let conn_task = AbortOnDrop(tokio::spawn(async move {
-                    let _ = driver.await;
-                }));
-                PooledHttp1 {
-                    sender,
-                    _conn: conn_task,
-                }
-            }
-        };
-
-        conn.sender
-            .ready()
+        let stream = Socks5Stream::connect(proxy, (host, port))
             .await
-            .map_err(|e| format!("Connection closed before request: {e}"))?;
-        let response = conn
-            .sender
+            .map_err(|e| format!("SOCKS connect to {host}:{port} via {proxy} failed: {e}"))?;
+        let connect_ms = t0.elapsed().as_millis();
+
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+        let conn_task = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
+
+        let t_req = std::time::Instant::now();
+        let response = sender
             .send_request(request)
             .await
             .map_err(|e| format!("Request failed: {e}"))?;
+        let ttfb_ms = t_req.elapsed().as_millis();
 
         let status = response.status();
         if !status.is_success() {
             return Err(format!("HTTP {status}"));
         }
-        let peer_closing = response
-            .headers()
-            .get(hyper::header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("close"))
-            .unwrap_or(false);
 
+        let t_body = std::time::Instant::now();
         let incoming = response.into_body();
         let collected = match size_limit {
             Some(limit) => Limited::new(incoming, limit)
@@ -325,23 +293,32 @@ async fn socks_http_pooled(
                 .await
                 .map_err(|e| format!("Response body error: {e}"))?,
         };
-        let bytes = collected.to_bytes().to_vec();
+        let body_ms = t_body.elapsed().as_millis();
+        drop(conn_task);
 
-        // Only return healthy, non-closing connections to the pool; any error or
-        // timeout above drops `conn` and aborts its driver immediately.
-        if !peer_closing && !conn.sender.is_closed() {
-            let mut guard = pool.lock().await;
-            if guard.len() < SOCKS_MAX_IDLE_CONNS {
-                guard.push(conn);
-            }
+        let bytes = collected.to_bytes().to_vec();
+        if path.ends_with(".bin") || t0.elapsed() >= Duration::from_secs(5) {
+            let summary = format!(
+                "{path} {:.1} KB (conn={}ms, ttfb={}ms, body={}ms)",
+                bytes.len() as f64 / 1024.0,
+                connect_ms,
+                ttfb_ms,
+                body_ms,
+            );
+            log::info!("SOCKS {summary}");
+            record_socks_timing(summary);
         }
         Ok(bytes)
     };
 
     tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
         .await
-        .map_err(|_| (format!("SOCKS request to {host}:{port} timed out"), was_reused))?
-        .map_err(|e| (e, was_reused))
+        .map_err(|_| {
+            format!(
+                "SOCKS request to {host}:{port}{path} timed out after {}s",
+                TOR_REQUEST_TIMEOUT.as_secs()
+            )
+        })?
 }
 
 /// Issue a single HTTP/1.1 request over a fresh Tor stream and return the body.

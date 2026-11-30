@@ -210,6 +210,14 @@ pub async fn check_and_stage_update(app: &AppHandle) -> CheckResult {
             Ok(b) => b,
             Err(e) => return CheckResult::err(format!("manifest fetch failed: {e}")),
         };
+    // If the OTA endpoint isn't published yet, static hosts return an HTML SPA fallback
+    // (`<!doctype html>...`) instead of a JSON manifest. Treat cleanly as no update yet
+    // rather than failing with a noisy 4096-byte signature cap error on every launch.
+    let first_non_ws = manifest_raw.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if first_non_ws != Some(b'{') {
+        log::info!("OTA manifest endpoint not published yet (non-JSON response); staying on bundled RipleyOS");
+        return CheckResult::up_to_date(current_semver(app));
+    }
     let sig_url = format!("{m_url}.sig");
     let sig = match proxied_get_bytes(app, &sig_url, Duration::from_secs(30), Some(4096)).await {
         Ok(b) => b,

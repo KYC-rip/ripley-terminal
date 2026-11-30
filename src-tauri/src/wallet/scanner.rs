@@ -1491,7 +1491,7 @@ async fn scan_loop<C: DaemonConnector>(
             }
         }
 
-        let mut batch_end = (scan_height + batch_size).min(daemon_height);
+        let mut batch_end = (scan_height + batch_size.saturating_sub(1)).min(daemon_height);
         let range = (scan_height as usize)..=(batch_end as usize);
 
         emit_log(
@@ -1704,15 +1704,23 @@ async fn scan_loop<C: DaemonConnector>(
                 } else {
                     0.0
                 };
+                let timing_suffix = if proxied {
+                    crate::tor::take_last_socks_timing()
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 emit_log(
                     &app,
                     "Sync",
                     "info",
                     &format!(
-                        "✅ Got {} blocks in {}ms ({:.1} blk/s)",
+                        "✅ Got {} blocks in {}ms ({:.1} blk/s){}",
                         blocks.len(),
                         fetch_ms,
-                        blk_s
+                        blk_s,
+                        timing_suffix,
                     ),
                 );
                 // A successful fetch means the node is healthy — reset the failure counter.

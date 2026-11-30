@@ -8,7 +8,7 @@ use tor_rtcompat::PreferredRuntime;
 mod socks;
 pub use socks::socks_port;
 mod transport;
-pub use transport::{ArtiTransport, SocksTransport};
+pub use transport::{take_last_socks_timing, ArtiTransport, SocksTransport};
 // tor_get/socks_get route HTTPS GETs (nodes.json, price) over Tor / an external
 // SOCKS proxy with TLS; tor_http is the shared hyper-over-arti helper.
 #[allow(unused_imports)]
