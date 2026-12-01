@@ -6144,7 +6144,7 @@ dependencies = [
 
 [[package]]
 name = "ripley-terminal"
-version = "2.1.13"
+version = "2.1.14"
 dependencies = [
  "aes-gcm",
  "anyhow",
