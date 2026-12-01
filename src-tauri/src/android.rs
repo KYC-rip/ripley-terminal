@@ -10,6 +10,7 @@ mod android_policy;
 mod boot;
 pub mod migration;
 pub mod nostr_signer;
+pub mod paths;
 mod tor;
 mod updater;
 mod wallet;
@@ -1376,7 +1377,7 @@ pub fn run() {
             app.manage(bundle);
 
             // 2. Initialize full pure-Rust Monero Wallet, Arti Tor, and Multi-Wallet SyncPool.
-            let wallet_state = wallet::WalletState::new(app.handle().clone());
+            let wallet_state = wallet::WalletState::new(app.handle().clone())?;
             app.manage(wallet_state);
             app.manage(tor::TorState::new());
             app.manage(wallet::SyncPool::new());

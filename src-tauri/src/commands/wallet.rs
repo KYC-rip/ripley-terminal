@@ -111,14 +111,12 @@ pub async fn open_wallet(
     if crate::wallet::scanner::read_config_bool(&app, "watchSync") {
         match state.derive_view_pair_and_parts_for(&name, &password).await {
             Ok((_vp, spend_pub, view_sec)) => {
-                let data_dir = app
-                    .path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                if let Err(e) =
-                    crate::wallet::storage::save_watch(&data_dir, &name, &spend_pub, &view_sec)
-                {
-                    log::warn!("watch store write for {name} failed: {e}");
+                if let Ok(data_dir) = crate::paths::data_dir(&app) {
+                    if let Err(e) =
+                        crate::wallet::storage::save_watch(&data_dir, &name, &spend_pub, &view_sec)
+                    {
+                        log::warn!("watch store write for {name} failed: {e}");
+                    }
                 }
             }
             Err(e) => log::warn!("watch parts derivation for {name} failed: {e}"),
@@ -150,10 +148,10 @@ pub(crate) async fn refresh_pool(
     pool.stop(active_id).await;
 
     let watch_on = crate::wallet::scanner::read_config_bool(app, "watchSync");
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let Ok(data_dir) = crate::paths::data_dir(app) else {
+        log::warn!("refresh_pool skipped: app data dir unavailable");
+        return;
+    };
     for id in crate::commands::identity::identity_ids(app) {
         if id == active_id {
             continue;
@@ -433,7 +431,7 @@ pub async fn find_address_owner(
             pws.push(p);
         }
     }
-    let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let data_dir = crate::paths::data_dir(&app)?;
     let others: Vec<String> = ids.into_iter().filter(|id| Some(id) != open_id.as_ref()).collect();
 
     // Argon2 per vault: off the async runtime, sequential, stopping at the first owner.
@@ -517,12 +515,9 @@ use crate::wallet::reqwest_transport::ReqwestTransport;
 /// On-disk path for the RingCT output-distribution cache, per active network.
 /// See wallet::decoy_cache — this cache is what makes Tor sends viable (fetch the
 /// ~20MB distribution once in chunks, then only the new-block delta).
-async fn dist_cache_path(app: &AppHandle) -> std::path::PathBuf {
+async fn dist_cache_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     let network = app.state::<WalletState>().get_network().await;
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join(format!("ringct_dist_{:?}.cache", network))
+    Ok(crate::paths::data_dir(app)?.join(format!("ringct_dist_{:?}.cache", network)))
 }
 
 /// Prepare a transaction with NODE FAILOVER for decoy selection.
@@ -572,7 +567,7 @@ async fn prepare_with_failover(
     // to reach a healthy one; clearnet nodes are mostly up, so 4 is plenty.
     let max_nodes: usize = if mode == "clearnet" { 4 } else { 10 };
 
-    let cache_path = dist_cache_path(app).await;
+    let cache_path = dist_cache_path(app).await?;
 
     let total = candidates.len().min(max_nodes);
     let mut last_err = String::from("no candidate nodes available");
@@ -1219,7 +1214,7 @@ async fn sweep_with_failover(
     // Tor's .onion pool has many dead hidden services to skip, so try more nodes
     // to reach a healthy one; clearnet nodes are mostly up, so 4 is plenty.
     let max_nodes: usize = if mode == "clearnet" { 4 } else { 10 };
-    let cache_path = dist_cache_path(app).await;
+    let cache_path = dist_cache_path(app).await?;
     let total = candidates.len().min(max_nodes);
     let mut last_err = String::from("no candidate nodes available");
     for (i, url) in candidates.into_iter().take(max_nodes).enumerate() {
@@ -2385,10 +2380,7 @@ async fn register_watch_only(
     view_bytes: [u8; 32],
     scan_height: u64,
 ) -> Result<(), String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let data_dir = crate::paths::data_dir(app)?;
     crate::wallet::storage::save_watch_only_vault(
         &data_dir,
         identity_id,

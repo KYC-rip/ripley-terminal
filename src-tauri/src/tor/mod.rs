@@ -87,7 +87,9 @@ impl TorState {
         let runtime =
             PreferredRuntime::current().map_err(|e| format!("Tor needs an async runtime: {e}"))?;
 
+        let portable = crate::paths::is_portable();
         let mut last_err = String::from("unknown");
+        let mut permanent_err: Option<String> = None;
         for attempt in 1..=MAX_ATTEMPTS {
             {
                 let mut inner = self.inner.write().await;
@@ -126,7 +128,43 @@ impl TorState {
                     .map_err(|e| format!("Tor config build failed: {e}"))?
             };
             #[cfg(not(target_os = "android"))]
-            let tor_config = TorClientConfig::default();
+            let tor_config = if portable {
+                let state_dir = crate::paths::arti_state_dir()
+                    .ok_or_else(|| "Portable Tor state dir unavailable".to_string())?;
+                let cache_dir = crate::paths::arti_cache_dir()
+                    .ok_or_else(|| "Portable Tor cache dir unavailable".to_string())?;
+                // Audit both Arti subtrees BEFORE calling Arti/fs-mistrust/SQLite:
+                // Arti's fs-mistrust follows symlinks on `dir.sqlite3`/`dir.lock`, so
+                // reject any pre-planted symlink, reparse point, hardlink, or unsafe
+                // permissions up front (fail-closed, permanent error).
+                if let Err(e) = crate::paths::audit_confined_tree(&state_dir)
+                    .and_then(|()| crate::paths::audit_confined_tree(&cache_dir))
+                {
+                    permanent_err = Some(format!(
+                        "Portable Tor directory failed confinement/permission checks (Arti requires a private POSIX filesystem like LUKS2/ext4, not FAT32/exFAT): {e}"
+                    ));
+                    break;
+                }
+                match arti_client::config::TorClientConfigBuilder::from_directories(
+                    &state_dir, &cache_dir,
+                )
+                .build()
+                {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        let (is_perm, formatted) =
+                            classify_tor_error_chain(&e, "Tor config build failed", true);
+                        if is_perm {
+                            permanent_err = Some(formatted);
+                        } else {
+                            last_err = formatted;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                TorClientConfig::default()
+            };
 
             // Fresh UNBOOTSTRAPPED client each attempt so we can stream progress
             // to the UI (first run can take 30-120s).
@@ -136,7 +174,13 @@ impl TorState {
             {
                 Ok(c) => c,
                 Err(e) => {
-                    last_err = format!("client init failed: {e}");
+                    let (is_perm, formatted) =
+                        classify_tor_error_chain(&e, "client init failed", portable);
+                    if is_perm {
+                        permanent_err = Some(formatted);
+                    } else {
+                        last_err = formatted;
+                    }
                     break;
                 }
             };
@@ -183,7 +227,15 @@ impl TorState {
                     log::info!("Tor connected via arti (pure Rust) on attempt {attempt}");
                     return Ok(());
                 }
-                Ok(Err(e)) => last_err = format!("bootstrap error: {e}"),
+                Ok(Err(e)) => {
+                    let (is_perm, formatted) =
+                        classify_tor_error_chain(&e, "bootstrap error", portable);
+                    if is_perm {
+                        permanent_err = Some(formatted);
+                        break;
+                    }
+                    last_err = formatted;
+                }
                 Err(_) => last_err = format!("timed out after {}s", BOOTSTRAP_TIMEOUT.as_secs()),
             }
             log::warn!("Tor bootstrap attempt {attempt}/{MAX_ATTEMPTS} failed: {last_err}");
@@ -198,7 +250,11 @@ impl TorState {
             }
         }
 
-        let msg = format!("Tor bootstrap failed after {MAX_ATTEMPTS} attempts: {last_err}");
+        let msg = if let Some(perm) = permanent_err {
+            perm
+        } else {
+            format!("Tor bootstrap failed after {MAX_ATTEMPTS} attempts: {last_err}")
+        };
         {
             let mut inner = self.inner.write().await;
             inner.status = TorStatus::Error {
@@ -239,5 +295,173 @@ impl TorState {
         }
         self.disconnect().await;
         let _ = self.connect(app).await;
+    }
+}
+
+fn is_permission_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("mistrust")
+        || lower.contains("fs_mistrust")
+        || lower.contains("fspermissions")
+        || lower.contains("permission")
+        || lower.contains("bad owner")
+        || lower.contains("group-writable")
+        || lower.contains("world-writable")
+        || lower.contains("world writable")
+        || lower.contains("group writable")
+        || lower.contains("insecure")
+        || lower.contains("not private")
+        || lower.contains("read-only file system")
+        || lower.contains("readonlyfilesystem")
+}
+
+/// Classify an Arti config/client/bootstrap error by walking its ENTIRE `source()`
+/// chain (checking `std::io::ErrorKind::PermissionDenied` / `ReadOnlyFilesystem`
+/// as well as Display + Debug text at every link). In Portable Mode, permission
+/// and `fs-mistrust` failures are permanent and surface an actionable diagnostic.
+pub(crate) fn classify_tor_error_chain(
+    err: &(dyn std::error::Error + 'static),
+    prefix: &str,
+    portable: bool,
+) -> (bool, String) {
+    let mut chain_parts = Vec::new();
+    let mut is_perm = false;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let disp = e.to_string();
+        if chain_parts.last().map(String::as_str) != Some(disp.as_str()) {
+            chain_parts.push(disp.clone());
+        }
+        if portable && !is_perm {
+            if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) {
+                    is_perm = true;
+                }
+            }
+            if !is_perm && (is_permission_text(&disp) || is_permission_text(&format!("{e:?}"))) {
+                is_perm = true;
+            }
+        }
+        cur = e.source();
+    }
+    let summary = format!("{prefix}: {}", chain_parts.join(": "));
+    if portable && is_perm {
+        (
+            true,
+            format!(
+                "Portable Tor directory failed permission checks (Arti requires a private POSIX filesystem like LUKS2/ext4, not FAT32/exFAT): {summary}"
+            ),
+        )
+    } else {
+        (false, summary)
+    }
+}
+
+#[cfg(test)]
+mod tor_portable_tests {
+    use super::classify_tor_error_chain;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct WrappedArtiErr {
+        msg: &'static str,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    }
+
+    impl fmt::Display for WrappedArtiErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl std::error::Error for WrappedArtiErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn portable_nested_permission_and_mistrust_errors_are_classified_permanent() {
+        // Generic outer message wrapping a nested `io::ErrorKind::PermissionDenied`.
+        let nested_io = WrappedArtiErr {
+            msg: "persistent state storage failed",
+            source: Some(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EACCES",
+            ))),
+        };
+        let (perm, msg) = classify_tor_error_chain(&nested_io, "bootstrap error", true);
+        assert!(perm, "nested PermissionDenied must be classified permanent");
+        assert!(msg.contains("LUKS2/ext4"));
+        assert!(msg.contains("EACCES"));
+
+        // Mistrust error at outer level.
+        let mistrust = WrappedArtiErr {
+            msg: "fs-mistrust: directory is world-writable",
+            source: None,
+        };
+        let (perm2, msg2) = classify_tor_error_chain(&mistrust, "client init failed", true);
+        assert!(perm2);
+        assert!(msg2.contains("FAT32/exFAT"));
+
+        // Transient network error remains retryable.
+        let net = WrappedArtiErr {
+            msg: "circuit timed out",
+            source: Some(Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset by peer",
+            ))),
+        };
+        let (perm_net, msg_net) = classify_tor_error_chain(&net, "bootstrap error", true);
+        assert!(!perm_net);
+        assert!(msg_net.contains("circuit timed out"));
+
+        // Standard mode leaves classification non-permanent.
+        let (perm_std, _) = classify_tor_error_chain(&nested_io, "bootstrap error", false);
+        assert!(!perm_std);
+    }
+
+    /// Exercise `classify_tor_error_chain` against a REAL `arti_client::Error` produced
+    /// by `TorClient::create_unbootstrapped()` when `state_dir` is world-writable (`0o777`).
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn real_arti_fs_mistrust_error_is_classified_permanent() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "ripley-arti-mistrust-test-{}",
+            rand::random::<u64>()
+        ));
+        let state_dir = base.join("arti-state");
+        let cache_dir = base.join("arti-cache");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let cfg = arti_client::config::TorClientConfigBuilder::from_directories(
+            &state_dir, &cache_dir,
+        )
+        .build()
+        .unwrap();
+        let rt = tor_rtcompat::PreferredRuntime::current().unwrap();
+        let res = arti_client::TorClient::with_runtime(rt)
+            .config(cfg)
+            .create_unbootstrapped();
+
+        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Unless ARTI_FS_DISABLE_PERMISSION_CHECKS is set in the test host env, Arti MUST
+        // reject the 0o777 state_dir and our classifier MUST mark it permanent!
+        if std::env::var_os("ARTI_FS_DISABLE_PERMISSION_CHECKS").is_none() {
+            let err = res.err().expect("Arti must reject world-writable state_dir");
+            let (perm, msg) = classify_tor_error_chain(&err, "client init failed", true);
+            assert!(perm, "real Arti fs-mistrust error must be classified permanent; got: {msg}");
+            assert!(msg.contains("LUKS2/ext4"));
+        }
     }
 }

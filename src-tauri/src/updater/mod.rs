@@ -13,7 +13,7 @@ pub mod ota;
 pub mod protocol;
 
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 /// The fallback ROS bundle, embedded in the signed binary at build time (so it is always
 /// present and covered by the native build provenance — the root of trust). At load its
@@ -21,16 +21,14 @@ use tauri::{AppHandle, Manager};
 const FALLBACK_ARCHIVE: &[u8] = include_bytes!("../../resources/ros-fallback.tar.zst");
 
 /// `app_data_dir()/ota` — where verified update archives + `state.json` live.
-fn ota_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("ota")
+fn ota_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join("ota"))
 }
 
 /// Read the active-bundle pointer, if any.
 fn read_state(app: &AppHandle) -> Option<ota::State> {
-    let raw = std::fs::read(ota_dir(app).join("state.json")).ok()?;
+    let path = ota_dir(app).ok()?.join("state.json");
+    let raw = crate::paths::read_confined_bytes(&path).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -45,9 +43,9 @@ fn read_state(app: &AppHandle) -> Option<ota::State> {
 /// A `None` return means even the fallback failed its own integrity check — the binary
 /// itself is compromised; the caller should refuse to load ROS (fail closed).
 pub fn load_bundle_at_launch(app: &AppHandle) -> Option<protocol::RosBundle> {
-    if let Some(state) = read_state(app) {
-        let path = ota_dir(app).join(format!("ros-{}.tar.zst", state.version));
-        match std::fs::read(&path) {
+    if let (Ok(dir), Some(state)) = (ota_dir(app), read_state(app)) {
+        let path = dir.join(format!("ros-{}.tar.zst", state.version));
+        match crate::paths::read_confined_bytes(&path) {
             Ok(bytes) if ota::verify_archive_hash(&bytes, &state.sha256) => {
                 match protocol::RosBundle::from_archive(&bytes) {
                     Ok(b) => {
@@ -66,7 +64,7 @@ pub fn load_bundle_at_launch(app: &AppHandle) -> Option<protocol::RosBundle> {
         // The cached archive named by state.json is gone/corrupt: drop the stale pointer
         // so status + the rollback gate reflect the fallback and the updater re-fetches
         // that version instead of treating it as already-installed.
-        let _ = std::fs::remove_file(ota_dir(app).join("state.json"));
+        let _ = crate::paths::remove_confined_file(&dir.join("state.json"));
     }
 
     // Bundled fallback (first run, offline, or a bad cache).
@@ -102,9 +100,9 @@ pub fn active_version(app: &AppHandle) -> String {
 /// higher version ships. Pure (no side effects); the stale pointer is cleared at launch
 /// by `load_bundle_at_launch`.
 fn current_semver(app: &AppHandle) -> String {
-    if let Some(state) = read_state(app) {
-        let path = ota_dir(app).join(format!("ros-{}.tar.zst", state.version));
-        if let Ok(bytes) = std::fs::read(&path) {
+    if let (Ok(dir), Some(state)) = (ota_dir(app), read_state(app)) {
+        let path = dir.join(format!("ros-{}.tar.zst", state.version));
+        if let Ok(bytes) = crate::paths::read_confined_bytes(&path) {
             if ota::verify_archive_hash(&bytes, &state.sha256) {
                 return state.version;
             }
@@ -259,8 +257,12 @@ pub async fn check_and_stage_update(app: &AppHandle) -> CheckResult {
     }
 
     // 4. Atomically stage; applies next launch.
+    let dir = match ota_dir(app) {
+        Ok(d) => d,
+        Err(e) => return CheckResult::err(format!("ota dir unavailable: {e}")),
+    };
     if let Err(e) =
-        ota::stage_verified_archive(&ota_dir(app), &manifest.version, &manifest.sha256, &archive)
+        ota::stage_verified_archive(&dir, &manifest.version, &manifest.sha256, &archive)
     {
         return CheckResult::err(format!("staging failed: {e}"));
     }

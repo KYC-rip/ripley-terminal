@@ -12,9 +12,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 const DIR_NAME: &str = "ros-kv";
 const MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
@@ -27,7 +26,6 @@ const TMP_SUFFIX: &str = ".tmp";
 /// every mutation makes "last call wins" hold on disk the way it holds in the
 /// JS cache; a hold is a few ms of synchronous fs work, never an await.
 static KV_LOCK: Mutex<()> = Mutex::new(());
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn lock_kv() -> std::sync::MutexGuard<'static, ()> {
     // A panic while holding the lock must not brick every later write.
@@ -39,12 +37,9 @@ fn kv_dir_from(app_data: &Path) -> PathBuf {
 }
 
 fn kv_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let d = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?;
+    let d = crate::paths::data_dir(app)?;
     let dir = kv_dir_from(&d);
-    fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    crate::paths::ensure_app_subdir(&dir).map_err(|e| format!("mkdir: {e}"))?;
     Ok(dir)
 }
 
@@ -108,25 +103,10 @@ pub fn put(dir: &Path, key: &str, value: &str) -> Result<(), String> {
     if value.len() > MAX_VALUE_BYTES {
         return Err("value exceeds the 32 MiB limit".into());
     }
-    fs::create_dir_all(dir).map_err(|e| format!("mkdir: {e}"))?;
     let stem = encode_key(key)?;
     let path = dir.join(&stem);
-    // A tmp name unique to this call: two writers of one key sharing `<stem>.tmp`
-    // used to rename each other's half-written file. The old `remove_file(path)`
-    // before the rename is gone too — it let a concurrent writer delete the
-    // freshly renamed file and then fail its own rename, leaving NO file at all
-    // (that is how mail:accounts vanished). `rename` replaces atomically on
-    // Unix and on Windows (MOVEFILE_REPLACE_EXISTING).
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{stem}.{}-{seq}{TMP_SUFFIX}", std::process::id()));
     let _guard = lock_kv();
-    fs::write(&tmp, value.as_bytes()).map_err(|e| format!("write: {e}"))?;
-    #[cfg(target_os="android")]
-    fs::File::open(&tmp).and_then(|f|f.sync_all()).map_err(|e|format!("sync: {e}"))?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("rename: {e}"));
-    }
+    crate::paths::write_atomic_confined(&path, value.as_bytes(), false)?;
     #[cfg(target_os="android")]
     fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|e|format!("directory sync: {e}"))?;
     Ok(())
@@ -148,7 +128,7 @@ pub fn load(dir: &Path) -> Result<HashMap<String, String>, String> {
         let Ok(key) = decode_key(&name) else { continue };
         // One unreadable/corrupt file must not fail the whole map — otherwise the
         // probe returns null and ROS boots on a webview that prior migrations emptied.
-        let Ok(val) = fs::read_to_string(entry.path()) else { continue };
+        let Ok(val) = crate::paths::read_confined_to_string(&entry.path()) else { continue };
         out.insert(key, val);
     }
     Ok(out)
@@ -159,9 +139,7 @@ pub fn remove_key(dir: &Path, key: &str) -> Result<(), String> {
     let stem = encode_key(key)?;
     let path = dir.join(stem);
     let _guard = lock_kv();
-    if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("remove: {e}"))?;
-    }
+    crate::paths::remove_confined_file(&path).map_err(|e| format!("remove: {e}"))?;
     Ok(())
 }
 
@@ -178,11 +156,11 @@ pub fn clear(dir: &Path) -> Result<(), String> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.ends_with(TMP_SUFFIX) {
-            let _ = fs::remove_file(entry.path());
+            let _ = crate::paths::remove_confined_file(&entry.path());
             continue;
         }
         if decode_key(&name).is_ok() {
-            let _ = fs::remove_file(entry.path());
+            let _ = crate::paths::remove_confined_file(&entry.path());
         }
     }
     Ok(())

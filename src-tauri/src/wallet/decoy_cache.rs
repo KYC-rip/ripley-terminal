@@ -59,7 +59,7 @@ fn global() -> &'static Arc<Mutex<HashMap<PathBuf, CacheState>>> {
 }
 
 fn load_from_disk(path: &PathBuf) -> Option<CacheState> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::paths::read_confined_bytes(path).ok()?;
     // [complete: u8][tip: u64 LE][dist: u64 LE ...]
     if bytes.len() < 9 || ((bytes.len() - 9) % 8 != 0) {
         return None;
@@ -87,10 +87,9 @@ fn persist_to_disk(path: &PathBuf, state: &CacheState) {
     for v in &state.dist {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Err(e) = crate::paths::write_atomic_confined(path, &buf, false) {
+        log::warn!("decoy cache persist failed for {}: {e}", path.display());
     }
-    let _ = std::fs::write(path, &buf);
 }
 
 /// Wraps a daemon, serving `ringct_output_distribution` from a persisted,

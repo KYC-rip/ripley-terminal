@@ -8,6 +8,7 @@
 
 use std::{
     fs,
+    io::{Read, Seek, SeekFrom},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -26,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const FREE_ID: &str = "Qwen3.5-2B-q4f16_1-MLC";
 const PRO_ID: &str = "Qwen3.5-4B-q4f16_1-MLC";
@@ -65,12 +66,9 @@ fn spec(id: &str) -> Result<&'static ModelSpec, String> {
 }
 
 fn model_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let path = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data directory: {e}"))?
-        .join("local-ai");
-    fs::create_dir_all(&path).map_err(|e| format!("create Local AI directory: {e}"))?;
+    let path = crate::paths::data_dir(app)?.join("local-ai");
+    crate::paths::ensure_app_subdir(&path)
+        .map_err(|e| format!("create Local AI directory: {e}"))?;
     Ok(path)
 }
 
@@ -79,9 +77,60 @@ fn model_path(app: &AppHandle, model: &ModelSpec) -> Result<PathBuf, String> {
 }
 
 fn installed(path: &Path, model: &ModelSpec) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.len() == model.bytes)
+    crate::paths::open_confined_read(path)
+        .and_then(|(file, _)| {
+            file.metadata()
+                .map(|meta| meta.is_file() && meta.len() == model.bytes)
+                .map_err(|e| e.to_string())
+        })
         .unwrap_or(false)
+}
+
+/// Rewind and SHA-256 hash an already-opened partial model handle, verify size &
+/// digest, then atomically promote `part -> target` via `promote_confined_file_under`
+/// (keeping the opened handle alive across `renameat` on Unix so neither parent nor
+/// inode can be swapped before rename!).
+pub(crate) fn verify_and_promote_model_file(
+    portable_root: Option<&Path>,
+    part: &Path,
+    target: &Path,
+    mut file: fs::File,
+    expected_id: crate::paths::FileIdentity,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("rewind partial model: {e}"))?;
+    let mut digest = Sha256::new();
+    let mut buf = vec![0_u8; 1024 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("hash partial model: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| "model size overflow during verification".to_string())?;
+        digest.update(&buf[..n]);
+    }
+    let actual_hash = hex::encode(digest.finalize());
+
+    if total != expected_bytes || actual_hash != expected_sha256 {
+        drop(file);
+        let _ = if let Some(root) = portable_root {
+            crate::paths::remove_confined_file_under(root, part)
+        } else {
+            crate::paths::remove_confined_file(part)
+        };
+        return Err(format!(
+            "download verification failed (expected {expected_bytes} bytes and {expected_sha256}, got {total} bytes and {actual_hash})"
+        ));
+    }
+
+    crate::paths::promote_confined_file_under(portable_root, part, target, file, expected_id)
 }
 
 struct NativeRuntime {
@@ -168,8 +217,12 @@ pub async fn local_ai_status(
         let downloaded_bytes = if is_installed {
             model.bytes
         } else {
-            fs::metadata(path.with_extension("gguf.part"))
-                .map(|meta| meta.len().min(model.bytes))
+            crate::paths::open_confined_read(&path.with_extension("gguf.part"))
+                .and_then(|(file, _)| {
+                    file.metadata()
+                        .map(|meta| meta.len().min(model.bytes))
+                        .map_err(|e| e.to_string())
+                })
                 .unwrap_or(0)
         };
         Ok(NativeLocalAiStatus {
@@ -379,33 +432,31 @@ pub async fn local_ai_download(
     confirm_tor_clearnet_download(&app, allow_clearnet.unwrap_or(false)).await?;
     let part = target.with_extension("gguf.part");
     let client = download_client(&app, allow_clearnet.unwrap_or(false)).await?;
-    let mut received = tokio::fs::metadata(&part)
-        .await
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    if received > model.bytes {
-        tokio::fs::remove_file(&part)
-            .await
-            .map_err(|e| format!("discard oversized partial model: {e}"))?;
-        received = 0;
-    }
-    let mut digest = Sha256::new();
-    if received > 0 {
-        let mut existing = tokio::fs::File::open(&part)
-            .await
-            .map_err(|e| format!("open partial model: {e}"))?;
-        let mut buffer = vec![0_u8; 1024 * 1024];
-        loop {
-            let count = existing
-                .read(&mut buffer)
-                .await
-                .map_err(|e| format!("read partial model: {e}"))?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
+
+    // Open readable+writable handle via confined `open_confined_rw_append` (O_NOFOLLOW +
+    // FileIdentity verification), positioned at end so we can both stream chunks AND rewind+hash
+    // the exact same opened handle at promotion time.
+    let part_for_open = part.clone();
+    let expected_bytes = model.bytes;
+    let (std_file, part_id, mut received) = tauri::async_runtime::spawn_blocking(move || {
+        let (f, id) = crate::paths::open_confined_rw_append(&part_for_open, false)?;
+        let len = f
+            .metadata()
+            .map_err(|e| format!("stat partial model: {e}"))?
+            .len();
+        if len > expected_bytes {
+            drop(f);
+            crate::paths::remove_confined_file(&part_for_open)
+                .map_err(|e| format!("discard oversized partial model: {e}"))?;
+            let (fresh_f, fresh_id) = crate::paths::open_confined_rw_append(&part_for_open, false)?;
+            Ok::<_, String>((fresh_f, fresh_id, 0u64))
+        } else {
+            Ok::<_, String>((f, id, len))
         }
-    }
+    })
+    .await
+    .map_err(|e| format!("open partial model task failed: {e}"))??;
+
     emit_progress(
         &app,
         model,
@@ -417,12 +468,7 @@ pub async fn local_ai_download(
             format!("Resuming {}…", model.filename)
         },
     );
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&part)
-        .await
-        .map_err(|e| format!("create partial model: {e}"))?;
+    let mut file = tokio::fs::File::from_std(std_file);
     let mut last_emit = Instant::now();
     let mut reconnects = 0_u32;
     const MAX_RECONNECTS: u32 = 12;
@@ -465,10 +511,10 @@ pub async fn local_ai_download(
                         .checked_add(chunk.len() as u64)
                         .ok_or_else(|| "model size overflow".to_string())?;
                     if received > model.bytes {
-                        let _ = tokio::fs::remove_file(&part).await;
+                        drop(file);
+                        let _ = crate::paths::remove_confined_file(&part);
                         return Err("downloaded model exceeded its pinned size".into());
                     }
-                    digest.update(&chunk);
                     file.write_all(&chunk)
                         .await
                         .map_err(|e| format!("write model: {e}"))?;
@@ -519,19 +565,34 @@ pub async fn local_ai_download(
     file.flush()
         .await
         .map_err(|e| format!("flush model: {e}"))?;
-    drop(file);
-
-    let actual_hash = hex::encode(digest.finalize());
-    if received != model.bytes || actual_hash != model.sha256 {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!(
-            "download verification failed (expected {} bytes and {}, got {} bytes and {})",
-            model.bytes, model.sha256, received, actual_hash
-        ));
-    }
-    tokio::fs::rename(&part, &target)
+    file.sync_all()
         .await
-        .map_err(|e| format!("install model: {e}"))?;
+        .map_err(|e| format!("sync model: {e}"))?;
+    let std_file = file.into_std().await;
+
+    emit_progress(
+        &app,
+        model,
+        received,
+        "verifying",
+        "Verifying model SHA-256…",
+    );
+    let part_promote = part.clone();
+    let target_promote = target.clone();
+    let expected_sha256 = model.sha256;
+    tauri::async_runtime::spawn_blocking(move || {
+        verify_and_promote_model_file(
+            crate::paths::portable_root(),
+            &part_promote,
+            &target_promote,
+            std_file,
+            part_id,
+            expected_bytes,
+            expected_sha256,
+        )
+    })
+    .await
+    .map_err(|e| format!("verify/promote task failed: {e}"))??;
     emit_progress(
         &app,
         model,
@@ -545,6 +606,47 @@ pub async fn local_ai_download(
     local_ai_status(app, state, model_id).await
 }
 
+/// Resolve the handle-bound load path for `LlamaModel::load_from_file` while keeping
+/// `_pinned_file` alive across the load:
+/// - Linux: `/proc/self/fd/<fd>` binds llama.cpp directly to the verified inode.
+/// - macOS: `/dev/fd/<fd>` binds llama.cpp directly to the verified vnode.
+/// - Windows: `open_confined_read_immutable` holds `FILE_SHARE_READ`-only so the
+///   canonical path is kernel-enforced immutable and un-renameable across the load.
+fn handle_bound_load_path(file: &fs::File, canonical_fallback: &Path) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = canonical_fallback;
+        return Ok(PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = canonical_fallback;
+        return Ok(PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd())));
+    }
+    #[cfg(windows)]
+    {
+        let _ = canonical_fallback;
+        let final_path = crate::paths::windows_final_path_for_file(file)?;
+        if let Some(root) = crate::paths::portable_root() {
+            let expected_dir = root.join("data").join("local-ai");
+            if !crate::paths::paths_overlap(&final_path, &expected_dir) {
+                return Err(
+                    "Refusing to load model whose opened handle resolved outside portable local-ai"
+                        .into(),
+                );
+            }
+        }
+        return Ok(final_path);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = file;
+        Ok(canonical_fallback.to_path_buf())
+    }
+}
+
 fn ensure_loaded(
     app: &AppHandle,
     runtime: &mut NativeRuntime,
@@ -554,17 +656,28 @@ fn ensure_loaded(
         return Ok(());
     }
     let path = model_path(app, model)?;
-    if !installed(&path, model) {
-        return Err("The native Local AI model is not downloaded.".into());
+    // Keep the verified handle alive for the ENTIRE duration of `LlamaModel::load_from_file`
+    // so the loaded bytes are bound directly to the validated file (zero pathname TOCTOU).
+    let (pinned_file, _) = crate::paths::open_confined_read_immutable(&path)
+        .map_err(|_| "The native Local AI model is not downloaded.".to_string())?;
+    let actual_len = pinned_file
+        .metadata()
+        .map_err(|e| format!("stat native model: {e}"))?
+        .len();
+    if actual_len != model.bytes {
+        return Err("The native Local AI model is incomplete or corrupted.".into());
     }
+    let load_path = handle_bound_load_path(&pinned_file, &path)?;
+
     runtime.model = None;
     runtime.model_id = None;
     let mut params = LlamaModelParams::default().with_use_mmap(true);
     if runtime.backend.supports_gpu_offload() {
         params = params.with_n_gpu_layers(1000);
     }
-    let loaded = LlamaModel::load_from_file(&runtime.backend, &path, &params)
+    let loaded = LlamaModel::load_from_file(&runtime.backend, &load_path, &params)
         .map_err(|e| format!("load native model: {e}"))?;
+    drop(pinned_file);
     runtime.model = Some(loaded);
     runtime.model_id = Some(model.id.to_string());
     Ok(())
@@ -838,10 +951,9 @@ pub async fn local_ai_remove(
         }
         let path = model_path(&handle, model)?;
         let part = path.with_extension("gguf.part");
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| format!("remove native model: {e}"))?;
-        }
-        let _ = fs::remove_file(part);
+        crate::paths::remove_confined_file(&path)
+            .map_err(|e| format!("remove native model: {e}"))?;
+        let _ = crate::paths::remove_confined_file(&part);
         Ok(())
     })
     .await
@@ -866,10 +978,9 @@ pub async fn local_ai_clear_all(
         }
         for model in MODELS {
             let path = model_path(&handle, model)?;
-            if path.exists() {
-                fs::remove_file(&path).map_err(|e| format!("remove native model: {e}"))?;
-            }
-            let _ = fs::remove_file(path.with_extension("gguf.part"));
+            crate::paths::remove_confined_file(&path)
+                .map_err(|e| format!("remove native model: {e}"))?;
+            let _ = crate::paths::remove_confined_file(&path.with_extension("gguf.part"));
         }
         Ok(())
     })
@@ -915,5 +1026,71 @@ mod tests {
         assert_eq!(parse_content_range("bytes */2856936480"), None);
         assert_eq!(parse_content_range("bytes 8-7/10"), None);
         assert_eq!(parse_content_range("items 0-9/10"), None);
+    }
+
+    #[test]
+    fn promote_model_verifies_hash_and_rejects_identity_swap() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!(
+            "ripley-localai-test-{}",
+            rand::random::<u64>()
+        ));
+        let dir = base.join("data/local-ai");
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&base).unwrap();
+        let part = root.join("data/local-ai/m.gguf.part");
+        let target = root.join("data/local-ai/m.gguf");
+
+        let payload = b"gguf-test-payload";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+
+        // Happy path: open_confined_rw_append -> write -> rewind+hash+promote succeeds.
+        let (mut f, id) = crate::paths::open_confined_rw_append_under(&root, &part, false).unwrap();
+        f.write_all(payload).unwrap();
+        f.sync_all().unwrap();
+        verify_and_promote_model_file(
+            Some(&root),
+            &part,
+            &target,
+            f,
+            id,
+            payload.len() as u64,
+            &expected_sha,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(!part.exists());
+
+        // Identity swap before promotion must be refused.
+        let (mut f2, id2) = crate::paths::open_confined_rw_append_under(&root, &part, false).unwrap();
+        f2.write_all(payload).unwrap();
+        f2.sync_all().unwrap();
+        fs::remove_file(&part).unwrap();
+        fs::write(&part, b"swapped").unwrap();
+        let err = verify_and_promote_model_file(
+            Some(&root),
+            &part,
+            &target,
+            f2,
+            id2,
+            payload.len() as u64,
+            &expected_sha,
+        )
+        .unwrap_err();
+        assert!(err.contains("identity changed"), "unexpected err: {err}");
+
+        // Handle-bound load path stays bound to the exact opened inode even if pathname is swapped!
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let (pinned, _) = crate::paths::open_confined_read_under(&root, &target).unwrap();
+            let fd_path = handle_bound_load_path(&pinned, &target).unwrap();
+            fs::remove_file(&target).unwrap();
+            fs::write(&target, b"evil-replacement").unwrap();
+            let read_via_fd = fs::read(&fd_path).unwrap();
+            assert_eq!(read_via_fd, payload);
+            drop(pinned);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

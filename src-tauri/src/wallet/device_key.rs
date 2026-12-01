@@ -25,15 +25,15 @@
 //! Subkeys are HKDF-SHA256-derived with distinct info strings, so no AEAD context
 //! ever reuses a raw root key.
 
+use std::io::{Read, Write};
 #[cfg(all(not(debug_assertions), not(target_os = "android")))]
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use zeroize::Zeroizing;
 
 #[cfg(all(not(debug_assertions), not(target_os = "android")))]
@@ -56,17 +56,108 @@ static FILE_KEY: OnceLock<Option<Zeroizing<[u8; 32]>>> = OnceLock::new();
 /// one-off Deny does not permanently strand the feature.
 static WATCH_ROOT: Mutex<Option<Zeroizing<[u8; 32]>>> = Mutex::new(None);
 
+/// Fail-closed initialization of the FILE key (used at the very top of `setup()`
+/// in Portable Mode before any wallet/agent/AI state is created). Uses exclusive
+/// creation (`create_new(true)` + `O_NOFOLLOW`, `0o600` on Unix) and re-reads via
+/// `open_confined_read` on `AlreadyExists` — never overwriting an existing key and
+/// never degrading to plaintext `.cache`.
+pub fn init_file_key_strict(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = FILE_KEY.get() {
+        return if existing.is_some() {
+            Ok(())
+        } else {
+            Err("Portable device key failed to initialize".into())
+        };
+    }
+    let dir = crate::paths::data_dir(app)?;
+    let path = dir.join(CACHE_KEY_FILE);
+    let key = load_or_create_file_key_strict(&path, crate::paths::portable_root())?;
+    let _ = FILE_KEY.set(Some(key));
+    if FILE_KEY.get().and_then(|v| v.as_ref()).is_some() {
+        Ok(())
+    } else {
+        Err("Portable device key failed to initialize".into())
+    }
+}
+
+/// Core race-free strict file-key loader/creator (`create_new(true)` + `O_NOFOLLOW`
+/// + `0o600`, re-read via `open_confined_read` on `AlreadyExists`). Parameterized
+/// on `portable_root` so unit tests can exercise both race-free creation and
+/// symlink/hardlink refusal directly.
+pub(crate) fn load_or_create_file_key_strict(
+    path: &std::path::Path,
+    portable_root: Option<&std::path::Path>,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if let Some(root) = portable_root {
+        crate::paths::verify_confined_path_under(root, path)?;
+    }
+
+    let mut fresh = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *fresh);
+
+    match crate::paths::create_new_confined_file_under(portable_root, path, true) {
+        Ok(mut file) => {
+            if portable_root.is_some() {
+                crate::paths::check_open_file_identity(&file)?;
+            }
+            if let Err(e) = file.write_all(&fresh[..]).and_then(|()| file.sync_all()) {
+                drop(file);
+                if let Some(root) = portable_root {
+                    let _ = crate::paths::remove_confined_file_under(root, path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(format!("write device.key failed: {e}"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            log::info!("cache device key created (strict exclusive)");
+            Ok(fresh)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut file = if let Some(root) = portable_root {
+                crate::paths::open_confined_read_under(root, path)?.0
+            } else {
+                crate::paths::open_confined_read(path)?.0
+            };
+            let mut bytes = Zeroizing::new(Vec::new());
+            file.read_to_end(&mut bytes)
+                .map_err(|re| format!("read existing device.key failed: {re}"))?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "device.key has invalid length {} (expected 32) — refusing to overwrite",
+                    bytes.len()
+                ));
+            }
+            let mut k = Zeroizing::new([0u8; 32]);
+            k.copy_from_slice(&bytes);
+            Ok(k)
+        }
+        Err(e) => Err(format!("create device.key failed: {e}")),
+    }
+}
+
 /// Load (or create on first run) the FILE key. No prompts, no keychain — safe to
-/// call unconditionally at startup. Idempotent.
+/// call unconditionally at startup. Idempotent. In Portable Mode delegates to
+/// fail-closed `init_file_key_strict` so it never degrades to plaintext `.cache`.
 pub fn init_file_key(app: &AppHandle) {
+    if crate::paths::is_portable() {
+        if let Err(e) = init_file_key_strict(app) {
+            log::error!("[portable] strict device.key init failed: {e}");
+        }
+        return;
+    }
     if FILE_KEY.get().is_some() {
         return;
     }
-    let path = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(CACHE_KEY_FILE);
+    let Ok(dir) = crate::paths::data_dir(app) else {
+        log::warn!("cache device key skipped: app data dir unavailable");
+        return;
+    };
+    let path = dir.join(CACHE_KEY_FILE);
     let _ = FILE_KEY.set(load_or_create_file_key(&path));
 }
 
@@ -105,6 +196,11 @@ fn load_or_create_file_key(path: &std::path::Path) -> Option<Zeroizing<[u8; 32]>
 /// the OS keychain prompt. Blocking keyring work runs in spawn_blocking (it
 /// panics inside tokio on Linux otherwise). Returns whether the key is ready.
 pub async fn ensure_watch_key(app: &AppHandle) -> bool {
+    // Portable Mode NEVER touches the host OS keychain and disables Watch Sync
+    // unconditionally (checked before `#[cfg(debug_assertions)]` and before `keyring`).
+    if crate::paths::is_portable() {
+        return false;
+    }
     if WATCH_ROOT.lock().map(|g| g.is_some()).unwrap_or(false) {
         return true;
     }
@@ -146,11 +242,11 @@ pub async fn ensure_watch_key(app: &AppHandle) -> bool {
 
     #[cfg(all(not(debug_assertions), not(target_os = "android")))]
     {
-        let slot_path = app
-            .path()
-            .app_data_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(WATCH_KEY_SLOT_FILE);
+        let Ok(data_dir) = crate::paths::data_dir(app) else {
+            log::warn!("[watch-sync] app data dir unavailable");
+            return false;
+        };
+        let slot_path = data_dir.join(WATCH_KEY_SLOT_FILE);
         log::info!(
             "[watch-sync] ensure_watch_key using slot file {}",
             slot_path.display()
@@ -309,4 +405,69 @@ pub fn vpn_profiles_key() -> Option<Zeroizing<[u8; 32]>> {
     let g = WATCH_ROOT.lock().ok()?;
     let root = g.as_ref()?;
     subkey(root, b"ripley/vpn-profiles-v1")
+}
+
+/// Derive the dedicated Portable Mode VPN profiles subkey from a 32-byte `FILE_KEY`
+/// root (pure helper for unit tests and `ensure_vpn_profiles_key`).
+pub(crate) fn portable_vpn_profiles_subkey(root: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
+    subkey(root, b"ripley-terminal:vpn-profiles-portable:v1")
+}
+
+/// Ensure the encryption key for `vpn/profiles.v1` is ready:
+/// - Standard mode: uses the OS-keychain-backed `ensure_watch_key()` + `vpn_profiles_key()` (unchanged).
+/// - Portable Mode: derives a dedicated HKDF-SHA256 subkey from the validated
+///   fail-closed portable `FILE_KEY` (`info = b"ripley-terminal:vpn-profiles-portable:v1"`),
+///   never touching the host OS keychain.
+pub async fn ensure_vpn_profiles_key(app: &AppHandle) -> Option<Zeroizing<[u8; 32]>> {
+    if crate::paths::is_portable() {
+        init_file_key_strict(app).ok()?;
+        let root = FILE_KEY.get()?.as_ref()?;
+        return portable_vpn_profiles_subkey(root);
+    }
+    if !ensure_watch_key(app).await {
+        return None;
+    }
+    vpn_profiles_key()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_file_key_creates_exclusively_and_rereads_without_overwrite() {
+        let base = std::env::temp_dir().join(format!(
+            "ripley-devkey-test-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let canon = std::fs::canonicalize(&base).unwrap();
+        let key_path = canon.join("device.key");
+
+        let k1 = load_or_create_file_key_strict(&key_path, Some(&canon)).unwrap();
+        let k2 = load_or_create_file_key_strict(&key_path, Some(&canon)).unwrap();
+        assert_eq!(&*k1, &*k2, "second call must re-read existing key, never overwrite");
+
+        // Wrong-sized existing file must fail closed (not regenerate/overwrite).
+        let bad_path = canon.join("bad.key");
+        std::fs::write(&bad_path, b"short").unwrap();
+        assert!(load_or_create_file_key_strict(&bad_path, Some(&canon)).is_err());
+
+        // Unix FIFO at device.key must fail immediately (non-blocking) without hanging!
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = canon.join("fifo.key");
+            let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(load_or_create_file_key_strict(&fifo_path, Some(&canon)).is_err());
+        }
+
+        // Portable VPN profile subkey is domain-separated from cache subkey.
+        let cache_k = subkey(&k1, b"ripley/cache-v1").unwrap();
+        let vpn_k = portable_vpn_profiles_subkey(&k1).unwrap();
+        assert_ne!(&*cache_k, &*vpn_k);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

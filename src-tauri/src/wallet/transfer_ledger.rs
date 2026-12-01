@@ -130,7 +130,7 @@ impl GrantLedger {
     /// Load the ledger from `path`. A missing or corrupt file yields an empty map
     /// (the feature simply starts with no grants) rather than failing startup.
     pub fn load(path: PathBuf) -> GrantLedger {
-        let grants = match std::fs::read_to_string(&path) {
+        let grants = match crate::paths::read_confined_to_string(&path) {
             Ok(data) => {
                 serde_json::from_str::<HashMap<String, TransferGrant>>(&data).unwrap_or_default()
             }
@@ -142,23 +142,12 @@ impl GrantLedger {
     /// Best-effort persist (never blocks a spend on disk). Serializes only
     /// ids/amounts/timestamps — NO key material — so the blob is safe at rest.
     fn persist(&self) {
-        if let Some(parent) = self.path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                log::warn!("transfer ledger: could not create data dir: {}", e);
-                return;
-            }
-        }
         match serde_json::to_string_pretty(&self.grants) {
             Ok(blob) => {
-                // Write to a temp file then rename: rename is atomic on the same
-                // filesystem, so a crash mid-write can never leave a half-written
-                // (corrupt) ledger — load() would otherwise fall back to an empty
-                // map and silently drop the armed-grant audit history.
-                let tmp = self.path.with_extension("json.tmp");
-                if let Err(e) = std::fs::write(&tmp, blob) {
-                    log::warn!("transfer ledger: persist (tmp write) failed: {}", e);
-                } else if let Err(e) = std::fs::rename(&tmp, &self.path) {
-                    log::warn!("transfer ledger: persist (rename) failed: {}", e);
+                if let Err(e) =
+                    crate::paths::write_atomic_confined(&self.path, blob.as_bytes(), false)
+                {
+                    log::warn!("transfer ledger: persist failed: {}", e);
                 }
             }
             Err(e) => log::warn!("transfer ledger: serialize failed: {}", e),

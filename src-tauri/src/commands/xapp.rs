@@ -402,11 +402,21 @@ pub async fn xapp_open(
     }
     #[cfg(target_os = "macos")]
     {
-        b = b.data_store_identifier(XAPP_STORE_ID);
+        if crate::paths::is_portable() {
+            b = b.incognito(true);
+        } else {
+            b = b.data_store_identifier(XAPP_STORE_ID);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let dir: PathBuf = app.path().app_data_dir().map_err(|e| e.to_string())?.join("xapp-webview");
+        let dir: PathBuf = match crate::paths::webview_dir("xapp") {
+            Some(d) => {
+                crate::paths::audit_confined_tree(&d)?;
+                d
+            }
+            None => crate::paths::data_dir(&app)?.join("xapp-webview"),
+        };
         b = b.data_directory(dir);
     }
     if let Some(pu) = proxy_url {

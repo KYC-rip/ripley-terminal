@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 /// Key → filesystem-safe stem. The renderer sends keys like `wallpaper:lumen`; anything outside
 /// [A-Za-z0-9_-] becomes '_' so a hostile key can never traverse out of the wallpapers dir.
@@ -26,12 +26,8 @@ fn sanitize(key: &str) -> String {
 }
 
 fn dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let d = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?
-        .join("wallpapers");
-    fs::create_dir_all(&d).map_err(|e| format!("mkdir: {e}"))?;
+    let d = crate::paths::data_dir(app)?.join("wallpapers");
+    crate::paths::ensure_app_subdir(&d).map_err(|e| format!("mkdir: {e}"))?;
     Ok(d)
 }
 
@@ -49,7 +45,7 @@ fn prune(app: &AppHandle, key: &str, keep: u64) -> Result<(), String> {
     {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(&format!("{stem}.")) && name.ends_with(".img") && name != keep_name {
-            let _ = fs::remove_file(entry.path());
+            let _ = crate::paths::remove_confined_file(&entry.path());
         }
     }
     Ok(())
@@ -84,7 +80,7 @@ fn enforce_cap(app: &AppHandle, keep: &str) -> Result<(), String> {
         })
         .collect();
     for name in over_cap(files, keep, MAX_WALLPAPER_FILES) {
-        let _ = fs::remove_file(d.join(name));
+        let _ = crate::paths::remove_confined_file(&d.join(name));
     }
     Ok(())
 }
@@ -121,11 +117,8 @@ pub async fn wallpaper_save(
         return Err("image exceeds the 20 MB limit".into());
     }
     let path = file_for(&app, &key, rev)?;
-    // Atomic write: a process kill mid-write must never leave a partial file that wallpaper_url
-    // would later report as "exists" and the webview would paint as garbage.
-    let tmp = path.with_extension("img.tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("write: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
+    // Atomic confined write (random-suffixed temp + rename): never leaves a partial file.
+    crate::paths::write_atomic_confined(&path, bytes, false)?;
     let _ = prune(&app, &key, rev);
     let keep = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let _ = enforce_cap(&app, &keep);
@@ -140,11 +133,13 @@ pub async fn wallpaper_url(
     rev: u64,
 ) -> Result<Option<String>, String> {
     let path = file_for(&app, &key, rev)?;
-    Ok(if path.is_file() {
-        Some(path.to_string_lossy().to_string())
+    // Verify via confined open (rejects symlinks, hardlinks, and FIFOs in Portable Mode).
+    let exists = if crate::paths::is_portable() {
+        crate::paths::open_confined_read(&path).is_ok()
     } else {
-        None
-    })
+        path.is_file()
+    };
+    Ok(exists.then(|| path.to_string_lossy().to_string()))
 }
 
 /// Delete every stored rev of `key`.

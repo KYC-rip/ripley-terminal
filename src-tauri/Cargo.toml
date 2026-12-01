@@ -234,3 +234,7 @@ arti-client = { version = "0.40", default-features = false, features = ["rustls"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-webpki-roots"] }
 tor-config-path = "0.40"
 jni = "0.21"
+
+[dev-dependencies]
+# Zero-dependency mock runtime for unit-testing real `tauri::fs::Scope` rules.
+tauri = { version = "2", features = ["test"] }

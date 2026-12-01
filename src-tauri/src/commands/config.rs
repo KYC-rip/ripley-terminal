@@ -3,26 +3,79 @@ use tauri::{AppHandle, Manager};
 
 use crate::wallet::{BlockScanner, WalletState};
 
-fn config_path(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("config.json")
+fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join("config.json"))
 }
 
 /// Side file for the skin background data URL — kept out of config.json so the
 /// (frequently-rewritten) config stays small even with a multi-MB image.
-fn skin_bg_path(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("skin_bg.b64")
+fn skin_bg_path(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join("skin_bg.b64"))
+}
+
+/// Enforce Portable Mode config invariants:
+/// - `watchSync` is ALWAYS forced `false` (requires host OS keychain)
+/// - read-only runtime status keys (`portable`, `dataDir`) are stripped before
+///   persistence so they never pollute `config.json`.
+pub(crate) fn normalize_portable_config(config: &mut serde_json::Value, portable: bool) {
+    if let Some(obj) = config.as_object_mut() {
+        obj.remove("portable");
+        obj.remove("dataDir");
+        if portable {
+            obj.insert("watchSync".to_string(), serde_json::Value::Bool(false));
+        }
+    }
+}
+
+/// Preserve on-disk `"agent_config"` inside full-config writers (`save_config` /
+/// `save_config_only`) even if the renderer submitted a stale or injected value —
+/// `agent::gateway::persist_config` is the sole authoritative writer of `"agent_config"`.
+/// Unconditionally strips any renderer-supplied `"agent_config"` first, and restores
+/// ONLY the authoritative on-disk `"agent_config"` (if present). Rejects non-object JSON.
+pub(crate) fn merge_preserved_agent_config(
+    incoming: &mut serde_json::Value,
+    on_disk: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let dst = incoming
+        .as_object_mut()
+        .ok_or_else(|| "Config payload must be a JSON object".to_string())?;
+    dst.remove("agent_config");
+    if let Some(agent_cfg) = on_disk.and_then(|v| v.get("agent_config")) {
+        dst.insert("agent_config".to_string(), agent_cfg.clone());
+    }
+    Ok(())
+}
+
+/// Read existing `config.json` for RMW operations:
+/// - Missing file (`NotFound`) → `Ok(None)`.
+/// - Portable Mode: fail closed on ANY confinement/symlink/I/O/JSON parse error so
+///   `agent_config` can never be silently dropped.
+/// - Standard Mode: recover legacy malformed/non-object JSON (matching `get_config`
+///   defaults) while still propagating genuine I/O read errors.
+fn read_existing_config_object(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    match crate::paths::read_confined_to_string_optional(path)? {
+        None => Ok(None),
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(val) if val.is_object() => Ok(Some(val)),
+            Ok(_) if !crate::paths::is_portable() => {
+                log::warn!("Legacy non-object config.json in standard mode — recovering on save");
+                Ok(None)
+            }
+            Err(e) if !crate::paths::is_portable() => {
+                log::warn!("Legacy malformed config.json in standard mode ({e}) — recovering on save");
+                Ok(None)
+            }
+            Ok(_) => Err("Existing config.json is not a JSON object".into()),
+            Err(e) => Err(format!("Existing config.json is invalid JSON: {e}")),
+        },
+    }
 }
 
 #[tauri::command]
 pub async fn get_config(app: AppHandle) -> Result<serde_json::Value, String> {
-    let path = config_path(&app);
-    let mut config = match std::fs::read_to_string(&path) {
+    let data_dir = crate::paths::data_dir(&app)?;
+    let path = data_dir.join("config.json");
+    let mut config = match crate::paths::read_confined_to_string(&path) {
         // Merge the stored config OVER the defaults so configs written before a
         // new key existed (e.g. `shortcuts`) get backfilled — otherwise the
         // Settings UI shows empty sections for keys the old file never had.
@@ -61,11 +114,25 @@ pub async fn get_config(app: AppHandle) -> Result<serde_json::Value, String> {
     // config.json to keep that small). Falls back to whatever's already in the
     // config if there's no side file (e.g. a pre-offload config still embedding
     // it — that migrates to the side file on the next save).
-    if let Ok(bg) = std::fs::read_to_string(skin_bg_path(&app)) {
-        if !bg.is_empty() {
-            if let Some(m) = config.as_object_mut() {
-                m.insert("skin_background".to_string(), serde_json::json!(bg));
+    if let Ok(bg_path) = skin_bg_path(&app) {
+        if let Ok(bg) = crate::paths::read_confined_to_string(&bg_path) {
+            if !bg.is_empty() {
+                if let Some(m) = config.as_object_mut() {
+                    m.insert("skin_background".to_string(), serde_json::json!(bg));
+                }
             }
+        }
+    }
+
+    let portable = crate::paths::is_portable();
+    normalize_portable_config(&mut config, portable);
+    if let Some(m) = config.as_object_mut() {
+        m.insert("portable".to_string(), serde_json::Value::Bool(portable));
+        if portable {
+            m.insert(
+                "dataDir".to_string(),
+                serde_json::Value::String(data_dir.to_string_lossy().into_owned()),
+            );
         }
     }
     Ok(config)
@@ -111,8 +178,9 @@ pub fn default_config() -> serde_json::Value {
 /// Reads config.json directly (not get_config) so it stays sync and never touches
 /// the skin side file. Unknown/missing/corrupt → "classic", the safe default.
 pub fn read_ui_mode(app: &AppHandle) -> String {
-    let stored = std::fs::read_to_string(config_path(app))
+    let stored = config_path(app)
         .ok()
+        .and_then(|p| crate::paths::read_confined_to_string(&p).ok())
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
         .and_then(|c| {
             c.get("ui_mode")
@@ -129,15 +197,16 @@ pub fn read_ui_mode(app: &AppHandle) -> String {
 /// window is built. Returns the mode to boot when it decided one; an existing file is never touched. A failed write is
 /// logged and this launch still boots ROS (the next launch decides again).
 pub fn seed_first_launch_ui_mode(app: &AppHandle) -> Option<String> {
-    let path = config_path(app);
-    let mode = crate::boot::first_launch_ui_mode(path.exists())?;
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::json!({ "ui_mode": mode }).to_string())?;
-        std::fs::rename(&tmp, &path)
-    };
-    match write() {
+    let _guard = crate::paths::config_lock().lock().ok()?;
+    let path = config_path(app).ok()?;
+    let exists = std::fs::symlink_metadata(&path).is_ok();
+    let mode = crate::boot::first_launch_ui_mode(exists)?;
+    let payload = serde_json::json!({ "ui_mode": mode }).to_string();
+    match crate::paths::write_atomic_confined(
+        &path,
+        payload.as_bytes(),
+        crate::paths::is_portable(),
+    ) {
         Ok(()) => println!("[UI] first launch — booting RipleyOS (ui_mode=ros saved)"),
         Err(e) => println!("[UI/warn] first launch — booting RipleyOS, but config.json could not be written ({e})"),
     }
@@ -158,8 +227,9 @@ pub fn normalize_ros_source(stored: Option<&str>) -> &'static str {
 
 /// Where a `ui_mode=ros` window sources its UI from (see [`normalize_ros_source`]).
 pub fn read_ros_source(app: &AppHandle) -> String {
-    let stored = std::fs::read_to_string(config_path(app))
+    let stored = config_path(app)
         .ok()
+        .and_then(|p| crate::paths::read_confined_to_string(&p).ok())
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
         .and_then(|c| {
             c.get("ros_source")
@@ -199,22 +269,31 @@ pub async fn get_ui_mode(app: AppHandle) -> Result<String, String> {
 /// round-trip in save_config).
 #[tauri::command]
 pub async fn set_ui_mode(app: AppHandle, mode: String) -> Result<(), String> {
-    let path = config_path(&app);
-    let mut config = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    apply_ui_mode(&mut config, &mode)?;
+    {
+        let _guard = crate::paths::config_lock()
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        let path = config_path(&app)?;
+        let mut config = if crate::paths::is_portable() {
+            read_existing_config_object(&path)?.unwrap_or_else(|| serde_json::json!({}))
+        } else {
+            // Standard mode preserves exact pre-PR recovery: read/parse errors fall back
+            // to `{}`, while valid non-object JSON is rejected untouched by `apply_ui_mode`.
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+                .unwrap_or_else(|| serde_json::json!({}))
+        };
+        apply_ui_mode(&mut config, &mode)?;
+        normalize_portable_config(&mut config, crate::paths::is_portable());
 
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create config dir: {}", e))?;
-    let data = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    // Write-then-rename so a crash between here and restart() can't leave a
-    // truncated config.json (rename is atomic on the same filesystem).
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| format!("Failed to write config: {}", e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("Failed to replace config: {}", e))?;
+        let data = serde_json::to_string_pretty(&config)
+            .map_err(|e| format!("Failed to serialize config: {}", e))?;
+        // `set_ui_mode` uses atomic replacement in BOTH portable and standard modes
+        // so a crash between write and relaunch can never truncate `config.json`.
+        crate::paths::write_atomic_confined(&path, data.as_bytes(), crate::paths::is_portable())
+            .map_err(|e| format!("Failed to write config: {}", e))?;
+    }
 
     crate::emit_log(
         &app,
@@ -224,6 +303,9 @@ pub async fn set_ui_mode(app: AppHandle, mode: String) -> Result<(), String> {
     );
     #[cfg(not(target_os = "android"))]
     {
+        if crate::paths::is_portable() {
+            return crate::paths::relaunch_portable(&app).await;
+        }
         // Diverges (never returns): the process relaunches into the new mode.
         app.restart()
     }
@@ -281,7 +363,8 @@ pub fn sanitize_solo_boot_path(raw: &str) -> Option<String> {
 /// - `bootApp: "last"` → resolves `lastApp` (if valid)
 /// - `bootApp: "<appId>"` → `Some("<appId>")`
 pub fn read_boot_app(app: &AppHandle) -> Option<String> {
-    let cfg = std::fs::read_to_string(config_path(app))
+    let path = config_path(app).ok()?;
+    let cfg = crate::paths::read_confined_to_string(&path)
         .ok()
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())?;
     let boot = cfg.get("bootApp").and_then(|v| v.as_str())?.trim();
@@ -322,8 +405,9 @@ pub fn effective_launcher_icon(boot_app: Option<&str>, app_icon: Option<&str>) -
 }
 
 pub fn read_effective_launcher_icon(app: &AppHandle) -> String {
-    let cfg = std::fs::read_to_string(config_path(app))
+    let cfg = config_path(app)
         .ok()
+        .and_then(|p| crate::paths::read_confined_to_string(&p).ok())
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok());
     let boot = cfg
         .as_ref()
@@ -342,17 +426,18 @@ pub fn read_effective_launcher_icon(app: &AppHandle) -> String {
 /// encrypted .vault files.
 #[tauri::command]
 pub async fn get_app_info(app: AppHandle) -> Result<serde_json::Value, String> {
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+    let app_data = crate::paths::data_dir(&app)?;
     let wallets = app_data.join("wallets");
+    let portable = crate::paths::is_portable();
+    let portable_root = crate::paths::portable_root().map(|p| p.to_string_lossy().into_owned());
     Ok(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "appDataPath": app_data.to_string_lossy(),
         "walletsPath": wallets.to_string_lossy(),
         "platform": std::env::consts::OS,
         "isPackaged": !cfg!(debug_assertions),
+        "portable": portable,
+        "portableRoot": portable_root,
     }))
 }
 
@@ -413,18 +498,47 @@ fn reveal_guard(requested: &Path, allowed: &[PathBuf]) -> Result<(), String> {
 /// touch app_data today.
 #[tauri::command]
 pub async fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
-    // Canonicalize each allowed base up front (resolves symlinks; on macOS also maps
-    // /var → /private/var) so it compares against the equally-canonicalized request.
+    // In Portable Mode, anchor `allowed` directly to the pinned canonical `data` and
+    // `logs` directories (never re-canonicalizing them) and verify the target is confined.
     let mut allowed: Vec<PathBuf> = Vec::new();
-    for base in [app.path().app_data_dir(), app.path().app_log_dir()] {
-        if let Ok(d) = base {
-            if let Ok(c) = std::fs::canonicalize(&d) {
-                allowed.push(c);
+    if crate::paths::is_portable() {
+        for base in [crate::paths::data_dir(&app), crate::paths::log_dir(&app)] {
+            if let Ok(d) = base {
+                allowed.push(d);
+            }
+        }
+    } else {
+        for base in [crate::paths::data_dir(&app), crate::paths::log_dir(&app)] {
+            if let Ok(d) = base {
+                if let Ok(c) = std::fs::canonicalize(&d) {
+                    allowed.push(c);
+                }
             }
         }
     }
 
-    let requested = std::fs::canonicalize(&path).map_err(|_| "Path does not exist".to_string())?;
+    let target = if crate::paths::is_portable() {
+        // Validate the RAW input BEFORE `canonicalize` so an in-root symlink to an
+        // otherwise allowed file or directory (including via `..` traversal or a
+        // differently-cased sibling prefix on case-sensitive volumes) is explicitly
+        // rejected, and use the verified re-anchored path for all subsequent ops.
+        validate_portable_reveal_raw(Path::new(&path))?
+    } else {
+        PathBuf::from(&path)
+    };
+
+    let requested =
+        std::fs::canonicalize(&target).map_err(|_| "Path does not exist".to_string())?;
+    if crate::paths::is_portable() {
+        crate::paths::verify_confined_path(&requested)?;
+        let meta = std::fs::symlink_metadata(&requested)
+            .map_err(|e| format!("Inspect reveal target failed: {e}"))?;
+        if !meta.file_type().is_dir() {
+            // File targets MUST pass confined identity verification (rejects hardlinks & special files).
+            let (file, _) = crate::paths::open_confined_read(&requested)?;
+            drop(file);
+        }
+    }
     reveal_guard(&requested, &allowed)?;
 
     #[cfg(target_os = "android")]
@@ -449,8 +563,75 @@ pub async fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub async fn save_config(app: AppHandle, mut config: serde_json::Value) -> Result<(), String> {
+/// Validate the raw `reveal_path` input under a portable root BEFORE `canonicalize`:
+/// reject any `..` component (so a directory symlink cannot be traversed and lexically
+/// collapsed away), require an exact `canonical_root` prefix (preventing differently-cased
+/// sibling prefixes on case-sensitive volumes), verify confinement of every intermediate
+/// and leaf component, verify the target exists and is not a symlink, and return the
+/// verified path for all subsequent filesystem operations.
+fn validate_portable_reveal_raw_under(canonical_root: &Path, raw: &Path) -> Result<PathBuf, String> {
+    if raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Refusing parent-directory traversal in Portable Mode".into());
+    }
+    if !raw.starts_with(canonical_root) {
+        return Err("Path must use the pinned portable root prefix".into());
+    }
+    let verified = crate::paths::verify_confined_path_under(canonical_root, raw)?;
+    let verified_meta = std::fs::symlink_metadata(&verified)
+        .map_err(|_| "Path does not exist".to_string())?;
+    if verified_meta.file_type().is_symlink() {
+        return Err("Refusing to reveal symlink in Portable Mode".into());
+    }
+    Ok(verified)
+}
+
+fn validate_portable_reveal_raw(raw: &Path) -> Result<PathBuf, String> {
+    let root = crate::paths::portable_root()
+        .ok_or_else(|| "Portable mode not active".to_string())?;
+    validate_portable_reveal_raw_under(&root, raw)
+}
+
+/// Offload a large `skin_background` data URL to `skin_bg.b64` so `config.json` stays small.
+/// `allow_clear_skin_bg` MUST be `true` for full config saves (`save_config`) so an explicit
+/// empty string clears the side file, and `false` for internal raw-file read-modify-write
+/// helpers (`set_config_bool`) where `config.json` contains `""` as the offload placeholder.
+fn apply_skin_background_offload(
+    config: &mut serde_json::Value,
+    skin_path: &Path,
+    allow_clear_skin_bg: bool,
+) -> Result<(), String> {
+    if let Some(obj) = config.as_object_mut() {
+        match obj.get("skin_background").and_then(|v| v.as_str()) {
+            Some(bg) if !bg.is_empty() => {
+                crate::paths::write_atomic_confined(skin_path, bg.as_bytes(), false)
+                    .map_err(|e| format!("Failed to write skin background: {}", e))?;
+                obj.insert("skin_background".to_string(), serde_json::json!(""));
+            }
+            // Explicitly cleared → remove the side file so it doesn't reappear.
+            Some(_) if allow_clear_skin_bg => {
+                let _ = crate::paths::remove_confined_file(skin_path);
+            }
+            Some(_) | None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Core synchronous config write executed while holding `paths::config_lock()`.
+/// Shared by `save_config` and `set_config_bool` so both validate `routingMode`,
+/// preserve authoritative on-disk `agent_config`, offload `skin_background`, and
+/// keep exact standard-mode in-place vs portable-mode atomic write semantics.
+fn persist_config_locked(
+    app: &AppHandle,
+    mut config: serde_json::Value,
+    allow_clear_skin_bg: bool,
+) -> Result<(), String> {
+    if !config.is_object() {
+        return Err("Config payload must be a JSON object".into());
+    }
     // routingMode is consumed independently by scanner/browser/fetch paths.
     // Unknown values historically fell through to direct clearnet, so reject
     // them at the shared write boundary.
@@ -464,32 +645,45 @@ pub async fn save_config(app: AppHandle, mut config: serde_json::Value) -> Resul
         return Err("routingMode must be a string".into());
     }
 
-    let path = config_path(&app);
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create config dir: {}", e))?;
+    let path = config_path(app)?;
+    let skin_path = skin_bg_path(app)?;
+
+    // Always re-read and preserve authoritative on-disk `"agent_config"` inside
+    // the lock; unconditionally strip any renderer-supplied `"agent_config"`, and
+    // fail closed on non-NotFound read/parse errors in Portable Mode.
+    let on_disk = read_existing_config_object(&path)?;
+    merge_preserved_agent_config(&mut config, on_disk.as_ref())?;
+    normalize_portable_config(&mut config, crate::paths::is_portable());
 
     // Offload a large skin background (a base64 data URL) to a side file so
     // config.json stays small — it's rewritten on every save, and embedding a
     // multi-MB image bloated it. get_config reattaches it on read.
-    let skin_path = skin_bg_path(&app);
-    if let Some(obj) = config.as_object_mut() {
-        match obj.get("skin_background").and_then(|v| v.as_str()) {
-            Some(bg) if !bg.is_empty() => {
-                std::fs::write(&skin_path, bg)
-                    .map_err(|e| format!("Failed to write skin background: {}", e))?;
-                obj.insert("skin_background".to_string(), serde_json::json!(""));
-            }
-            // Explicitly cleared → remove the side file so it doesn't reappear.
-            Some(_) => {
-                let _ = std::fs::remove_file(&skin_path);
-            }
-            None => {}
-        }
-    }
+    apply_skin_background_offload(&mut config, &skin_path, allow_clear_skin_bg)?;
 
     let data = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    std::fs::write(&path, data).map_err(|e| format!("Failed to write config: {}", e))?;
+    if crate::paths::is_portable() {
+        crate::paths::write_atomic_confined(&path, data.as_bytes(), true)
+            .map_err(|e| format!("Failed to write config: {}", e))?;
+    } else {
+        // Preserve exact standard-mode in-place file semantics (symlinks, ACLs, inode).
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create config dir: {}", e))?;
+        }
+        std::fs::write(&path, data).map_err(|e| format!("Failed to write config: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_config(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
+    {
+        let _guard = crate::paths::config_lock()
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        persist_config_locked(&app, config, true)?;
+    }
     #[cfg(target_os = "android")]
     {
         crate::android_sync_proxy_now(&app).await;
@@ -505,16 +699,50 @@ pub async fn save_config_only(app: AppHandle, config: serde_json::Value) -> Resu
     save_config(app, config).await
 }
 
-/// Read-modify-write a single boolean key in config.json (full get/save round-trip
-/// so the skin-background offload and defaults keep working).
+/// Read-modify-write a single boolean key in config.json under `paths::config_lock()`
+/// (preserving defaults/shortcuts backfill, skin offload, `routingMode` validation,
+/// `agent_config` preservation, standard-mode in-place write, and Android sync hooks).
 pub async fn set_config_bool(app: &AppHandle, key: &str, value: bool) -> Result<(), String> {
-    let mut cfg = get_config(app.clone())
-        .await
-        .unwrap_or_else(|_| default_config());
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert(key.to_string(), serde_json::Value::Bool(value));
+    {
+        let _guard = crate::paths::config_lock()
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        let path = config_path(app)?;
+        let mut cfg = match read_existing_config_object(&path)? {
+            Some(stored) => {
+                let mut merged = default_config();
+                if let (Some(m), Some(s)) = (merged.as_object_mut(), stored.as_object()) {
+                    for (k, v) in s {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+                let shortcuts_empty = merged
+                    .get("shortcuts")
+                    .and_then(|s| s.as_object())
+                    .map_or(true, |o| o.is_empty());
+                if shortcuts_empty {
+                    if let Some(m) = merged.as_object_mut() {
+                        m.insert(
+                            "shortcuts".to_string(),
+                            default_config()["shortcuts"].clone(),
+                        );
+                    }
+                }
+                merged
+            }
+            None => default_config(),
+        };
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert(key.to_string(), serde_json::Value::Bool(value));
+        }
+        persist_config_locked(app, cfg, false)?;
     }
-    save_config(app.clone(), cfg).await
+    #[cfg(target_os = "android")]
+    {
+        crate::android_sync_proxy_now(app).await;
+        crate::android_sync_launcher_icon(app).await;
+    }
+    Ok(())
 }
 
 /// Enable/disable the watch tier's boot-time view-only sync. This is the ONLY
@@ -530,6 +758,12 @@ pub async fn watch_sync_set(
     enabled: bool,
 ) -> Result<(), String> {
     log::info!("[watch-sync] watch_sync_set entered enabled={enabled}");
+    if enabled && crate::paths::is_portable() {
+        let msg = "Watch Sync requires the host OS keychain and is disabled in Portable Mode.";
+        log::warn!("[watch-sync] enable rejected: {msg}");
+        crate::emit_log(&app, "Wallet", "warn", &format!("👁 {msg}"));
+        return Err(msg.into());
+    }
     crate::emit_log(
         &app,
         "Wallet",
@@ -557,10 +791,7 @@ pub async fn watch_sync_set(
         // persist its watch pair immediately from in-memory keys — the choice takes
         // effect from the very next launch, no extra unlock needed.
         if let Some((id, spend_pub, view_sec)) = state.watch_parts_from_memory().await {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("."));
+            let data_dir = crate::paths::data_dir(&app)?;
             if let Err(e) =
                 crate::wallet::storage::save_watch(&data_dir, &id, &spend_pub, &view_sec)
             {
@@ -576,10 +807,7 @@ pub async fn watch_sync_set(
         log::info!("[watch-sync] enabled successfully");
     } else {
         pool.stop_all().await;
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .unwrap_or_else(|_| PathBuf::from("."));
+        let data_dir = crate::paths::data_dir(&app)?;
         for id in crate::wallet::storage::list_watch_ids(&data_dir) {
             crate::wallet::storage::delete_watch(&data_dir, &id);
         }
@@ -772,5 +1000,143 @@ mod reveal_guard_tests {
         // Traversal/invalid values fail closed to default
         assert_eq!(effective_launcher_icon(Some("../evil"), None), "default");
         assert_eq!(effective_launcher_icon(None, Some("a/b")), "default");
+    }
+
+    #[test]
+    fn portable_config_forces_watch_sync_off_and_preserves_agent_config() {
+        use super::{merge_preserved_agent_config, normalize_portable_config};
+
+        let mut cfg = serde_json::json!({
+            "routingMode": "tor",
+            "watchSync": true,
+            "portable": true,
+            "dataDir": "/mnt/luks/ripley-data/data",
+            "agent_config": { "enabled": false, "api_key": "stale-ui-key" }
+        });
+        let on_disk = serde_json::json!({
+            "agent_config": { "enabled": true, "api_key": "authoritative-disk-key", "port": 18099 }
+        });
+
+        merge_preserved_agent_config(&mut cfg, Some(&on_disk)).unwrap();
+        normalize_portable_config(&mut cfg, true);
+
+        assert_eq!(cfg["watchSync"], serde_json::json!(false));
+        assert!(cfg.get("portable").is_none());
+        assert!(cfg.get("dataDir").is_none());
+        assert_eq!(
+            cfg["agent_config"]["api_key"],
+            serde_json::json!("authoritative-disk-key")
+        );
+        assert_eq!(cfg["agent_config"]["enabled"], serde_json::json!(true));
+
+        // Renderer-supplied `agent_config` MUST be stripped when disk has none!
+        let mut injected = serde_json::json!({
+            "routingMode": "tor",
+            "agent_config": { "enabled": true, "api_key": "injected-by-renderer" }
+        });
+        merge_preserved_agent_config(&mut injected, Some(&serde_json::json!({}))).unwrap();
+        assert!(injected.get("agent_config").is_none());
+
+        // Non-object JSON payloads must be rejected.
+        let mut non_obj = serde_json::json!(["not", "an", "object"]);
+        assert!(merge_preserved_agent_config(&mut non_obj, Some(&on_disk)).is_err());
+
+        // Standard mode leaves watchSync untouched while still stripping read-only runtime fields.
+        let mut std_cfg = serde_json::json!({
+            "watchSync": true,
+            "portable": false,
+            "dataDir": "/tmp/x"
+        });
+        normalize_portable_config(&mut std_cfg, false);
+        assert_eq!(std_cfg["watchSync"], serde_json::json!(true));
+        assert!(std_cfg.get("portable").is_none());
+        assert!(std_cfg.get("dataDir").is_none());
+    }
+
+    #[test]
+    fn skin_background_offload_preserves_side_file_on_bool_toggle_and_clears_on_full_save() {
+        use super::apply_skin_background_offload;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ripley-skin-offload-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let skin_path = dir.join("skin_bg.b64");
+
+        // 1. Full save offloads non-empty skin_background to skin_bg.b64 and stores "" placeholder.
+        let mut cfg = serde_json::json!({ "skin_background": "data:image/png;base64,AAAA" });
+        apply_skin_background_offload(&mut cfg, &skin_path, true).unwrap();
+        assert_eq!(cfg["skin_background"], serde_json::json!(""));
+        assert_eq!(
+            std::fs::read_to_string(&skin_path).unwrap(),
+            "data:image/png;base64,AAAA"
+        );
+
+        // 2. Internal set_config_bool (allow_clear_skin_bg = false) reading raw config.json with ""
+        //    MUST NOT delete the existing skin_bg.b64 side file.
+        apply_skin_background_offload(&mut cfg, &skin_path, false).unwrap();
+        assert!(skin_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&skin_path).unwrap(),
+            "data:image/png;base64,AAAA"
+        );
+
+        // 3. Even with allow_clear_skin_bg = false, a legacy embedded non-empty value still offloads.
+        let mut legacy = serde_json::json!({ "skin_background": "data:image/png;base64,BBBB" });
+        apply_skin_background_offload(&mut legacy, &skin_path, false).unwrap();
+        assert_eq!(legacy["skin_background"], serde_json::json!(""));
+        assert_eq!(
+            std::fs::read_to_string(&skin_path).unwrap(),
+            "data:image/png;base64,BBBB"
+        );
+
+        // 4. Full save with explicit "" (allow_clear_skin_bg = true) deletes skin_bg.b64.
+        apply_skin_background_offload(&mut legacy, &skin_path, true).unwrap();
+        assert!(!skin_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_reveal_raw_rejects_parent_dir_traversal_and_symlinks() {
+        use super::validate_portable_reveal_raw_under;
+
+        let base = std::env::temp_dir().join(format!(
+            "ripley-reveal-raw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data/wallets")).unwrap();
+        let root = std::fs::canonicalize(&base).unwrap();
+
+        let wallets = root.join("data/wallets");
+        let verified = validate_portable_reveal_raw_under(&root, &wallets).unwrap();
+        assert_eq!(verified, wallets);
+
+        // Differently-cased root prefix MUST be rejected (prevents sibling-dir bypass on case-sensitive volumes).
+        let wrong_case_root = root
+            .parent()
+            .unwrap()
+            .join(root.file_name().unwrap().to_string_lossy().to_uppercase());
+        assert!(validate_portable_reveal_raw_under(&root, &wrong_case_root.join("data/wallets")).is_err());
+
+        // Raw `..` traversal MUST be rejected even when lexically normalizing back into root.
+        let dotted = root.join("data").join("wallets").join("..").join("wallets");
+        assert!(validate_portable_reveal_raw_under(&root, &dotted).is_err());
+
+        #[cfg(unix)]
+        {
+            std::fs::write(wallets.join("notes.txt"), b"ok").unwrap();
+            let link = root.join("data/dir_symlink");
+            std::os::unix::fs::symlink(&wallets, &link).unwrap();
+            assert!(validate_portable_reveal_raw_under(&root, &link).is_err());
+            assert!(validate_portable_reveal_raw_under(&root, &link.join("notes.txt")).is_err());
+            let via_symlink_dotdot = link.join("..").join("wallets");
+            assert!(validate_portable_reveal_raw_under(&root, &via_symlink_dotdot).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

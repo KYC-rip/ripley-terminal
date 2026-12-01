@@ -184,8 +184,12 @@ fn derive_cache_subkey(root: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
 }
 
 /// Read an existing `<app_data_dir>/device.key` (read-only, never creates one).
+/// In Portable Mode, reuses the fail-closed `wallet::device_key::cache_key()`.
 fn read_cache_key(app_data_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
-    let bytes = fs::read(app_data_dir.join(CACHE_KEY_FILE)).ok()?;
+    if crate::paths::is_portable() {
+        return crate::wallet::device_key::cache_key();
+    }
+    let bytes = crate::paths::read_confined_bytes(&app_data_dir.join(CACHE_KEY_FILE)).ok()?;
     if bytes.len() != 32 {
         return None;
     }
@@ -196,7 +200,12 @@ fn read_cache_key(app_data_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
 
 /// Read or create `<app_data_dir>/device.key` so imported `.cache` files are sealed under the
 /// target device's own local key (matching `wallet::device_key::init_file_key`).
+/// In Portable Mode, reuses `wallet::device_key::cache_key()` exclusively (never creates a
+/// parallel key file and never falls back to plaintext).
 fn load_or_create_cache_key(app_data_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    if crate::paths::is_portable() {
+        return crate::wallet::device_key::cache_key();
+    }
     if let Some(k) = read_cache_key(app_data_dir) {
         return Some(k);
     }
@@ -260,13 +269,13 @@ fn seal_cache_bytes(plain: &[u8], cache_key: Option<&[u8; 32]>) -> Vec<u8> {
 pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
     // 1. Read identities.json
     let identities_path = app_data_dir.join("identities.json");
-    let identities: Vec<Identity> = match fs::read_to_string(&identities_path) {
+    let identities: Vec<Identity> = match crate::paths::read_confined_to_string(&identities_path) {
         Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
         Err(_) => vec![],
     };
 
     // 2. Read active_identity
-    let active_identity = fs::read_to_string(app_data_dir.join("active_identity"))
+    let active_identity = crate::paths::read_confined_to_string(&app_data_dir.join("active_identity"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| valid_identity_id(s));
@@ -279,12 +288,9 @@ pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
     if wallets_dir.is_dir() {
         let mut vault_entries: Vec<(String, PathBuf)> = Vec::new();
         let mut cache_entries: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(&wallets_dir).map_err(|e| format!("read wallets dir: {e}"))? {
-            let entry = entry.map_err(|e| format!("read wallets entry: {e}"))?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
+        for path in crate::paths::list_confined_regular_files(&wallets_dir)
+            .map_err(|e| format!("read wallets dir: {e}"))?
+        {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -299,7 +305,8 @@ pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
         }
         vault_entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (id, path) in vault_entries {
-            let bytes = fs::read(&path).map_err(|e| format!("read vault {id}: {e}"))?;
+            let bytes = crate::paths::read_confined_bytes(&path)
+                .map_err(|e| format!("read vault {id}: {e}"))?;
             if bytes.is_empty() {
                 continue;
             }
@@ -310,7 +317,7 @@ pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
         }
         cache_entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (id, path) in cache_entries {
-            if let Ok(bytes) = fs::read(&path) {
+            if let Ok(bytes) = crate::paths::read_confined_bytes(&path) {
                 if let Some(json) = unseal_cache_bytes(&bytes, src_cache_key.as_deref()) {
                     caches.push(CacheEntry { id, json });
                 }
@@ -319,8 +326,10 @@ pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
     }
 
     // 4. Optional XMR402 receipts & ghost trade tags
-    let xmr402_payments = fs::read_to_string(app_data_dir.join("xmr402_payments.json")).ok();
-    let ghost_trades = fs::read_to_string(app_data_dir.join("ghost_trades.json")).ok();
+    let xmr402_payments =
+        crate::paths::read_confined_to_string(&app_data_dir.join("xmr402_payments.json")).ok();
+    let ghost_trades =
+        crate::paths::read_confined_to_string(&app_data_dir.join("ghost_trades.json")).ok();
 
     // 5. Read portable ros-kv entries
     let kv_dir = app_data_dir.join("ros-kv");
@@ -519,29 +528,14 @@ pub fn decrypt_with_raw_key(bytes: &[u8], key: &[u8; KEY_LEN]) -> Result<Soverei
 }
 
 fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
-    }
-    let tmp = path.with_extension(format!(
-        "mig-{}.tmp",
-        std::process::id()
-    ));
-    fs::write(&tmp, data).map_err(|e| format!("write tmp: {e}"))?;
-    if let Ok(f) = fs::File::open(&tmp) {
-        let _ = f.sync_all();
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("rename file: {e}"));
-    }
-    Ok(())
+    crate::paths::write_atomic_confined(path, data, true)
 }
 
 /// Apply a decrypted `SovereignBundle` to `app_data_dir`.
 /// Writes all `.vault` files, merges `identities.json` (imported wins on ID collision),
 /// updates `active_identity`, and writes all portable `ros-kv` entries.
 pub fn apply_bundle(app_data_dir: &Path, bundle: &SovereignBundle) -> Result<MigrationPreview, String> {
-    fs::create_dir_all(app_data_dir).map_err(|e| format!("mkdir app_data_dir: {e}"))?;
+    crate::paths::ensure_app_subdir(app_data_dir).map_err(|e| format!("mkdir app_data_dir: {e}"))?;
 
     // 1. Validate every vault ID and base64 payload BEFORE writing anything to disk.
     let mut decoded_vaults: Vec<(String, Vec<u8>)> = Vec::with_capacity(bundle.vaults.len());
@@ -560,13 +554,18 @@ pub fn apply_bundle(app_data_dir: &Path, bundle: &SovereignBundle) -> Result<Mig
 
     // 2. Write each .vault file atomically, and re-seal each synced .cache under the target device's own cache key!
     let wallets_dir = app_data_dir.join("wallets");
-    fs::create_dir_all(&wallets_dir).map_err(|e| format!("mkdir wallets: {e}"))?;
+    crate::paths::ensure_app_subdir(&wallets_dir).map_err(|e| format!("mkdir wallets: {e}"))?;
     for (id, raw) in &decoded_vaults {
         let path = wallets_dir.join(format!("{id}.vault"));
         atomic_write_file(&path, raw)?;
     }
     if !bundle.caches.is_empty() {
         let dst_cache_key = load_or_create_cache_key(app_data_dir);
+        if crate::paths::is_portable() && dst_cache_key.is_none() {
+            return Err(
+                "Portable device key unavailable — refusing to write plaintext wallet cache".into(),
+            );
+        }
         for c in &bundle.caches {
             if !valid_identity_id(&c.id) {
                 continue;
@@ -602,7 +601,7 @@ pub fn apply_bundle(app_data_dir: &Path, bundle: &SovereignBundle) -> Result<Mig
 
     // 3. Merge identities.json (imported identities first, keeping any non-conflicting local ones).
     let identities_path = app_data_dir.join("identities.json");
-    let existing: Vec<Identity> = fs::read_to_string(&identities_path)
+    let existing: Vec<Identity> = crate::paths::read_confined_to_string(&identities_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -644,7 +643,7 @@ pub fn apply_bundle(app_data_dir: &Path, bundle: &SovereignBundle) -> Result<Mig
     // 5. Write portable ros-kv entries. If the bundle brings a lock passcode, drop stale
     //    device-local biometric wrapper keys so the target cleanly unlocks with the imported passcode.
     let kv_dir = app_data_dir.join("ros-kv");
-    fs::create_dir_all(&kv_dir).map_err(|e| format!("mkdir ros-kv: {e}"))?;
+    crate::paths::ensure_app_subdir(&kv_dir).map_err(|e| format!("mkdir ros-kv: {e}"))?;
     let brings_passcode = bundle
         .ros_kv
         .keys()

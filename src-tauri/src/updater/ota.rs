@@ -278,22 +278,20 @@ pub fn stage_verified_archive(
     sha256: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
-    std::fs::create_dir_all(ota_dir).map_err(|e| format!("mkdir ota: {e}"))?;
-    // 1. archive: temp + rename.
+    crate::paths::ensure_app_subdir(ota_dir).map_err(|e| format!("mkdir ota: {e}"))?;
+    // 1. archive: confined random-suffixed temp + atomic rename.
     let archive = ota_dir.join(format!("ros-{version}.tar.zst"));
-    let atmp = ota_dir.join(format!("ros-{version}.tar.zst.tmp"));
-    std::fs::write(&atmp, bytes).map_err(|e| format!("write archive: {e}"))?;
-    std::fs::rename(&atmp, &archive).map_err(|e| format!("rename archive: {e}"))?;
-    // 2. state.json: temp + rename, only after the archive is in place.
+    crate::paths::write_atomic_confined(&archive, bytes, false)
+        .map_err(|e| format!("stage archive: {e}"))?;
+    // 2. state.json: confined random-suffixed temp + rename, only after the archive is in place.
     let state = State {
         version: version.to_string(),
         sha256: sha256.to_string(),
     };
     let data = serde_json::to_vec(&state).map_err(|e| format!("serialize state: {e}"))?;
     let spath = ota_dir.join("state.json");
-    let stmp = ota_dir.join("state.json.tmp");
-    std::fs::write(&stmp, &data).map_err(|e| format!("write state: {e}"))?;
-    std::fs::rename(&stmp, &spath).map_err(|e| format!("rename state: {e}"))?;
+    crate::paths::write_atomic_confined(&spath, &data, false)
+        .map_err(|e| format!("stage state: {e}"))?;
     // 3. keep current + the newest other (rollback), drop the rest.
     prune_archives(ota_dir, version);
     Ok(())
@@ -316,7 +314,7 @@ pub fn prune_archives(ota_dir: &std::path::Path, keep: &str) {
     // Newest-versioned "other" first; keep it, remove the rest.
     others.sort_by(|a, b| archive_version_key(&b.0).cmp(&archive_version_key(&a.0)));
     for (_, path) in others.into_iter().skip(1) {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::paths::remove_confined_file(&path);
     }
 }
 

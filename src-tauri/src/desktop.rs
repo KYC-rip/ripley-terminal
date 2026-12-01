@@ -10,6 +10,7 @@ mod commands;
 mod dns_filter;
 pub mod migration;
 pub mod nostr_signer;
+pub mod paths;
 mod tor;
 mod updater;
 #[cfg(target_os = "macos")]
@@ -121,6 +122,11 @@ fn configure_linux_webview_environment() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize Portable Mode BEFORE spawning any threads, configuring Linux
+    // WebView env, or building Tauri so env mutations are single-threaded and
+    // host app dirs are captured before any XDG overrides take effect.
+    paths::init_portable_mode();
+
     #[cfg(target_os = "linux")]
     configure_linux_webview_environment();
 
@@ -185,6 +191,14 @@ pub fn run() {
                 })
         })
         .setup(|app| {
+            // Portable Mode fail-closed initialization MUST run FIRST — before
+            // WalletState, agent::gateway::load_config, NativeLocalAiState, or
+            // any background task can read/write disk or touch Tauri scopes.
+            if paths::is_portable() {
+                wallet::device_key::init_file_key_strict(app.handle())?;
+                paths::apply_portable_scopes(app)?;
+            }
+
             // OS-level deep links (ripley:// for "Sign in with Ripley", plus monero:/
             // xmr402: opened outside the app). The plugin captures the URI; we forward
             // each one to the frontend as a DEEP_LINK core-log line, which native.ts
@@ -214,7 +228,7 @@ pub fn run() {
             }
 
             // Initialize wallet state manager
-            let wallet_state = wallet::WalletState::new(app.handle().clone());
+            let wallet_state = wallet::WalletState::new(app.handle().clone())?;
             app.manage(wallet_state);
 
             // Initialize Tor client
@@ -371,11 +385,36 @@ pub fn run() {
             } else {
                 classic_url()
             };
-            tauri::WebviewWindowBuilder::new(app, window_label, window_url)
+            #[allow(unused_mut)]
+            let mut main_win = tauri::WebviewWindowBuilder::new(app, window_label, window_url)
                 .title("Ripley Terminal")
                 .inner_size(1200.0, 800.0)
-                .min_inner_size(900.0, 600.0)
-                .build()?;
+                .min_inner_size(900.0, 600.0);
+            #[cfg(not(target_os = "macos"))]
+            if let Some(dir) = paths::webview_dir("main") {
+                main_win = main_win.data_directory(dir);
+            }
+            main_win.build()?;
+
+            if let Some(root) = paths::portable_root() {
+                #[cfg(target_os = "macos")]
+                let note = " (macOS note: main WKWebView cache/localStorage remains in macOS container; all auxiliary windows use ephemeral stores and all wallet/Tor/KV/AI/VPN-profile/OTA state is portable)";
+                #[cfg(target_os = "windows")]
+                let note = " (Windows note: host HKLM/HKCU WebView2 policies, if configured, override per-webview data directories per Microsoft WebView2 spec)";
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let note = "";
+                emit_log(
+                    app.handle(),
+                    "System",
+                    "info",
+                    &format!(
+                        "📦 Portable Mode active ({}) — all wallet, Tor, AI, and app state stored in {}{}",
+                        paths::portable_trigger().unwrap_or("portable"),
+                        root.display(),
+                        note
+                    ),
+                );
+            }
 
             // Watch tier boot: use persisted view keys to start a view-only scan
             // before a wallet is unlocked. This needs the watch key from the OS
@@ -384,6 +423,11 @@ pub fn run() {
             let watch_boot = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+
+                // Portable Mode never touches the host OS keychain and forces Watch Sync off.
+                if paths::is_portable() {
+                    return;
+                }
 
                 // File-backed cache key: no prompts, safe unconditionally.
                 wallet::device_key::init_file_key(&watch_boot);
@@ -434,10 +478,10 @@ pub fn run() {
                 )
                 .await;
 
-                let data_dir = watch_boot
-                    .path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let Ok(data_dir) = paths::data_dir(&watch_boot) else {
+                    log::warn!("[watch-sync] app data dir unavailable — skipping boot scan");
+                    return;
+                };
                 let ids = wallet::storage::list_watch_ids(&data_dir);
                 if !ids.is_empty() {
                     emit_log(&watch_boot, "Sync", "info", &format!(

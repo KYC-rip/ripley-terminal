@@ -113,8 +113,7 @@ fn validate_profile_store(store: &VpnProfileStore) -> Result<(), String> {
 }
 
 fn profile_store_path(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_data_dir()
+    crate::paths::data_dir(app)
         .map(|dir| dir.join(PROFILE_STORE_FILE))
         .map_err(|e| format!("resolve VPN profile store: {e}"))
 }
@@ -150,24 +149,8 @@ fn open_profile_store(key: &[u8; 32], body: &[u8]) -> Result<Zeroizing<Vec<u8>>,
 }
 
 fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "VPN profile store has no parent directory".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("create VPN profile store directory: {e}"))?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write VPN profile store: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("secure VPN profile store: {e}"))?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("commit VPN profile store: {e}"));
-    }
-    Ok(())
+    crate::paths::write_atomic_confined(path, bytes, true)
+        .map_err(|e| format!("commit VPN profile store: {e}"))
 }
 
 /// Fixed, cosmetic-only token contract accepted from ROS. The field names and
@@ -727,15 +710,16 @@ pub async fn vpn_emergency_restore(app: AppHandle) -> Result<Value, String> {
 #[tauri::command]
 pub async fn vpn_profiles_load(app: AppHandle) -> Result<Option<VpnProfileStore>, String> {
     let path = profile_store_path(&app)?;
-    if !path.exists() {
-        return Ok(None);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect VPN profile store: {e}")),
+        Ok(_) => {}
     }
-    if !crate::wallet::device_key::ensure_watch_key(&app).await {
-        return Err("Device key unavailable — stored VPN profiles remain locked.".into());
-    }
-    let key = crate::wallet::device_key::vpn_profiles_key()
+    let key = crate::wallet::device_key::ensure_vpn_profiles_key(&app)
+        .await
         .ok_or_else(|| "Device key unavailable — stored VPN profiles remain locked.".to_string())?;
-    let body = std::fs::read(&path).map_err(|e| format!("read VPN profile store: {e}"))?;
+    let body = crate::paths::read_confined_bytes(&path)
+        .map_err(|e| format!("read VPN profile store: {e}"))?;
     if body.len() > MAX_PROFILE_STORE {
         return Err("VPN profile store exceeds the safety limit".into());
     }
@@ -751,12 +735,11 @@ pub async fn vpn_profiles_load(app: AppHandle) -> Result<Option<VpnProfileStore>
 #[tauri::command]
 pub async fn vpn_profiles_save(app: AppHandle, store: VpnProfileStore) -> Result<(), String> {
     validate_profile_store(&store)?;
-    if !crate::wallet::device_key::ensure_watch_key(&app).await {
-        return Err("Device key unavailable — refusing to persist VPN private keys.".into());
-    }
-    let key = crate::wallet::device_key::vpn_profiles_key().ok_or_else(|| {
-        "Device key unavailable — refusing to persist VPN private keys.".to_string()
-    })?;
+    let key = crate::wallet::device_key::ensure_vpn_profiles_key(&app)
+        .await
+        .ok_or_else(|| {
+            "Device key unavailable — refusing to persist VPN private keys.".to_string()
+        })?;
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&store).map_err(|e| format!("serialize VPN profile store: {e}"))?,
     );
@@ -771,11 +754,8 @@ pub async fn vpn_profiles_save(app: AppHandle, store: VpnProfileStore) -> Result
 #[tauri::command]
 pub async fn vpn_profiles_clear(app: AppHandle) -> Result<(), String> {
     let path = profile_store_path(&app)?;
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("remove VPN profile store: {e}")),
-    }
+    crate::paths::remove_confined_file(&path)
+        .map_err(|e| format!("remove VPN profile store: {e}"))
 }
 
 /// Ask the host to surface a dedicated LOCAL VPN control window. The OTA
@@ -838,11 +818,22 @@ pub async fn vpn_open_window(
         .unwrap_or_else(|| tauri::WebviewUrl::App(query.clone().into()));
     #[cfg(not(debug_assertions))]
     let url = tauri::WebviewUrl::App(query.into());
-    tauri::WebviewWindowBuilder::new(&app, "vpn-control", url)
+    #[allow(unused_mut)]
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, "vpn-control", url)
         .initialization_script(script)
         .title("Ripley VPN · host-wide controls")
         .inner_size(900.0, 760.0)
-        .min_inner_size(420.0, 560.0)
+        .min_inner_size(420.0, 560.0);
+    #[cfg(target_os = "macos")]
+    if crate::paths::is_portable() {
+        builder = builder.incognito(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = crate::paths::webview_dir("vpn") {
+        crate::paths::audit_confined_tree(&dir)?;
+        builder = builder.data_directory(dir);
+    }
+    builder
         .build()
         .map_err(|e| format!("open VPN controls: {e}"))?;
     Ok(())

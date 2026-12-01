@@ -14,15 +14,15 @@ use tauri::{AppHandle, Manager};
 const MAX_SESSION_BYTES: usize = 16 * 1024;
 const VIGIL_SESSION_VERSION: u64 = 1;
 
-fn vigil_path(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("vigil.json")
+fn vigil_path(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join("vigil.json"))
 }
 
 fn load(app: &AppHandle) -> Value {
-    match std::fs::read_to_string(vigil_path(app)) {
+    let Ok(path) = vigil_path(app) else {
+        return default_store();
+    };
+    match crate::paths::read_confined_to_string(&path) {
         Ok(data) => serde_json::from_str(&data).unwrap_or_else(|_| default_store()),
         Err(_) => default_store(),
     }
@@ -33,10 +33,10 @@ fn default_store() -> Value {
 }
 
 fn persist(app: &AppHandle, store: &Value) -> Result<(), String> {
-    let path = vigil_path(app);
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create data dir: {}", e))?;
-    std::fs::write(&path, serde_json::to_string_pretty(store).unwrap())
+    let path = vigil_path(app)?;
+    let data = serde_json::to_string_pretty(store)
+        .map_err(|e| format!("Failed to serialize vigil store: {}", e))?;
+    crate::paths::write_atomic_confined(&path, data.as_bytes(), true)
         .map_err(|e| format!("Failed to write vigil store: {}", e))
 }
 

@@ -36,14 +36,12 @@ pub(crate) fn read_routing_mode(app: &AppHandle) -> String {
     if let Some(mode) = read_config_str(app, "routingMode") {
         return mode;
     }
-    let path = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("config.json");
-    if let Ok(data) = std::fs::read_to_string(&path) {
-        if let Err(e) = serde_json::from_str::<serde_json::Value>(&data) {
-            log::warn!("config.json does not parse ({e}) — routing falls back to clearnet until it is fixed");
+    if let Ok(dir) = crate::paths::data_dir(app) {
+        let path = dir.join("config.json");
+        if let Ok(data) = crate::paths::read_confined_to_string(&path) {
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(&data) {
+                log::warn!("config.json does not parse ({e}) — routing falls back to clearnet until it is fixed");
+            }
         }
     }
     "clearnet".to_string()
@@ -89,12 +87,15 @@ pub(crate) fn read_proxy_address(app: &AppHandle) -> String {
 
 /// Read a boolean field from config.json (default false).
 pub(crate) fn read_config_bool(app: &AppHandle, key: &str) -> bool {
-    let path = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("config.json");
-    std::fs::read_to_string(&path)
+    // Watch Sync requires the host OS keychain and is unconditionally off in Portable Mode.
+    if key == "watchSync" && crate::paths::is_portable() {
+        return false;
+    }
+    let Ok(dir) = crate::paths::data_dir(app) else {
+        return false;
+    };
+    let path = dir.join("config.json");
+    crate::paths::read_confined_to_string(&path)
         .ok()
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
         .and_then(|v| v.get(key).and_then(|m| m.as_bool()))
@@ -103,12 +104,9 @@ pub(crate) fn read_config_bool(app: &AppHandle, key: &str) -> bool {
 
 /// Read a string field from config.json, if present.
 fn read_config_str(app: &AppHandle, key: &str) -> Option<String> {
-    let path = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("config.json");
-    std::fs::read_to_string(&path)
+    let dir = crate::paths::data_dir(app).ok()?;
+    let path = dir.join("config.json");
+    crate::paths::read_confined_to_string(&path)
         .ok()
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
         .and_then(|v| v.get(key).and_then(|m| m.as_str()).map(String::from))
@@ -298,11 +296,9 @@ pub(crate) async fn load_nodes(app: &AppHandle, section: &str) -> Vec<(String, S
 /// override. Used by the connect-time fallback path: when a pinned node is
 /// unreachable AND the user enabled `nodeFallback`, we race this pool instead.
 pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(String, String)> {
-    let cache_path = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("latest_nodes.json");
+    let cache_path = crate::paths::data_dir(app)
+        .ok()
+        .map(|d| d.join("latest_nodes.json"));
 
     // 1. Try fetching fresh nodes from GitHub. In Tor mode this goes over Tor
     //    (tor_get); on any failure (e.g. exit-node blocked by GitHub) we fall
@@ -348,7 +344,9 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
             let nodes = parse_nodes(&parsed, "mainnet", section);
             if !nodes.is_empty() {
                 // Cache to disk
-                let _ = std::fs::write(&cache_path, &text);
+                if let Some(ref p) = cache_path {
+                    let _ = crate::paths::write_atomic_confined(p, text.as_bytes(), false);
+                }
                 log::info!("Fetched {} {} nodes, cached locally", nodes.len(), section);
                 return nodes;
             }
@@ -356,12 +354,14 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
     }
 
     // 2. Try cached nodes from disk
-    if let Ok(text) = std::fs::read_to_string(&cache_path) {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-            let nodes = parse_nodes(&parsed, "mainnet", section);
-            if !nodes.is_empty() {
-                log::info!("Using {} cached {} nodes from disk", nodes.len(), section);
-                return nodes;
+    if let Some(ref p) = cache_path {
+        if let Ok(text) = crate::paths::read_confined_to_string(p) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+                let nodes = parse_nodes(&parsed, "mainnet", section);
+                if !nodes.is_empty() {
+                    log::info!("Using {} cached {} nodes from disk", nodes.len(), section);
+                    return nodes;
+                }
             }
         }
     }

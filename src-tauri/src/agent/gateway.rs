@@ -136,13 +136,9 @@ fn activity(app: &AppHandle, kind: &str, msg: &str, ok: bool) {
 
 /// Read config.json's `agent_config` at startup, or mint a fresh default (with a new key).
 pub fn load_config(app: &AppHandle) -> AgentConfig {
-    let path = app
-        .path()
-        .app_data_dir()
-        .map(|d| d.join("config.json"))
-        .ok();
-    if let Some(path) = path {
-        if let Ok(data) = std::fs::read_to_string(&path) {
+    if let Ok(dir) = crate::paths::data_dir(app) {
+        let path = dir.join("config.json");
+        if let Ok(data) = crate::paths::read_confined_to_string(&path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
                 if let Some(a) = v.get("agent_config") {
                     if let Ok(cfg) = serde_json::from_value::<AgentConfig>(a.clone()) {
@@ -156,17 +152,33 @@ pub fn load_config(app: &AppHandle) -> AgentConfig {
 }
 
 /// Persist `agent_config` into config.json, merging over whatever is already there.
+/// Serialized with `paths::config_lock()` and written via confined atomic I/O (0o600).
 pub fn persist_config(app: &AppHandle, cfg: &AgentConfig) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    let _guard = crate::paths::config_lock()
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?;
+    let dir = crate::paths::data_dir(app).map_err(|e| format!("no app data dir: {e}"))?;
     let path = dir.join("config.json");
-    let mut root: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|d| serde_json::from_str(&d).ok())
-        .unwrap_or_else(|| json!({}));
+    let mut root: serde_json::Value = if crate::paths::is_portable() {
+        match crate::paths::read_confined_to_string_optional(&path)? {
+            Some(raw) => {
+                let v: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("existing config.json parse error: {e}"))?;
+                if !v.is_object() {
+                    return Err("existing config.json is not a JSON object".into());
+                }
+                v
+            }
+            None => json!({}),
+        }
+    } else {
+        // Preserve exact standard-mode recovery on invalid UTF-8 / malformed JSON,
+        // and leave valid non-object JSON untouched (since `as_object_mut()` below is a no-op).
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+            .unwrap_or_else(|| json!({}))
+    };
     if let Some(obj) = root.as_object_mut() {
         obj.insert(
             "agent_config".to_string(),
@@ -174,14 +186,8 @@ pub fn persist_config(app: &AppHandle, cfg: &AgentConfig) -> Result<(), String> 
         );
     }
     let data = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    // Atomic write (tmp + rename) so a crash mid-write can't corrupt config.json.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data).map_err(|e| format!("write: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("commit config: {e}"));
-    }
-    Ok(())
+    crate::paths::write_atomic_confined(&path, data.as_bytes(), true)
+        .map_err(|e| format!("commit config: {e}"))
 }
 
 /// Start the loopback server if it isn't already running. Idempotent.

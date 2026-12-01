@@ -1,35 +1,30 @@
 use crate::wallet::Identity;
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-fn identities_path(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("identities.json")
+fn identities_path(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join("identities.json"))
 }
 
-fn active_identity_path(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("active_identity")
+fn active_identity_path(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join("active_identity"))
 }
 
 pub(crate) fn load_identities(app: &AppHandle) -> Vec<Identity> {
-    let path = identities_path(app);
-    match std::fs::read_to_string(&path) {
+    let Ok(path) = identities_path(app) else {
+        return vec![];
+    };
+    match crate::paths::read_confined_to_string(&path) {
         Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
         Err(_) => vec![],
     }
 }
 
 fn save_identities_to_disk(app: &AppHandle, ids: &[Identity]) -> Result<(), String> {
-    let path = identities_path(app);
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create dir: {}", e))?;
+    let path = identities_path(app)?;
     let data = serde_json::to_string_pretty(ids).map_err(|e| format!("Serialize error: {}", e))?;
-    std::fs::write(&path, data).map_err(|e| format!("Write error: {}", e))
+    crate::paths::write_atomic_confined(&path, data.as_bytes(), false)
+        .map_err(|e| format!("Write error: {}", e))
 }
 
 #[tauri::command]
@@ -61,8 +56,12 @@ pub struct LegacyWallet {
 /// Tauri uses `run.ripley.terminal` — a sibling on macOS/Windows, but a different base
 /// on Linux (config vs data dir), so we check several.
 fn legacy_dir_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    // Portable Mode MUST NEVER probe host `$HOME` or sibling Electron directories.
+    if crate::paths::is_portable() {
+        return Vec::new();
+    }
     let mut v: Vec<PathBuf> = Vec::new();
-    if let Ok(add) = app.path().app_data_dir() {
+    if let Ok(add) = crate::paths::data_dir(app) {
         if let Some(parent) = add.parent() {
             v.push(parent.join("ripley-terminal"));
         }
@@ -184,7 +183,9 @@ pub async fn create_identity(app: AppHandle, name: String) -> Result<Identity, S
 
     // Set as active if first identity
     if ids.len() == 1 {
-        std::fs::write(active_identity_path(&app), &identity.id).ok();
+        if let Ok(path) = active_identity_path(&app) {
+            let _ = crate::paths::write_atomic_confined(&path, identity.id.as_bytes(), false);
+        }
     }
 
     Ok(identity)
@@ -233,14 +234,11 @@ pub async fn delete_identity(app: AppHandle, id: String) -> Result<(), String> {
     save_identities_to_disk(&app, &ids)?;
 
     // Delete wallet files (vault + cache + persisted watch view-pair)
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let data_dir = crate::paths::data_dir(&app)?;
     let wallet_file = data_dir.join("wallets").join(format!("{}.vault", id));
     let cache_file = data_dir.join("wallets").join(format!("{}.cache", id));
-    std::fs::remove_file(wallet_file).ok();
-    std::fs::remove_file(cache_file).ok();
+    let _ = crate::paths::remove_confined_file(&wallet_file);
+    let _ = crate::paths::remove_confined_file(&cache_file);
     crate::wallet::storage::delete_watch(&data_dir, &id);
 
     log::info!("Identity deleted: {}", id);
@@ -249,7 +247,8 @@ pub async fn delete_identity(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn switch_identity(app: AppHandle, id: String) -> Result<(), String> {
-    std::fs::write(active_identity_path(&app), &id)
+    let path = active_identity_path(&app)?;
+    crate::paths::write_atomic_confined(&path, id.as_bytes(), false)
         .map_err(|e| format!("Failed to set active identity: {}", e))
 }
 
@@ -259,7 +258,9 @@ pub async fn switch_identity(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn get_active_identity(app: AppHandle) -> Result<String, String> {
     let ids = load_identities(&app);
-    let stored = std::fs::read_to_string(active_identity_path(&app)).ok();
+    let stored = active_identity_path(&app)
+        .ok()
+        .and_then(|p| crate::paths::read_confined_to_string(&p).ok());
     let stored = stored
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());

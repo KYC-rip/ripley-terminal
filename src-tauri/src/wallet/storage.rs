@@ -152,32 +152,19 @@ pub fn save_wallet(
     password: &str,
 ) -> Result<(), String> {
     let path = wallet_path(data_dir, identity_id)?;
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create wallet dir: {}", e))?;
-
     let encrypted = encrypt_wallet(data, password);
     #[cfg(target_os="android")]
     {
+        std::fs::create_dir_all(path.parent().unwrap())
+            .map_err(|e| format!("Failed to create wallet dir: {}", e))?;
         static VAULT_WRITER:std::sync::Mutex<()>=std::sync::Mutex::new(());
         let _writer=VAULT_WRITER.lock().map_err(|_|"Android vault writer poisoned")?;
         atomic_write(&path,&encrypted)?;
     }
     #[cfg(not(target_os="android"))]
     {
-    // Write to a temp file then atomically rename over the target. A plain write
-    // could be interrupted (crash / power loss) mid-flush and leave a truncated,
-    // undecryptable vault — destroying the seed. This matters most for a password
-    // CHANGE, whose re-encryption is the only write that overwrites an existing
-    // vault under a different key; rename is atomic on the same filesystem, so the
-    // old vault survives intact until the new one is fully written.
-    let tmp = path.with_extension("vault.tmp");
-    std::fs::write(&tmp, &encrypted).map_err(|e| format!("Failed to write wallet file: {}", e))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        // Don't leave the half-written temp behind if the commit rename fails.
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed to commit wallet file: {}", e));
-    }
-
+        crate::paths::write_atomic_confined(&path, &encrypted, true)
+            .map_err(|e| format!("Failed to commit wallet file: {}", e))?;
     }
 
     log::info!("Wallet saved: {}", path.display());
@@ -191,8 +178,8 @@ pub fn load_wallet(
     password: &str,
 ) -> Result<WalletFileData, String> {
     let path = wallet_path(data_dir, identity_id)?;
-    let encrypted =
-        std::fs::read(&path).map_err(|e| format!("Failed to read wallet file: {}", e))?;
+    let encrypted = crate::paths::read_confined_bytes(&path)
+        .map_err(|e| format!("Failed to read wallet file: {}", e))?;
 
     decrypt_wallet(&encrypted, password)
 }
@@ -368,23 +355,7 @@ fn is_sealed(data: &[u8]) -> bool {
 /// Atomic temp-then-rename write, so an interrupted write can't leave a
 /// truncated file (which loaders would discard, forcing a full rescan).
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("Failed to create dir: {}", e))?;
-    // APPEND .tmp (don't replace the extension): "<id>.cache" and "<id>.watch"
-    // must not collide on the same "<id>.tmp" when written concurrently.
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    {
-        use std::io::Write;
-        let mut file=std::fs::File::create(&tmp).map_err(|e|e.to_string())?;
-        file.write_all(data).map_err(|e|e.to_string())?;
-        file.sync_all().map_err(|e|e.to_string())?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed to commit: {}", e));
-    }
+    crate::paths::write_atomic_confined(path, data, true)?;
     #[cfg(target_os="android")]
     std::fs::File::open(path.parent().unwrap()).and_then(|f|f.sync_all()).map_err(|e|format!("Directory durability failed: {e}"))?;
     Ok(())
@@ -392,8 +363,8 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
 
 /// Save output cache to disk — sealed with the device cache key when available.
 /// Without a device key (keychain unavailable) this degrades to the legacy
-/// plaintext write: no worse than the historical behavior, and the cache holds
-/// no key material (it IS full financial history though — hence the seal).
+/// plaintext write in standard mode; in Portable Mode it fails closed rather than
+/// ever writing plaintext financial history.
 pub fn save_output_cache(
     data_dir: &Path,
     identity_id: &str,
@@ -404,6 +375,9 @@ pub fn save_output_cache(
         serde_json::to_vec(cache).map_err(|e| format!("Failed to serialize cache: {}", e))?;
     let body = match super::device_key::cache_key() {
         Some(k) => seal(&k, &data),
+        None if crate::paths::is_portable() => {
+            return Err("Portable device key unavailable — refusing to write plaintext output cache".into());
+        }
         None => data,
     };
     atomic_write(&path, &body)
@@ -417,7 +391,7 @@ pub fn load_output_cache(data_dir: &Path, identity_id: &str) -> OutputCache {
     let Ok(path) = output_cache_path(data_dir, identity_id) else {
         return OutputCache::default();
     };
-    let Ok(data) = std::fs::read(&path) else {
+    let Ok(data) = crate::paths::read_confined_bytes(&path) else {
         return OutputCache::default();
     };
     if is_sealed(&data) {
@@ -546,7 +520,7 @@ fn load_watch_parts_with_key(
     Zeroizing<monero_oxide::ed25519::Scalar>,
 )> {
     let path = watch_path(data_dir, identity_id).ok()?;
-    let data = std::fs::read(&path).ok()?;
+    let data = crate::paths::read_confined_bytes(&path).ok()?;
     let pt = Zeroizing::new(open_sealed(k, &data)?);
     let wf: WatchFile = serde_json::from_slice(&pt).ok()?;
     if wf.v != 1 {
@@ -568,7 +542,7 @@ fn load_watch_parts_with_key(
 /// Idempotent — missing file is fine.
 pub fn delete_watch(data_dir: &Path, identity_id: &str) {
     if let Ok(path) = watch_path(data_dir, identity_id) {
-        let _ = std::fs::remove_file(&path);
+        let _ = crate::paths::remove_confined_file(&path);
     }
 }
 

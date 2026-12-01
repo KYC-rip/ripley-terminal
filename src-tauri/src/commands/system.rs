@@ -751,6 +751,15 @@ pub async fn open_native_browser(
     let mut b = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed))
         .title("RipleyOS Browser")
         .inner_size(1100.0, 780.0);
+    #[cfg(target_os = "macos")]
+    if crate::paths::is_portable() {
+        b = b.incognito(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = crate::paths::webview_dir("browser-win") {
+        crate::paths::audit_confined_tree(&dir)?;
+        b = b.data_directory(dir);
+    }
     if let Some(pu) = proxy_url {
         b = b.proxy_url(pu);
     }
@@ -1104,6 +1113,15 @@ pub async fn browser_embed_open(
                     &format!("{}|{}", phase, payload.url()),
                 );
             });
+    #[cfg(target_os = "macos")]
+    if crate::paths::is_portable() {
+        b = b.incognito(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = crate::paths::webview_dir("browser-embed") {
+        crate::paths::audit_confined_tree(&dir)?;
+        b = b.data_directory(dir);
+    }
     if let Some(pu) = proxy_url {
         b = b.proxy_url(pu);
     }

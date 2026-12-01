@@ -32,10 +32,7 @@ pub async fn migration_export_bundle(
     passphrase: String,
 ) -> Result<Value, String> {
     check_origin(&webview)?;
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?;
+    let data_dir = crate::paths::data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let bundle = migration::pack_bundle(&data_dir)?;
         let encrypted = migration::encrypt_with_passphrase(&bundle, &passphrase)?;
@@ -81,10 +78,7 @@ pub async fn migration_import_bundle(
     if let Some(ws) = app.try_state::<WalletState>() {
         ws.lock().await;
     }
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?;
+    let data_dir = crate::paths::data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(base64_data.trim())
@@ -104,10 +98,7 @@ pub async fn migration_lan_start(
     webview: WebviewWindow,
 ) -> Result<LanSessionInfo, String> {
     check_origin(&webview)?;
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?;
+    let data_dir = crate::paths::data_dir(&app)?;
     migration::start_managed_lan_sender(&data_dir).await
 }
 
@@ -137,10 +128,7 @@ pub async fn migration_lan_apply(
     if let Some(ws) = app.try_state::<WalletState>() {
         ws.lock().await;
     }
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("no app data dir: {e}"))?;
+    let data_dir = crate::paths::data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         migration::apply_staged_lan(&data_dir, &transfer_id)
     })

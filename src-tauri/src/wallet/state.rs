@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
-use tauri::Manager;
 use tokio::sync::RwLock;
 
 use zeroize::Zeroizing;
@@ -630,23 +629,20 @@ impl WalletState {
       w.spent=cache.spent.into_iter().collect();w.sent=cache.sent;w.android_chain=cache.android_chain;w.scan_height=cache.scan_height;w.android_chain_verified=true;
       Ok(())
     }
-    pub fn new(app: AppHandle) -> Self {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .unwrap_or_else(|_| PathBuf::from("."));
+    pub fn new(app: AppHandle) -> Result<Self, String> {
+        let data_dir = crate::paths::data_dir(&app)?;
 
         let transfer_grants = tokio::sync::Mutex::new(super::transfer_ledger::GrantLedger::load(
             data_dir.join("transfer_grants.json"),
         ));
 
-        Self {
+        Ok(Self {
             app,
             scanner_generation: AtomicU64::new(0),
             vigil_hot: AtomicBool::new(false),
             transfer_grants,
             inner: Arc::new(RwLock::new(WalletInner::empty(data_dir))),
-        }
+        })
     }
 
     /// Isolated DEBUG test host. Read-only-mainnet tests have a separate app-private root; no desktop wallet access.

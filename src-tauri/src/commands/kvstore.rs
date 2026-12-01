@@ -6,22 +6,21 @@
 
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 const GHOST_TRADES_FILE: &str = "ghost_trades.json";
 const XMR402_FILE: &str = "xmr402_payments.json";
 const GHOST_TTL_SECS: u64 = 7 * 24 * 60 * 60; // prune ghost trades older than 7 days
 
-fn store_path(app: &AppHandle, file: &str) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(file)
+fn store_path(app: &AppHandle, file: &str) -> Result<PathBuf, String> {
+    crate::paths::data_dir(app).map(|d| d.join(file))
 }
 
 fn load_map(app: &AppHandle, file: &str) -> Map<String, Value> {
-    let path = store_path(app, file);
-    std::fs::read_to_string(&path)
+    let Ok(path) = store_path(app, file) else {
+        return Map::new();
+    };
+    crate::paths::read_confined_to_string(&path)
         .ok()
         .and_then(|d| serde_json::from_str::<Value>(&d).ok())
         .and_then(|v| v.as_object().cloned())
@@ -29,12 +28,10 @@ fn load_map(app: &AppHandle, file: &str) -> Map<String, Value> {
 }
 
 fn save_map(app: &AppHandle, file: &str, map: &Map<String, Value>) -> Result<(), String> {
-    let path = store_path(app, file);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {}", e))?;
-    }
+    let path = store_path(app, file)?;
     let data = serde_json::to_string_pretty(map).map_err(|e| format!("Serialize error: {}", e))?;
-    std::fs::write(&path, data).map_err(|e| format!("Write error: {}", e))
+    crate::paths::write_atomic_confined(&path, data.as_bytes(), false)
+        .map_err(|e| format!("Write error: {}", e))
 }
 
 fn now_secs() -> u64 {
