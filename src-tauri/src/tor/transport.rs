@@ -1287,4 +1287,74 @@ mod tests {
         }
         panic!("no onion node reachable; last error: {last_err}");
     }
+
+    /// Live Whonix/Docker SOCKS5 smoke test exercising Ripley's actual `SocksTransport`
+    /// + `bulk_scannable_blocks_trusting_node_greedy` against a real `.onion` `monerod` node.
+    ///
+    /// Example with an ephemeral Docker Tor container:
+    ///   docker run -d --name ripley-whonix-tor -p 127.0.0.1:19050:9050 alpine:3.21 \
+    ///     sh -c 'apk add --no-cache tor >/dev/null && exec tor --SocksPort 0.0.0.0:9050 --DataDirectory /tmp/tor'
+    ///   SOCKS_PROXY=127.0.0.1:19050 MONERO_NODE=http://plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion:18089 \
+    ///     cargo test --lib socks_onion_bulk_smoke -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn socks_onion_bulk_smoke() {
+        use monero_daemon_rpc::prelude::ProvidesBlockchainMeta;
+        let proxy = std::env::var("SOCKS_PROXY").unwrap_or_else(|_| "127.0.0.1:19050".to_string());
+        let node = std::env::var("MONERO_NODE").unwrap_or_else(|_| {
+            "http://plowsof3t5hogddwabaeiyrno25efmzfxyro2vligremt7sxpsclfaid.onion:18089".to_string()
+        });
+        let batches: usize = std::env::var("SYNC_BATCHES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        let hint: usize = std::env::var("BATCH_HINT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(50);
+
+        let daemon = SocksTransport::connect(proxy.clone(), node.clone())
+            .await
+            .expect("SOCKS connect to .onion monerod");
+        let tip = daemon.latest_block_number().await.expect("latest_block_number");
+        println!("✅ Connected via SOCKS5 {proxy} -> {node} (tip={tip})");
+
+        let mut start = std::env::var("START_HEIGHT")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(3_795_884);
+        let t_all = std::time::Instant::now();
+        let mut total_blocks = 0usize;
+
+        for i in 1..=batches {
+            reset_socks_batch_stats();
+            let t0 = std::time::Instant::now();
+            let (blocks, ignored) = daemon
+                .bulk_scannable_blocks_trusting_node_greedy(start, tip, hint)
+                .await
+                .unwrap_or_else(|e| panic!("batch {i} failed at {start}: {e:?}"));
+            let ms = t0.elapsed().as_millis().max(1);
+            let bps = blocks.len() as f64 / (ms as f64 / 1000.0);
+            let summary = take_socks_batch_summary().unwrap_or_default();
+            println!(
+                "  batch {i}/{batches}: {} blocks ({}-{}) in {}ms ({:.1} blk/s, ignored_limit={}) · {}",
+                blocks.len(),
+                start,
+                start + blocks.len() - 1,
+                ms,
+                bps,
+                ignored,
+                summary,
+            );
+            assert!(!blocks.is_empty());
+            total_blocks += blocks.len();
+            start += blocks.len();
+        }
+        let all_s = t_all.elapsed().as_secs_f64().max(0.001);
+        println!(
+            "🎉 Total: {total_blocks} blocks in {:.1}s ({:.1} blk/s)",
+            all_s,
+            total_blocks as f64 / all_s,
+        );
+    }
 }
