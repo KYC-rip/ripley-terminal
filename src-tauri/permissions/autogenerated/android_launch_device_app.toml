@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-launch-device-app"
+description = "Enables the android_launch_device_app command without any pre-configured scope."
+commands.allow = ["android_launch_device_app"]
+
+[[permission]]
+identifier = "deny-android-launch-device-app"
+description = "Denies the android_launch_device_app command without any pre-configured scope."
+commands.deny = ["android_launch_device_app"]

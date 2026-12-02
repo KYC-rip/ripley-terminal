@@ -631,6 +631,9 @@ fn android_runtime_status(webview: WebviewWindow) -> Result<RuntimeStatus, Strin
             "nativeBiometric": true,
             "nativeShare": true,
             "xmradarApp": true,
+            "homeLauncher": true,
+            "deviceApps": true,
+            "immersiveStatusBar": true,
             "nativePreferences": true,
             "nativeClipboardText": true,
             "nativeNotifications": true,
@@ -750,6 +753,104 @@ async fn android_set_app_icon(
             .ok_or_else(|| "Invalid icon id".to_string())?
     };
     run_native_io(&app, "setAppIcon", json!({ "iconId": clean })).await
+}
+
+#[tauri::command]
+async fn android_set_immersive_status_bar(
+    app: AppHandle,
+    webview: WebviewWindow,
+    enabled: bool,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "setImmersiveStatusBar", json!({ "enabled": enabled })).await
+}
+
+#[tauri::command]
+async fn android_device_status(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "getDeviceStatus", json!({})).await
+}
+
+#[tauri::command]
+async fn android_home_launcher_status(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "getHomeLauncherStatus", json!({})).await
+}
+
+#[tauri::command]
+async fn android_set_home_launcher(
+    app: AppHandle,
+    webview: WebviewWindow,
+    enabled: bool,
+    prompt_default: Option<bool>,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(
+        &app,
+        "setHomeLauncherEnabled",
+        json!({ "enabled": enabled, "promptDefault": prompt_default.unwrap_or(true) }),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn android_open_settings(
+    app: AppHandle,
+    webview: WebviewWindow,
+    target: Option<String>,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    let t = match target.as_deref().map(str::trim) {
+        Some("home") => "home",
+        Some("wifi") => "wifi",
+        Some("network") => "network",
+        _ => "settings",
+    };
+    run_native_io(&app, "openAndroidSettings", json!({ "target": t })).await
+}
+
+#[tauri::command]
+async fn android_list_device_apps(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "listDeviceApps", json!({})).await
+}
+
+#[tauri::command]
+async fn android_launch_device_app(
+    app: AppHandle,
+    webview: WebviewWindow,
+    package_name: String,
+    activity_name: Option<String>,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    let pkg = package_name.trim();
+    if pkg.is_empty() || pkg.len() > 200 || !pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+        return Err("Invalid package name".to_string());
+    }
+    let act = activity_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(a) = act {
+        if a.len() > 256 || !a.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '$') {
+            return Err("Invalid activity name".to_string());
+        }
+    }
+    run_native_io(
+        &app,
+        "launchDeviceApp",
+        json!({ "packageName": pkg, "activityName": act }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1472,8 +1573,15 @@ pub fn run() {
             android_pin_shortcut,
             android_set_secure_screen,
             android_set_system_bars,
+            android_set_immersive_status_bar,
+            android_device_status,
             android_list_app_icons,
             android_set_app_icon,
+            android_home_launcher_status,
+            android_set_home_launcher,
+            android_open_settings,
+            android_list_device_apps,
+            android_launch_device_app,
             android_bio_status,
             android_bio_seal,
             android_bio_unseal,

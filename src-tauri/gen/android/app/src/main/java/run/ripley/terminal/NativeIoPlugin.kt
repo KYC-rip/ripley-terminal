@@ -1,17 +1,23 @@
 package run.ripley.terminal
 
 import android.app.Activity
+import android.app.role.RoleManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.PersistableBundle
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -31,9 +37,11 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.ByteArrayOutputStream
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import android.os.Handler
@@ -112,6 +120,17 @@ import javax.crypto.spec.GCMParameterSpec
 @InvokeArg class OpenXmradarArgs {
   var url: String? = null
 }
+@InvokeArg class HomeLauncherArgs {
+  var enabled: Boolean = true
+  var promptDefault: Boolean = true
+}
+@InvokeArg class AndroidSettingsArgs {
+  var target: String = "settings"
+}
+@InvokeArg class LaunchDeviceAppArgs {
+  lateinit var packageName: String
+  var activityName: String? = null
+}
 
 @TauriPlugin
 class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
@@ -122,6 +141,8 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     private const val PREF_CT = "watch_root_ct"
     private const val PREF_IV = "watch_root_iv"
     private val XMRADAR_PACKAGES = listOf("rip.kyc.xmradar", "rip.kyc.xmradar.debug")
+    private val appIconCache = ConcurrentHashMap<String, String>()
+    private val activityResultInFlight = AtomicBoolean(false)
 
     @Volatile
     private var pendingIconTarget: LauncherIcons.Entry? = null
@@ -202,6 +223,31 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       mainActivity()?.setSystemBars(a.light)
       invoke.resolve(JSObject().put("light", a.light))
     } catch (e: Exception) { invoke.reject(e.message ?: "System bars update failed") }
+  }
+
+  @Command fun setImmersiveStatusBar(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(SecureScreenArgs::class.java)
+      mainActivity()?.setImmersiveStatusBar(a.enabled)
+      invoke.resolve(JSObject().put("enabled", a.enabled))
+    } catch (e: Exception) { invoke.reject(e.message ?: "Immersive status bar update failed") }
+  }
+
+  @Command fun getDeviceStatus(invoke: Invoke) {
+    try {
+      val json = mainActivity()?.deviceStatusJson()
+      val out = JSObject()
+      if (json != null) {
+        out.put("batteryLevel", json.optInt("batteryLevel", -1))
+        out.put("batteryCharging", json.optBoolean("batteryCharging", false))
+        out.put("networkType", json.optString("networkType", "none"))
+        out.put("wifiLevel", json.optInt("wifiLevel", -1))
+        out.put("cellLevel", json.optInt("cellLevel", -1))
+        out.put("vpnActive", json.optBoolean("vpnActive", false))
+        out.put("immersive", json.optBoolean("immersive", false))
+      }
+      invoke.resolve(out)
+    } catch (e: Exception) { invoke.reject(e.message ?: "Device status failed") }
   }
 
   private fun currentActiveIconId(): String {
@@ -942,6 +988,10 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command fun saveExport(invoke: Invoke) {
+    if (!activityResultInFlight.compareAndSet(false, true)) {
+      invoke.reject("Another system dialog is already open")
+      return
+    }
     try {
       val a = invoke.parseArgs(ExportArgs::class.java)
       require(a.name.length in 1..120 && !a.name.contains('/') && !a.name.contains('\\')) { "Invalid export name" }
@@ -953,10 +1003,15 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       }
       mainActivity()?.suppressNextAutoLock = true
       startActivityForResult(invoke, intent, "exportResult")
-    } catch (e: Exception) { invoke.reject(e.message ?: "Save picker failed") }
+    } catch (e: Exception) {
+      activityResultInFlight.set(false)
+      mainActivity()?.suppressNextAutoLock = false
+      invoke.reject(e.message ?: "Save picker failed")
+    }
   }
 
   @ActivityCallback fun exportResult(invoke: Invoke, result: ActivityResult) {
+    activityResultInFlight.set(false)
     if (result.resultCode != Activity.RESULT_OK) {
       invoke.resolve(JSObject().put("saved", false).put("cancelled", true))
       return
@@ -976,5 +1031,315 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
     } catch (e: Exception) { invoke.reject(e.message ?: "Export write failed") }
+  }
+
+  private fun homeAliasComponent(): ComponentName =
+    ComponentName(activity.packageName, "${activity.packageName}.HomeLauncher")
+
+  private fun isHomeAliasEnabled(): Boolean {
+    return try {
+      activity.packageManager.getComponentEnabledSetting(homeAliasComponent()) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun setHomeAliasState(enabled: Boolean) {
+    val desired = if (enabled) {
+      PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+    } else {
+      PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+    }
+    activity.packageManager.setComponentEnabledSetting(homeAliasComponent(), desired, PackageManager.DONT_KILL_APP)
+  }
+
+  private fun isHomeRoleSupported(): Boolean {
+    return try {
+      if (Build.VERSION.SDK_INT >= 29) {
+        val rm = activity.getSystemService(RoleManager::class.java)
+        if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)) return true
+      }
+      resolveSystemIntent(Intent(Settings.ACTION_HOME_SETTINGS)) != null
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun homeStatusObject(): JSObject {
+    val enabled = isHomeAliasEnabled()
+    val isDefault = enabled && mainActivity()?.isDefaultHomeLauncher() == true
+    return JSObject()
+      .put("supported", isHomeRoleSupported())
+      .put("enabled", enabled)
+      .put("isDefault", isDefault)
+  }
+
+  @Command fun getHomeLauncherStatus(invoke: Invoke) {
+    try {
+      invoke.resolve(homeStatusObject())
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Failed to read home launcher status")
+    }
+  }
+
+  /** Enable or disable the optional .HomeLauncher alias (CATEGORY_HOME).
+   *  - Enabling turns on .HomeLauncher and launches RoleManager (API 29+) with fallback to
+   *    Settings.ACTION_HOME_SETTINGS; if the user cancels the role sheet, the alias stays off
+   *    unless they had already enabled it.
+   *  - Disabling while RipleyOS IS the active default Home launcher first opens Android's
+   *    Default Home App settings so the user chooses another launcher before the alias is
+   *    disabled (avoiding Android 14/15 killing the foreground home task or stranding ROLE_HOME). */
+  @Command fun setHomeLauncherEnabled(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(HomeLauncherArgs::class.java)
+      val currentlyDefault = mainActivity()?.isDefaultHomeLauncher() == true
+
+      if (!a.enabled) {
+        if (currentlyDefault) {
+          val picker = resolveSystemIntent(Intent(Settings.ACTION_HOME_SETTINGS))
+            ?: resolveSystemIntent(Intent(Settings.ACTION_SETTINGS))
+          if (picker == null) {
+            invoke.resolve(homeStatusObject())
+            return
+          }
+          picker.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          activity.runOnUiThread {
+            try {
+              mainActivity()?.suppressNextAutoLock = true
+              mainActivity()?.pendingDisableHomeAlias = true
+              activity.startActivity(picker)
+            } catch (_: Exception) {
+              mainActivity()?.suppressNextAutoLock = false
+              mainActivity()?.pendingDisableHomeAlias = false
+            }
+            invoke.resolve(homeStatusObject())
+          }
+          return
+        }
+        mainActivity()?.pendingDisableHomeAlias = false
+        setHomeAliasState(false)
+        invoke.resolve(JSObject().put("supported", isHomeRoleSupported()).put("enabled", false).put("isDefault", false))
+        return
+      }
+
+      mainActivity()?.pendingDisableHomeAlias = false
+      setHomeAliasState(true)
+
+      if (a.promptDefault && !currentlyDefault) {
+        val roleIntent = if (Build.VERSION.SDK_INT >= 29) {
+          val rm = activity.getSystemService(RoleManager::class.java)
+          if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+            rm.createRequestRoleIntent(RoleManager.ROLE_HOME)
+          } else null
+        } else null
+        val fallbackIntent = resolveSystemIntent(Intent(Settings.ACTION_HOME_SETTINGS))
+          ?: resolveSystemIntent(Intent(Settings.ACTION_SETTINGS))
+
+        activity.runOnUiThread {
+          var launched = false
+          mainActivity()?.suppressNextAutoLock = true
+          if (roleIntent != null) {
+            try {
+              // RequestRoleActivity validates getCallingPackage(), so launch via Activity.startActivityForResult
+              // without tying a Tauri Invoke callback to it (HomeLauncher re-entry can preempt onActivityResult).
+              @Suppress("DEPRECATION")
+              activity.startActivityForResult(roleIntent, 0x5248)
+              launched = true
+            } catch (_: Exception) { /* fall through to system Home Settings */ }
+          }
+          if (!launched && fallbackIntent != null) {
+            try {
+              fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              activity.startActivity(fallbackIntent)
+              launched = true
+            } catch (_: Exception) { /* ignore */ }
+          }
+          if (!launched) {
+            mainActivity()?.suppressNextAutoLock = false
+          }
+          invoke.resolve(homeStatusObject())
+        }
+        return
+      }
+
+      invoke.resolve(homeStatusObject())
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Failed to update home launcher setting")
+    }
+  }
+
+  /** Resolve an implicit system settings intent strictly to a system-installed handler
+   *  (FLAG_SYSTEM / FLAG_UPDATED_SYSTEM_APP) so a third-party app cannot hijack the escape hatch. */
+  private fun resolveSystemIntent(intent: Intent): Intent? {
+    val pm = activity.packageManager
+    val matches = if (Build.VERSION.SDK_INT >= 33) {
+      pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+    } else {
+      @Suppress("DEPRECATION")
+      pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+    }
+    val sys = matches.firstOrNull { ri ->
+      val flags = ri.activityInfo?.applicationInfo?.flags ?: 0
+      (flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+    } ?: return null
+    return Intent(intent).setComponent(ComponentName(sys.activityInfo.packageName, sys.activityInfo.name))
+  }
+
+  /** Direct escape hatch into Android System / Wi-Fi / Default Home Settings so a user running
+   *  RipleyOS as their default launcher can always manage network or switch launchers. */
+  @Command fun openAndroidSettings(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(AndroidSettingsArgs::class.java)
+      val action = when (a.target.trim().lowercase()) {
+        "home" -> Settings.ACTION_HOME_SETTINGS
+        "wifi" -> Settings.ACTION_WIFI_SETTINGS
+        "network" -> Settings.ACTION_WIRELESS_SETTINGS
+        else -> Settings.ACTION_SETTINGS
+      }
+      val resolved = resolveSystemIntent(Intent(action))
+        ?: resolveSystemIntent(Intent(Settings.ACTION_SETTINGS))
+        ?: error("Android Settings is unavailable")
+      resolved.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      activity.runOnUiThread {
+        try {
+          activity.startActivity(resolved)
+          invoke.resolve(JSObject().put("opened", true))
+        } catch (e: Exception) {
+          invoke.reject(e.message ?: "Could not open Android settings")
+        }
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not open Android settings")
+    }
+  }
+
+  private fun drawableToDataUri(cacheKey: String, drawable: Drawable): String {
+    appIconCache[cacheKey]?.let { return it }
+    val size = 48
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    drawable.setBounds(0, 0, size, size)
+    drawable.draw(canvas)
+    val out = ByteArrayOutputStream()
+    val mime: String
+    if (Build.VERSION.SDK_INT >= 30) {
+      bmp.compress(Bitmap.CompressFormat.WEBP_LOSSY, 80, out)
+      mime = "image/webp"
+    } else {
+      @Suppress("DEPRECATION")
+      bmp.compress(Bitmap.CompressFormat.WEBP, 80, out)
+      mime = "image/webp"
+    }
+    bmp.recycle()
+    val uri = "data:$mime;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    if (appIconCache.size >= 240) {
+      appIconCache.clear()
+    }
+    appIconCache[cacheKey] = uri
+    return uri
+  }
+
+  private data class DeviceAppInfo(val pkg: String, val cls: String, val label: String, val icon: String)
+
+  /** List launchable Android apps (ACTION_MAIN + CATEGORY_LAUNCHER) for the Device Apps drawer.
+   *  Uses the manifest <queries> intent declaration (no QUERY_ALL_PACKAGES needed). */
+  @Command fun listDeviceApps(invoke: Invoke) {
+    ioExecutor.execute {
+      try {
+        val pm = activity.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = if (Build.VERSION.SDK_INT >= 33) {
+          pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.queryIntentActivities(mainIntent, 0)
+        }
+        val selfPkg = activity.packageName
+        val seen = HashSet<String>()
+        val entries = ArrayList<DeviceAppInfo>(resolved.size)
+        for (ri in resolved) {
+          val ai = ri.activityInfo ?: continue
+          val pkg = ai.packageName ?: continue
+          val cls = ai.name ?: continue
+          if (pkg == selfPkg) continue
+          val key = "$pkg/$cls"
+          if (!seen.add(key)) continue
+          val label = try {
+            ri.loadLabel(pm).toString().trim().takeIf { it.isNotEmpty() } ?: pkg
+          } catch (_: Exception) { pkg }
+          val icon = try {
+            val ver = try {
+              val pi = if (Build.VERSION.SDK_INT >= 33) {
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+              } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, 0)
+              }
+              if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+            } catch (_: Exception) { 0L }
+            drawableToDataUri("$key@$ver", ri.loadIcon(pm))
+          } catch (_: Exception) { "" }
+          entries.add(DeviceAppInfo(pkg, cls, label, icon))
+        }
+        entries.sortWith(compareBy<DeviceAppInfo> { it.label.lowercase() }.thenBy { it.pkg })
+        val arr = org.json.JSONArray()
+        for (e in entries) {
+          arr.put(
+            JSObject()
+              .put("packageName", e.pkg)
+              .put("activityName", e.cls)
+              .put("label", e.label)
+              .put("icon", e.icon)
+          )
+        }
+        invoke.resolve(JSObject().put("apps", arr))
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "Failed to list device apps")
+      }
+    }
+  }
+
+  /** Launch an installed Android app, strictly restricted to resolved CATEGORY_LAUNCHER activities.
+   *  When an explicit activityName is provided, requires an exact match (never falls back to another activity). */
+  @Command fun launchDeviceApp(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(LaunchDeviceAppArgs::class.java)
+      val pkg = a.packageName.trim()
+      val reqCls = a.activityName?.trim()?.takeIf { it.isNotEmpty() }
+      require(pkg.isNotEmpty() && pkg != activity.packageName) { "Invalid package name" }
+
+      val pm = activity.packageManager
+      val query = Intent(Intent.ACTION_MAIN)
+        .addCategory(Intent.CATEGORY_LAUNCHER)
+        .setPackage(pkg)
+      val matches = if (Build.VERSION.SDK_INT >= 33) {
+        pm.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(0))
+      } else {
+        @Suppress("DEPRECATION")
+        pm.queryIntentActivities(query, 0)
+      }
+      val chosen = if (reqCls != null) {
+        matches.firstOrNull { it.activityInfo?.name == reqCls }
+          ?: error("Requested app activity is no longer available")
+      } else {
+        matches.firstOrNull() ?: error("App is not launchable")
+      }
+
+      val launch = Intent(Intent.ACTION_MAIN).apply {
+        addCategory(Intent.CATEGORY_LAUNCHER)
+        component = ComponentName(chosen.activityInfo.packageName, chosen.activityInfo.name)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+      }
+      activity.runOnUiThread {
+        try {
+          activity.startActivity(launch)
+          invoke.resolve(JSObject().put("launched", true))
+        } catch (e: Exception) {
+          invoke.reject(e.message ?: "Could not launch app")
+        }
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not launch app")
+    }
   }
 }

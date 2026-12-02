@@ -38,7 +38,7 @@ pub const OTA_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 /// load: if the on-disk resource doesn't match, the binary's integrity is compromised.
 /// Regenerated together with the resource by `ripley-os/scripts/build-ota.mjs`.
 pub const FALLBACK_SHA256: &str =
-    "112beb3ada49d31f2266bdef7f152f5a9b910d8e2bc190aa0ea8d4e859f3c016";
+    "4efaee125b43e731acfc696f65f67328306f23104a5f926dee24cd76c914410b";
 
 /// The signed manifest served at `OTA_MANIFEST_URL`. Its detached `.sig` is Ed25519
 /// over the RAW bytes of this document exactly as served — so we verify the bytes

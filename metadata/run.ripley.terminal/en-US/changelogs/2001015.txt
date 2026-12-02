@@ -1,0 +1,6 @@
+- Opt-in Android Default Home Launcher mode (HomeLauncher trampoline + Settings → Launcher tab, Device Apps drawer, floating bottom Dock, customizable rows per screen, drag-and-drop reordering, and true circular infinite horizontal scroll)
+- Unified RipleyOS status bar with symmetric display-cutout clearance, native Android icon density, and lock/unlock persistence
+- Redesigned mobile App Switcher with swipe-to-dismiss, Close all, and 1-tap top-bar toggle
+- Instant launcher boot, optional Android lock screen passthrough, default wallpaper blur/dim, edge-to-edge apps, and XMRadar unlock handoff fix
+- Tor Android fixes: preserve connected Arti client on mode switch, surface real Tor errors with Retry, and add check.torproject.org exit IP fallback
+- Mobile Radar coin-card layout fix

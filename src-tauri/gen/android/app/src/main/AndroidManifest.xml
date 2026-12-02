@@ -10,10 +10,14 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
-    <!-- Package visibility for known NIP-55 Nostr client callers (Android 11+) -->
+    <!-- Package visibility for known NIP-55 Nostr client callers + Device Apps drawer (Android 11+) -->
     <queries>
         <package android:name="rip.kyc.xmradar" />
         <package android:name="rip.kyc.xmradar.debug" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -820,6 +824,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity-alias>
+
         <activity-alias
             android:name=".ShareToDeadDrop"
             android:enabled="true"
@@ -834,6 +839,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity-alias>
+
         <activity-alias
             android:name=".ShareToNotepad"
             android:enabled="true"
@@ -848,6 +854,7 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity-alias>
+
         <activity-alias
             android:name=".ShareToTranslator"
             android:enabled="true"
@@ -862,6 +869,26 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity-alias>
+
+        <!-- Optional Android Home Launcher trampoline (disabled by default so normal users are never prompted) -->
+        <activity
+            android:name=".HomeLauncher"
+            android:enabled="false"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleTask"
+            android:taskAffinity=":home"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:label="RipleyOS"
+            android:theme="@style/Theme.RipleyHomeTrampoline">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
 
         <provider
           android:name=".NostrSignerContentProvider"

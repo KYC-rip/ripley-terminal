@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-home-launcher-status"
+description = "Enables the android_home_launcher_status command without any pre-configured scope."
+commands.allow = ["android_home_launcher_status"]
+
+[[permission]]
+identifier = "deny-android-home-launcher-status"
+description = "Denies the android_home_launcher_status command without any pre-configured scope."
+commands.deny = ["android_home_launcher_status"]

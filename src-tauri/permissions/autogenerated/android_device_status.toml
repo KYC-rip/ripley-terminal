@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-device-status"
+description = "Enables the android_device_status command without any pre-configured scope."
+commands.allow = ["android_device_status"]
+
+[[permission]]
+identifier = "deny-android-device-status"
+description = "Denies the android_device_status command without any pre-configured scope."
+commands.deny = ["android_device_status"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-list-device-apps"
+description = "Enables the android_list_device_apps command without any pre-configured scope."
+commands.allow = ["android_list_device_apps"]
+
+[[permission]]
+identifier = "deny-android-list-device-apps"
+description = "Denies the android_list_device_apps command without any pre-configured scope."
+commands.deny = ["android_list_device_apps"]

@@ -2,8 +2,12 @@ package run.ripley.terminal
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.role.RoleManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.ConnectivityManager
@@ -11,12 +15,16 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.OpenableColumns
+import android.telephony.SignalStrength
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
@@ -46,6 +54,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
@@ -54,6 +63,7 @@ import androidx.webkit.WebViewFeature
 
 class MainActivity : TauriActivity() {
   companion object {
+    const val EXTRA_HOME_LAUNCH = "run.ripley.terminal.HOME_LAUNCH"
     init {
       // Load the Rust JNI library before onCreate calls nativeSetLaunchSoloApp/nativeDeepLink
       // (WryActivity only triggers Rust's static init inside super.onCreate).
@@ -72,6 +82,7 @@ class MainActivity : TauriActivity() {
   private external fun nativeXappBridge(id: Long, request: String)
 
   @Volatile var suppressNextAutoLock: Boolean = false
+  @Volatile var pendingDisableHomeAlias: Boolean = false
   private val shareIoExecutor = Executors.newSingleThreadExecutor()
   private var web: WebView? = null
   private var embedWeb: WebView? = null
@@ -80,9 +91,30 @@ class MainActivity : TauriActivity() {
   private var insetBottom = 0
   private var insetLeft = 0
   private var insetRight = 0
+  private var immersiveStatusBar = false
+  private var cutoutTop = 0
+  private var cutoutCenterWidth = 0
+  private var cutoutLeftPad = 0
+  private var cutoutRightPad = 0
+  private var devBatteryLevel = -1
+  private var devBatteryCharging = false
+  private var devNetworkType = "none"
+  private var devWifiLevel = -1
+  private var devCellLevel = -1
+  private var devVpnActive = false
   private val handler = Handler(Looper.getMainLooper())
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var batteryReceiver: BroadcastReceiver? = null
+  private var unlockReceiver: BroadcastReceiver? = null
+  private var telephonyCallback: Any? = null
   private var hasSeenNetwork = false
+  private val reapplyImmersiveRunnable = Runnable {
+    if (immersiveStatusBar) {
+      applyImmersiveStatusBar()
+      findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+      pushInsets()
+    }
+  }
   private var pendingCameraRequest: PermissionRequest? = null
   private var pendingEmbedFileChooser: ValueCallback<Array<Uri>>? = null
   private var bootPumpTicks = 0
@@ -115,6 +147,7 @@ class MainActivity : TauriActivity() {
   private val pump = object : Runnable {
     override fun run() {
       pushInsets()
+      pushDeviceStatus()
       if (++bootPumpTicks < 12) {
         handler.postDelayed(this, 700)
       }
@@ -140,6 +173,220 @@ class MainActivity : TauriActivity() {
         isAppearanceLightStatusBars = light
         isAppearanceLightNavigationBars = light
       }
+    }
+  }
+
+  /** Hide or show Android's system status bar so RipleyOS can render its own single unified status header. */
+  fun setImmersiveStatusBar(enabled: Boolean) {
+    runOnUiThread {
+      immersiveStatusBar = enabled
+      handler.removeCallbacks(reapplyImmersiveRunnable)
+      applyImmersiveStatusBar()
+      findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+      pushInsets()
+      pushDeviceStatus()
+    }
+  }
+
+  private fun scheduleImmersiveReapply() {
+    if (!immersiveStatusBar) return
+    handler.removeCallbacks(reapplyImmersiveRunnable)
+    applyImmersiveStatusBar()
+    findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+    pushInsets()
+    // Android 14-16 SystemUI often finishes keyguard dismissal 150-500ms after onResume/onUserPresent
+    // and briefly restores the status bar; re-hide cleanly once keyguard animation settles.
+    handler.postDelayed(reapplyImmersiveRunnable, 260)
+    handler.postDelayed(reapplyImmersiveRunnable, 680)
+  }
+
+  private fun applyImmersiveStatusBar() {
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    if (immersiveStatusBar) {
+      controller.hide(WindowInsetsCompat.Type.statusBars())
+    } else {
+      controller.show(WindowInsetsCompat.Type.statusBars())
+    }
+  }
+
+  fun deviceStatusJson(): JSONObject {
+    return JSONObject().apply {
+      put("batteryLevel", devBatteryLevel)
+      put("batteryCharging", devBatteryCharging)
+      put("networkType", devNetworkType)
+      put("wifiLevel", devWifiLevel)
+      put("cellLevel", devCellLevel)
+      put("vpnActive", devVpnActive)
+      put("immersive", immersiveStatusBar)
+    }
+  }
+
+  private fun pushDeviceStatus() {
+    val w = web ?: return
+    val payload = deviceStatusJson().toString()
+    val js = "(function(){try{var d=$payload;window.__rosDeviceStatus=d;window.dispatchEvent(new CustomEvent('ros:device-status',{detail:d}));}catch(e){}})()"
+    runOnUiThread { w.evaluateJavascript(js, null) }
+  }
+
+  private fun rssiToLevel(dbm: Int): Int {
+    if (dbm == Int.MIN_VALUE || dbm >= 0) return -1
+    return when {
+      dbm >= -55 -> 4
+      dbm >= -67 -> 3
+      dbm >= -75 -> 2
+      dbm >= -85 -> 1
+      else -> 0
+    }
+  }
+
+  private fun updateNetworkFromCaps(caps: NetworkCapabilities?) {
+    if (caps == null) {
+      devNetworkType = "none"
+      devWifiLevel = -1
+      devVpnActive = false
+      return
+    }
+    devVpnActive = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    devNetworkType = when {
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+      caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "wifi"
+      else -> "none"
+    }
+    devWifiLevel = if (devNetworkType == "wifi" && Build.VERSION.SDK_INT >= 29) {
+      rssiToLevel(caps.signalStrength)
+    } else {
+      -1
+    }
+  }
+
+  private fun registerDeviceStatusMonitors() {
+    // 1. Battery level + charging state (zero permissions via sticky ACTION_BATTERY_CHANGED)
+    try {
+      val updateBattery = { intent: Intent? ->
+        if (intent != null) {
+          val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+          val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+          val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+          if (level >= 0) {
+            devBatteryLevel = ((level * 100) / scale).coerceIn(0, 100)
+          }
+          devBatteryCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        }
+      }
+      val rx = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          updateBattery(intent)
+          pushDeviceStatus()
+        }
+      }
+      batteryReceiver = rx
+      val sticky = if (Build.VERSION.SDK_INT >= 33) {
+        registerReceiver(rx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(rx, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+      }
+      updateBattery(sticky)
+    } catch (_: Exception) { }
+
+    // 1b. Re-apply immersive status bar as soon as Android keyguard unlock completes
+    try {
+      val urx = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          if (immersiveStatusBar) {
+            runOnUiThread { scheduleImmersiveReapply() }
+          }
+        }
+      }
+      unlockReceiver = urx
+      val filter = IntentFilter().apply {
+        addAction(Intent.ACTION_USER_PRESENT)
+        addAction(Intent.ACTION_SCREEN_ON)
+      }
+      if (Build.VERSION.SDK_INT >= 33) {
+        registerReceiver(urx, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(urx, filter)
+      }
+    } catch (_: Exception) { }
+
+    // 2. Cellular signal bars (API 31+ TelephonyCallback; graceful fallback without runtime permissions)
+    try {
+      val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+      if (tm != null) {
+        if (Build.VERSION.SDK_INT >= 28) {
+          try {
+            tm.signalStrength?.let { devCellLevel = it.level.coerceIn(0, 4) }
+          } catch (_: Exception) { }
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+          val cb = object : TelephonyCallback(), TelephonyCallback.SignalStrengthsListener {
+            override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
+              devCellLevel = signalStrength.level.coerceIn(0, 4)
+              pushDeviceStatus()
+            }
+          }
+          tm.registerTelephonyCallback(mainExecutor, cb)
+          telephonyCallback = cb
+        }
+      }
+    } catch (_: Exception) { }
+  }
+
+  /** True when the optional .HomeLauncher trampoline activity is enabled. */
+  fun isHomeAliasEnabled(): Boolean {
+    return try {
+      val cn = ComponentName(packageName, "$packageName.HomeLauncher")
+      packageManager.getComponentEnabledSetting(cn) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  /** Complete a deferred .HomeLauncher disable once Android has switched away from RipleyOS as default Home. */
+  fun finalizePendingHomeDisable() {
+    if (!pendingDisableHomeAlias) return
+    pendingDisableHomeAlias = false
+    if (!isDefaultHomeLauncher()) {
+      try {
+        val cn = ComponentName(packageName, "$packageName.HomeLauncher")
+        packageManager.setComponentEnabledSetting(
+          cn,
+          PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+          PackageManager.DONT_KILL_APP
+        )
+      } catch (_: Exception) { }
+    }
+  }
+
+  /** True when RipleyOS is both enabled as a Home candidate and selected as Android's default Home launcher. */
+  fun isDefaultHomeLauncher(): Boolean {
+    if (!isHomeAliasEnabled()) return false
+    return try {
+      if (Build.VERSION.SDK_INT >= 29) {
+        val rm = getSystemService(RoleManager::class.java)
+        if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)) {
+          return rm.isRoleHeld(RoleManager.ROLE_HOME)
+        }
+      }
+      val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+      val res = if (Build.VERSION.SDK_INT >= 33) {
+        packageManager.resolveActivity(
+          homeIntent,
+          PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+        )
+      } else {
+        @Suppress("DEPRECATION")
+        packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+      }
+      res?.activityInfo?.packageName == packageName
+    } catch (_: Exception) {
+      false
     }
   }
 
@@ -909,11 +1156,21 @@ class MainActivity : TauriActivity() {
     val w = web ?: return
     val d = resources.displayMetrics.density
     val nav = if (navBarModeResId > 0 && resources.getInteger(navBarModeResId) == 2) "gestures" else "buttons"
+    val barAttr = if (immersiveStatusBar) {
+      "r.setAttribute('data-ros-statusbar','1');"
+    } else {
+      "r.removeAttribute('data-ros-statusbar');"
+    }
     val js = "(function(){var r=document.documentElement;if(!r)return;" +
       "r.style.setProperty('--sa-t','${insetTop / d}px');" +
       "r.style.setProperty('--sa-b','${insetBottom / d}px');" +
       "r.style.setProperty('--sa-l','${insetLeft / d}px');" +
       "r.style.setProperty('--sa-r','${insetRight / d}px');" +
+      "r.style.setProperty('--cutout-t','${cutoutTop / d}px');" +
+      "r.style.setProperty('--cutout-w','${cutoutCenterWidth / d}px');" +
+      "r.style.setProperty('--cutout-l','${cutoutLeftPad / d}px');" +
+      "r.style.setProperty('--cutout-r','${cutoutRightPad / d}px');" +
+      barAttr +
       "r.setAttribute('data-system-nav','$nav');})()"
     w.evaluateJavascript(js, null)
   }
@@ -1033,6 +1290,20 @@ class MainActivity : TauriActivity() {
       handleShareIntent(intent, coldStart)
       return
     }
+    val isHomeLaunch = intent.getBooleanExtra(EXTRA_HOME_LAUNCH, false) ||
+      (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME))
+    if (isHomeLaunch) {
+      intent.removeExtra(EXTRA_HOME_LAUNCH)
+      if (!coldStart) {
+        embedClose()
+        xappClose()
+        web?.evaluateJavascript(
+          "(function(){try{window.__rosSystemHome&&window.__rosSystemHome();}catch(e){}})()",
+          null
+        )
+      }
+      return
+    }
     val dataUri = intent.data
     val uri = dataUri?.toString()
     val soloExtra = intent.getStringExtra("ripley_solo_app")
@@ -1066,16 +1337,27 @@ class MainActivity : TauriActivity() {
   private fun registerNetworkMonitor() {
     try {
       val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+      updateNetworkFromCaps(cm.getNetworkCapabilities(cm.activeNetwork))
       val req = NetworkRequest.Builder()
         .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .build()
       val cb = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+          updateNetworkFromCaps(cm.getNetworkCapabilities(network))
+          pushDeviceStatus()
           if (hasSeenNetwork) {
             nativeNetworkChanged()
           } else {
             hasSeenNetwork = true
           }
+        }
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+          updateNetworkFromCaps(networkCapabilities)
+          pushDeviceStatus()
+        }
+        override fun onLost(network: Network) {
+          updateNetworkFromCaps(cm.getNetworkCapabilities(cm.activeNetwork))
+          pushDeviceStatus()
         }
       }
       networkCallback = cb
@@ -1091,6 +1373,15 @@ class MainActivity : TauriActivity() {
     // Edge-to-edge: the WebView reaches the screen edges; system bar insets go to ROS as
     // --sa-*, while IME (soft keyboard) pads the root bottom so composers never hide behind the keyboard.
     WindowCompat.setDecorFitsSystemWindows(window, false)
+    if (Build.VERSION.SDK_INT >= 30) {
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      }
+    } else if (Build.VERSION.SDK_INT >= 28) {
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
     if (Build.VERSION.SDK_INT < 35) {
       @Suppress("DEPRECATION")
       window.statusBarColor = Color.TRANSPARENT
@@ -1116,7 +1407,38 @@ class MainActivity : TauriActivity() {
       if (v.paddingBottom != imeBottom) {
         v.setPadding(0, 0, 0, imeBottom)
       }
-      insetTop = b.top
+      val dc = i.displayCutout
+      cutoutTop = dc?.safeInsetTop ?: 0
+      cutoutCenterWidth = 0
+      cutoutLeftPad = 0
+      cutoutRightPad = 0
+      if (dc != null) {
+        val topRect = dc.boundingRects.firstOrNull { it.top < maxOf(cutoutTop, 120) && it.width() > 0 && it.height() > 0 }
+        if (topRect != null) {
+          val sw = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+          val d = resources.displayMetrics.density
+          when {
+            topRect.left < sw * 0.25f -> cutoutLeftPad = topRect.right
+            topRect.right > sw * 0.75f -> cutoutRightPad = (sw - topRect.left).coerceAtLeast(0)
+            else -> {
+              // Symmetric clearance around screen center so the centered CSS grid cutout slot
+              // completely protects punch-hole cameras with breathing room on both sides.
+              val cx = sw / 2
+              val halfClear = maxOf(cx - topRect.left, topRect.right - cx).coerceAtLeast(0)
+              cutoutCenterWidth = halfClear * 2 + (14f * d).toInt()
+            }
+          }
+        }
+      }
+      if (immersiveStatusBar) {
+        val d = resources.displayMetrics.density
+        val minBarPx = (36f * d).toInt()
+        val baseTopbarPx = (28f * d).toInt()
+        val barH = maxOf(minBarPx, cutoutTop)
+        insetTop = (barH - baseTopbarPx).coerceAtLeast(0)
+      } else {
+        insetTop = b.top
+      }
       insetBottom = if (imeBottom > 0) 0 else b.bottom
       insetLeft = b.left
       insetRight = b.right
@@ -1127,6 +1449,7 @@ class MainActivity : TauriActivity() {
     bootPumpTicks = 0
     handler.post(pump)
     registerNetworkMonitor()
+    registerDeviceStatusMonitors()
 
     // Android Back / gesture back: embedded browser history first, then ROS shell
     // (overlays, sheets, windows, SOLO sub-routes/tabs, pager). False at root
@@ -1144,10 +1467,11 @@ class MainActivity : TauriActivity() {
           return
         }
         val w = web
-        if (w == null) { moveTaskToBack(true); return }
+        val keepHome = isDefaultHomeLauncher()
+        if (w == null) { if (!keepHome) moveTaskToBack(true); return }
         w.evaluateJavascript(
           "(function(){try{return !!(window.__rosSystemBack&&window.__rosSystemBack('native'));}catch(e){return false;}})()"
-        ) { r -> if (r != "true") moveTaskToBack(true) }
+        ) { r -> if (r != "true" && !keepHome) moveTaskToBack(true) }
       }
     })
   }
@@ -1172,20 +1496,50 @@ class MainActivity : TauriActivity() {
       } catch (_: Exception) { }
     }
     networkCallback = null
+    batteryReceiver?.let { rx ->
+      try { unregisterReceiver(rx) } catch (_: Exception) { }
+    }
+    batteryReceiver = null
+    unlockReceiver?.let { rx ->
+      try { unregisterReceiver(rx) } catch (_: Exception) { }
+    }
+    unlockReceiver = null
+    handler.removeCallbacks(reapplyImmersiveRunnable)
+    if (Build.VERSION.SDK_INT >= 31) {
+      (telephonyCallback as? TelephonyCallback)?.let { cb ->
+        try {
+          (getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager)?.unregisterTelephonyCallback(cb)
+        } catch (_: Exception) { }
+      }
+    }
+    telephonyCallback = null
     super.onDestroy()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus && immersiveStatusBar) {
+      scheduleImmersiveReapply()
+    }
   }
 
   override fun onResume() {
     super.onResume()
     suppressNextAutoLock = false
+    finalizePendingHomeDisable()
+    if (immersiveStatusBar) {
+      scheduleImmersiveReapply()
+    }
     LauncherIcons.applyTaskDescription(this, NativeIoPlugin.activeOrPendingIcon(this))
     embedWeb?.onResume()
     xappWeb?.onResume()
     pushInsets()
+    pushDeviceStatus()
     nativeResume()
   }
   override fun onPause() {
     handler.removeCallbacks(pump)
+    handler.removeCallbacks(reapplyImmersiveRunnable)
     embedWeb?.onPause()
     xappWeb?.onPause()
     nativeLock()
