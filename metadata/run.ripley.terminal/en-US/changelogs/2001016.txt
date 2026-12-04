@@ -1,0 +1,4 @@
+- Standalone fixed-rate Pay app in RipleyOS (exact-output guaranteed quotes, fails closed when no fixed route is available)
+- Float vs. Fixed rate toggle and explicit FIXED / ESTIMATE badges on every Exchange route
+- Android Device Apps drawer: persisted Recent top row (up to 4 apps) above the alphabetical All apps grid
+- Fix Android Device Apps search keyboard immediately collapsing after opening (mount-only dialog focus + IME vertical-resize guard)
