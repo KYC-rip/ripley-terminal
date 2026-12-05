@@ -1445,6 +1445,24 @@ fn load_android_bundle(app: &AppHandle) -> Result<updater::protocol::RosBundle, 
     updater::protocol::RosBundle::from_archive(ARCHIVE)
 }
 
+/// Vite emits content-hashed filenames under `/assets/` (`index-<hash>.js`,
+/// `bootstrap-<hash>.css`), so a URL's bytes never change for a given build. Letting the
+/// WebView keep them — with their V8 code cache — avoids re-downloading and re-parsing the
+/// ~10 MB first-screen bundle on every cold start. Everything else (the HTML entry, the boot
+/// shim, SPA fallback, PWA manifests) stays `no-store` so an OTA is picked up immediately
+/// and no stale shell is ever served.
+fn cache_control_for(path: &str) -> &'static str {
+    let is_hashed_asset = path
+        .strip_prefix("/assets/")
+        .and_then(|rest| rest.rsplit('/').next())
+        .is_some_and(|name| name.contains('.'));
+    if is_hashed_asset {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
@@ -1504,11 +1522,12 @@ pub fn run() {
                     (r.content_type, body, r.status)
                 }
             };
+            let cache_control = cache_control_for(&path);
             tauri::http::Response::builder()
                 .status(status)
                 .header("Content-Type", mime)
                 .header("Content-Security-Policy", MOBILE_CSP)
-                .header("Cache-Control", "no-store")
+                .header("Cache-Control", cache_control)
                 .body(body)
                 .unwrap()
         })

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Network
@@ -37,6 +38,7 @@ import android.webkit.JsResult
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -66,6 +68,8 @@ import androidx.webkit.WebViewFeature
 class MainActivity : TauriActivity() {
   companion object {
     const val EXTRA_HOME_LAUNCH = "run.ripley.terminal.HOME_LAUNCH"
+    /** Long-lived policy for Vite's content-hashed /assets files (see installClientCachePolicy). */
+    const val IMMUTABLE_ASSET_CACHE = "public, max-age=31536000, immutable"
     init {
       // Load the Rust JNI library before onCreate calls nativeSetLaunchSoloApp/nativeDeepLink
       // (WryActivity only triggers Rust's static init inside super.onCreate).
@@ -121,6 +125,8 @@ class MainActivity : TauriActivity() {
   private var pendingCameraRequest: PermissionRequest? = null
   private var pendingEmbedFileChooser: ValueCallback<Array<Uri>>? = null
   private var bootPumpTicks = 0
+  private var bootPumpStarted = false
+  private var clientCachePolicyInstalled = false
   private val navBarModeResId: Int by lazy {
     resources.getIdentifier("config_navBarInteractionMode", "integer", "android")
   }
@@ -155,6 +161,18 @@ class MainActivity : TauriActivity() {
         handler.postDelayed(this, 700)
       }
     }
+  }
+
+  /**
+   * Start the bounded boot pump once, and only after the page has loaded (onPageFinished or a
+   * 4 s fallback). Starting it from onCreate made it call evaluateJavascript every 700 ms during
+   * the exact window in which the WebView parses/executes the ~10 MB first-screen bundle.
+   */
+  private fun startBootPump() {
+    if (bootPumpStarted) return
+    bootPumpStarted = true
+    bootPumpTicks = 0
+    handler.post(pump)
   }
 
   fun setSecureScreen(enabled: Boolean) {
@@ -1144,7 +1162,68 @@ class MainActivity : TauriActivity() {
       }
     }
     pushInsets()
+
+    // Tauri installs its RustWebViewClient *after* this callback returns, so defer one main-loop
+    // turn: the wrapper then delegates to the real client and keeps request handling intact.
+    webView.post { installClientCachePolicy(webView, 0) }
+    // If the page never reports a finished load, still run the bounded pump.
+    handler.postDelayed({ startBootPump() }, 4000)
   }
+
+  /**
+   * Two launch-time fixes layered over Tauri's generated RustWebViewClient:
+   *
+   *  - The generated client stamps every intercepted response with `Cache-Control: no-store`,
+   *    discarding the Rust handler's long-lived policy for content-hashed /assets files.
+   *    Re-apply it so the WebView can reuse the JS/CSS (and its V8 code cache) across cold
+   *    starts instead of re-downloading/re-parsing the whole first-screen bundle each launch.
+   *    Entry HTML, the boot shim and SPA fallbacks stay no-store, so an OTA still applies.
+   *  - Start the boot pump from onPageFinished instead of onCreate, keeping its periodic
+   *    evaluateJavascript pushes off the critical first-screen parse window.
+   *
+   * The real client is captured once and every callback it overrides is forwarded.
+   */
+  private fun installClientCachePolicy(webView: WebView, attempt: Int) {
+    if (clientCachePolicyInstalled) return
+    val base = webView.webViewClient
+    if (base == null || base.javaClass.simpleName != "RustWebViewClient") {
+      if (attempt < 5) webView.post { installClientCachePolicy(webView, attempt + 1) }
+      return
+    }
+    clientCachePolicyInstalled = true
+    webView.webViewClient = object : WebViewClient() {
+      override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+        val response = base.shouldInterceptRequest(view, request) ?: return null
+        val path = request.url?.path ?: return response
+        if (isImmutableAssetPath(path) && response.statusCode == 200) {
+          try {
+            val headers = HashMap<String, String>(response.responseHeaders ?: emptyMap())
+            headers["Cache-Control"] = IMMUTABLE_ASSET_CACHE
+            response.responseHeaders = headers
+          } catch (_: Exception) { /* keep the original response */ }
+        }
+        return response
+      }
+
+      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+        base.shouldOverrideUrlLoading(view, request)
+
+      override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) =
+        base.onPageStarted(view, url, favicon)
+
+      override fun onPageFinished(view: WebView, url: String) {
+        base.onPageFinished(view, url)
+        startBootPump()
+      }
+
+      override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) =
+        base.onReceivedError(view, request, error)
+    }
+  }
+
+  /** Vite content-hashed build output lives under /assets/ and is safe to cache forever. */
+  private fun isImmutableAssetPath(path: String): Boolean =
+    path.startsWith("/assets/") && path.substringAfterLast('/').contains('.')
 
   private fun enableWebAuthn(settings: WebSettings) {
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
@@ -1449,8 +1528,8 @@ class MainActivity : TauriActivity() {
       i
     }
     ViewCompat.requestApplyInsets(content)
-    bootPumpTicks = 0
-    handler.post(pump)
+    // The boot pump is started by onPageFinished (or its fallback) — not here — so its JS
+    // pushes never contend with the first-screen parse.
     registerNetworkMonitor()
     registerDeviceStatusMonitors()
 

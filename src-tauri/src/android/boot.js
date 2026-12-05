@@ -5,6 +5,12 @@
 //    (ACTION_CREATE_DOCUMENT) before the page revokes the object URL.
 // Everything else (wallet, Tor, fetch, browser, SOLO shortcuts, secure screen, KV,
 // wallpapers, OTA) runs directly over standard window.__TAURI__.core.invoke in native.ts.
+//
+// Mark the document as hosted by the Android launcher shell. index.html keys its neutral
+// boot skeleton off this class so the mobile placeholder never flashes in a browser/PWA tab.
+// Runs during <head> parsing (this file is injected before </head>), i.e. before <body> paints.
+try { document.documentElement.classList.add('ros-android-shell'); } catch (e) { /* best effort */ }
+
 if (window === window.top && window.__TAURI__ && window.__TAURI__.core) {
   const invoke = window.__TAURI__.core.invoke;
 

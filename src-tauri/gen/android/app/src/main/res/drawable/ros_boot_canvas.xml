@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Neutral launcher canvas painted by the window theme before the WebView's first frame.
+     Replaces the flat #FF08080B background so a cold start reads as "a launcher is loading"
+     instead of a frozen black screen (time-to-first-content). It shows only neutral
+     surfaces (status/top bar, icon grid, dock) — no Ripley mark, logo or wordmark — which
+     keeps the existing privacy decision that a disguised launcher icon must never flash
+     the brand. The WebView (index.html skeleton -> React desktop) paints over this. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Base canvas -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#FF08080B" />
+        </shape>
+    </item>
+
+    <!-- Top bar (status / search strip) -->
+    <item
+        android:gravity="top"
+        android:height="56dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#FF0C0C11" />
+            <corners android:radius="0dp" />
+        </shape>
+    </item>
+
+    <!-- Icon grid plate (stretched to the window) -->
+    <item android:drawable="@drawable/ros_boot_grid" />
+
+    <!-- Dock bar -->
+    <item
+        android:gravity="bottom"
+        android:height="82dp"
+        android:left="16dp"
+        android:right="16dp"
+        android:bottom="14dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#10FFFFFF" />
+            <corners android:radius="26dp" />
+            <stroke android:width="1dp" android:color="#0FFFFFFF" />
+        </shape>
+    </item>
+</layer-list>

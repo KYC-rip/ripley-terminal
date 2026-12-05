@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ splash icon: a neutral 2x2 rounded-square glyph, not an app mark. The
+     system window shows it over #08080B during process start, so a disguised launcher
+     never flashes Ripley branding while still avoiding a blank/black splash. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#1FFFFFFF" android:pathData="M22,24h26a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8h-26a8,8 0,0 1,-8 -8v-22a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#1FFFFFFF" android:pathData="M60,24h26a8,8 0,0 1,8 8v22a8,8 0,0 1,-8 8h-26a8,8 0,0 1,-8 -8v-22a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#16FFFFFF" android:pathData="M22,58h26a8,8 0,0 1,8 8v14a8,8 0,0 1,-8 8h-26a8,8 0,0 1,-8 -8v-14a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#16FFFFFF" android:pathData="M60,58h26a8,8 0,0 1,8 8v14a8,8 0,0 1,-8 8h-26a8,8 0,0 1,-8 -8v-14a8,8 0,0 1,8 -8z" />
+</vector>

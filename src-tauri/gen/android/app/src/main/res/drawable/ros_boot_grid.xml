@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Neutral icon-grid plate painted while the WebView bundle is unpacked and the first
+     JS frame is parsed. Deliberately contains NO Ripley branding: the launcher can run in a
+     disguised (custom icon) mode and the icon must never flash on cold start.
+
+     Four columns x three rows of very low-contrast rounded squares with a label stub under
+     each, laid out in a 412x915dp viewport (a typical phone). The drawable stretches to the
+     window, which keeps the skeleton readable across common aspect ratios.
+     Column x = 24/120/216/312 (76dp tiles, 20dp gutters), rows y = 140/258/376. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="412dp"
+    android:height="915dp"
+    android:viewportWidth="412"
+    android:viewportHeight="915">
+
+    <!-- Row 1 -->
+    <path android:fillColor="#12FFFFFF" android:pathData="M42,140h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#0AFFFFFF" android:pathData="M40,244h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#12FFFFFF" android:pathData="M138,140h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#0AFFFFFF" android:pathData="M136,244h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#12FFFFFF" android:pathData="M234,140h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#0AFFFFFF" android:pathData="M232,244h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#12FFFFFF" android:pathData="M330,140h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#0AFFFFFF" android:pathData="M328,244h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+
+    <!-- Row 2 -->
+    <path android:fillColor="#10FFFFFF" android:pathData="M42,258h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M40,362h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#10FFFFFF" android:pathData="M138,258h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M136,362h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#10FFFFFF" android:pathData="M234,258h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M232,362h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#10FFFFFF" android:pathData="M330,258h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M328,362h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+
+    <!-- Row 3 -->
+    <path android:fillColor="#0EFFFFFF" android:pathData="M42,376h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M40,480h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#0EFFFFFF" android:pathData="M138,376h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M136,480h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#0EFFFFFF" android:pathData="M234,376h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M232,480h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+    <path android:fillColor="#0EFFFFFF" android:pathData="M330,376h40a18,18 0 0 1 18,18v40a18,18 0 0 1 -18,18h-40a18,18 0 0 1 -18,-18v-40a18,18 0 0 1 18,-18z" />
+    <path android:fillColor="#08FFFFFF" android:pathData="M328,480h32a4,4 0 0 1 0,8h-32a4,4 0 0 1 0,-8z" />
+</vector>
