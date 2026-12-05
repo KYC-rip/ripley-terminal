@@ -44,7 +44,12 @@ if [[ "$MODE" == "debug" && -d "$ROS_DIR/dist" ]]; then
   MANIFEST_OUT="$ROOT_DIR/src-tauri/target/ros-android-debug.manifest"
   mkdir -p "$(dirname "$BUNDLE_OUT")"
   echo "[android] Packaging ROS bundle from $ROS_DIR/dist -> $BUNDLE_OUT"
-  tar -C "$ROS_DIR/dist" --exclude='.DS_Store' -cf - . | zstd -q -f -3 -o "$BUNDLE_OUT"
+  # Exclude the large SEO-only icon variants from the in-memory bundle: the Android
+  # WebView only needs /m/<id>.webmanifest, -180.png and .svg (installApp.ts); the
+  # -512.png/-maskable.png are referenced solely by the server-side seoMeta path.
+  tar -C "$ROS_DIR/dist" --exclude='.DS_Store' \
+    --exclude='./m/*-512.png' --exclude='./m/*-maskable.png' \
+    -cf - . | zstd -q -f -3 -o "$BUNDLE_OUT"
   export ROS_ANDROID_DEBUG_BUNDLE="$BUNDLE_OUT"
   export ROS_ANDROID_DEBUG_BUNDLE_SHA256="$(shasum -a 256 "$BUNDLE_OUT" | awk '{print $1}')"
   export ROS_ANDROID_UI_REVISION="$(git -C "$ROS_DIR" rev-parse HEAD)"
@@ -56,7 +61,9 @@ elif [[ "$MODE" == "release" && "$LOCAL_UI" == "1" && -d "$ROS_DIR/dist" ]]; the
   BUNDLE_OUT="$ROOT_DIR/src-tauri/target/ros-android-local.tar.zst"
   mkdir -p "$(dirname "$BUNDLE_OUT")"
   echo "[android] Packaging local ROS bundle for release testing -> $BUNDLE_OUT"
-  tar -C "$ROS_DIR/dist" --exclude='.DS_Store' -cf - . | zstd -q -f -11 -o "$BUNDLE_OUT"
+  tar -C "$ROS_DIR/dist" --exclude='.DS_Store' \
+    --exclude='./m/*-512.png' --exclude='./m/*-maskable.png' \
+    -cf - . | zstd -q -f -11 -o "$BUNDLE_OUT"
   SHA="$(shasum -a 256 "$BUNDLE_OUT" | awk '{print $1}')"
   REV="$(git -C "$ROS_DIR" rev-parse HEAD)"
   printf '%s\n%s\n%s\n' "$BUNDLE_OUT" "$SHA" "$REV" > "$LOCAL_RELEASE_MANIFEST"
