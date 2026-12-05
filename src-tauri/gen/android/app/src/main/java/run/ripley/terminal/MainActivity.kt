@@ -42,6 +42,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -107,6 +109,7 @@ class MainActivity : TauriActivity() {
   private var batteryReceiver: BroadcastReceiver? = null
   private var unlockReceiver: BroadcastReceiver? = null
   private var telephonyCallback: Any? = null
+  private var backInvokedCb: OnBackInvokedCallback? = null
   private var hasSeenNetwork = false
   private val reapplyImmersiveRunnable = Runnable {
     if (immersiveStatusBar) {
@@ -1456,24 +1459,55 @@ class MainActivity : TauriActivity() {
     // backgrounds cleanly to Android Home (keeping Tor/wallet process warm).
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
-        val xw = xappWeb
-        if (xw != null && xw.visibility == View.VISIBLE && xw.canGoBack()) {
-          xw.goBack()
-          return
-        }
-        val child = embedWeb
-        if (child != null && child.visibility == View.VISIBLE && child.canGoBack()) {
-          child.goBack()
-          return
-        }
-        val w = web
-        val keepHome = isDefaultHomeLauncher()
-        if (w == null) { if (!keepHome) moveTaskToBack(true); return }
-        w.evaluateJavascript(
-          "(function(){try{return !!(window.__rosSystemBack&&window.__rosSystemBack('native'));}catch(e){return false;}})()"
-        ) { r -> if (r != "true" && !keepHome) moveTaskToBack(true) }
+        handleRosSystemBack()
       }
     })
+
+    // Android 13+ predictive back: with android:enableOnBackInvokedCallback="true" the system
+    // routes gesture/back through OnBackInvokedDispatcher instead of onBackPressed(), so the
+    // activity gets the platform predictive-back animation. Forward that callback into the very
+    // same ROS back semantics; the OnBackPressedCallback above stays as the legacy path for
+    // API < 33 and for when predictive back is switched off system-wide.
+    if (Build.VERSION.SDK_INT >= 33) {
+      val cb = OnBackInvokedCallback { handleRosSystemBack() }
+      try {
+        onBackInvokedDispatcher.registerOnBackInvokedCallback(
+          OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+          cb
+        )
+        backInvokedCb = cb
+      } catch (_: Exception) {
+        // Defensive: if a platform/OEM refuses a second default-priority callback,
+        // androidx.activity's OnBackPressedDispatcher bridge still forwards the event
+        // to the OnBackPressedCallback above, so back behavior is unchanged.
+      }
+    }
+  }
+
+  /**
+   * Single source of truth for Android back button / gesture back.
+   * Returns to embedded browser history first, then delegates to the ROS shell
+   * (__rosSystemBack('native') handles overlays, sheets, windows, SOLO sub-routes/tabs and the
+   * pager). At the ROS root it backgrounds to Android Home with moveTaskToBack when RipleyOS is
+   * not the default Home launcher, and does nothing (stays on Home) when it is.
+   */
+  private fun handleRosSystemBack() {
+    val xw = xappWeb
+    if (xw != null && xw.visibility == View.VISIBLE && xw.canGoBack()) {
+      xw.goBack()
+      return
+    }
+    val child = embedWeb
+    if (child != null && child.visibility == View.VISIBLE && child.canGoBack()) {
+      child.goBack()
+      return
+    }
+    val w = web
+    val keepHome = isDefaultHomeLauncher()
+    if (w == null) { if (!keepHome) moveTaskToBack(true); return }
+    w.evaluateJavascript(
+      "(function(){try{return !!(window.__rosSystemBack&&window.__rosSystemBack('native'));}catch(e){return false;}})()"
+    ) { r -> if (r != "true" && !keepHome) moveTaskToBack(true) }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -1505,6 +1539,12 @@ class MainActivity : TauriActivity() {
     }
     unlockReceiver = null
     handler.removeCallbacks(reapplyImmersiveRunnable)
+    if (Build.VERSION.SDK_INT >= 33) {
+      backInvokedCb?.let { cb ->
+        try { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) } catch (_: Exception) { }
+      }
+    }
+    backInvokedCb = null
     if (Build.VERSION.SDK_INT >= 31) {
       (telephonyCallback as? TelephonyCallback)?.let { cb ->
         try {
