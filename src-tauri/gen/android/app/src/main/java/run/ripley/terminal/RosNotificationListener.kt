@@ -100,6 +100,23 @@ class RosNotificationListener : NotificationListenerService() {
       ?: charExtra(n, Notification.EXTRA_SUB_TEXT)
       ?: charExtra(n, Notification.EXTRA_SUMMARY_TEXT)
 
+  /**
+   * Channel display name for a notification, used as a last-resort text fallback.
+   * Notifications built from a custom RemoteViews (e.g. DeskClock's timer) often
+   * carry android.title=null / android.text=null because the real content lives in
+   * the remote view; without a fallback they would be dropped and their app icon
+   * would never get a dot.
+   */
+  private fun channelOf(pkg: String, channelId: String?): String? {
+    if (channelId.isNullOrEmpty()) return null
+    return try {
+      val mgr = getSystemService(android.app.NotificationManager::class.java) ?: return null
+      mgr.getNotificationChannel(pkg, channelId)?.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
   private val labelCache = HashMap<String, String>()
 
   private fun labelOf(pkg: String): String {
@@ -130,15 +147,24 @@ class RosNotificationListener : NotificationListenerService() {
         val n = sbn.notification ?: continue
         val pkg = sbn.packageName ?: continue
         if (pkg == self) continue
-        val title = titleOf(n)
-        val text = textOf(n)
-        // A notification with neither title nor text carries nothing the user could act on.
-        if (title == null && text == null) continue
+        val appLabel = labelOf(pkg)
+        var title = titleOf(n)
+        var text = textOf(n)
+        // Notifications built from a custom RemoteViews (e.g. DeskClock's timer,
+        // media/ongoing notifications) expose android.title=null and android.text=null
+        // even though the system shade shows them. Rather than dropping them, fall
+        // back to package/channel attribution so the app icon still gets a dot and
+        // the bell still lists the row.
+        if (title == null && text == null) {
+          val channel = channelOf(pkg, n.channelId)
+          title = appLabel
+          text = channel ?: n.category?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: ""
+        }
         out.put(
           JSONObject()
             .put("key", sbn.key ?: "$pkg/${sbn.id}")
             .put("packageName", pkg)
-            .put("appLabel", labelOf(pkg))
+            .put("appLabel", appLabel)
             .put("title", title ?: "")
             .put("text", text ?: "")
             .put("postTime", sbn.postTime)
