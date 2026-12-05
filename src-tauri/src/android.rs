@@ -31,7 +31,7 @@ mod commands {
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock,
 };
 
 use base64::Engine as _;
@@ -1015,16 +1015,19 @@ async fn android_pin_shortcut(
     require_local(&webview)?;
     let clean = commands::config::sanitize_boot_app_id(&app_id)
         .ok_or_else(|| "Invalid app id".to_string())?;
-    // Prefer the verified build-time per-app icon from the in-memory RosBundle.
-    let bundle_icon = app.try_state::<updater::protocol::RosBundle>().and_then(|b| {
-        for suffix in ["maskable.png", "512.png", "192.png"] {
-            let r = b.resolve(&format!("ros://localhost/m/{clean}-{suffix}"));
-            if r.status == 200 && !r.body.is_empty() {
-                return Some(base64::engine::general_purpose::STANDARD.encode(&r.body));
+    // Prefer the verified build-time per-app icon from the in-memory bundle slot.
+    let bundle_icon = app
+        .try_state::<std::sync::Arc<BundleSlot>>()
+        .and_then(|s| s.get_timeout(std::time::Duration::from_secs(5)))
+        .and_then(|b| {
+            for suffix in ["maskable.png", "512.png", "192.png"] {
+                let r = b.resolve(&format!("ros://localhost/m/{clean}-{suffix}"));
+                if r.status == 200 && !r.body.is_empty() {
+                    return Some(base64::engine::general_purpose::STANDARD.encode(&r.body));
+                }
             }
-        }
-        None
-    });
+            None
+        });
     run_native_io(
         &app,
         "pinShortcut",
@@ -1445,6 +1448,48 @@ fn load_android_bundle(app: &AppHandle) -> Result<updater::protocol::RosBundle, 
     updater::protocol::RosBundle::from_archive(ARCHIVE)
 }
 
+/// Deferred holder for the verified ROS bundle.
+///
+/// Unpacking the ~19 MB `.tar.zst` into a ~49 MB in-memory map is CPU-bound and used to
+/// run synchronously inside `setup` on the main thread *before* the WebView window was
+/// even created — so the whole cold-start black-screen window included that unpack. The
+/// slot lets `setup` build the WebView immediately, spawn the unpack on a background
+/// thread, and have the `ros://` handler wait (bounded) for the bundle to land. On the
+/// common path the first request arrives after unpack finished, so the wait is a no-op.
+struct BundleSlot {
+    inner: Mutex<Option<Arc<updater::protocol::RosBundle>>>,
+    cv: Condvar,
+}
+
+impl BundleSlot {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Publish the bundle and wake any waiter.
+    fn set(&self, bundle: updater::protocol::RosBundle) {
+        let mut g = self.inner.lock().unwrap();
+        *g = Some(Arc::new(bundle));
+        self.cv.notify_all();
+    }
+
+    /// Wait up to `timeout` for the bundle; returns a clone of the `Arc` when ready.
+    fn get_timeout(&self, timeout: std::time::Duration) -> Option<Arc<updater::protocol::RosBundle>> {
+        let g = self.inner.lock().unwrap();
+        if g.is_some() {
+            return g.clone();
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    }
+}
+
 /// Vite emits content-hashed filenames under `/assets/` (`index-<hash>.js`,
 /// `bootstrap-<hash>.css`), so a URL's bytes never change for a given build. Letting the
 /// WebView keep them — with their V8 code cache — avoids re-downloading and re-parsing the
@@ -1492,8 +1537,14 @@ pub fn run() {
                 _ => {
                     let r = ctx
                         .app_handle()
-                        .state::<updater::protocol::RosBundle>()
-                        .resolve(&uri);
+                        .state::<std::sync::Arc<BundleSlot>>()
+                        .get_timeout(std::time::Duration::from_secs(30))
+                        .map(|b| b.resolve(&uri))
+                        .unwrap_or_else(|| updater::protocol::RosResponse {
+                            status: 503,
+                            content_type: "text/plain",
+                            body: bytes::Bytes::from_static(b"bundle not ready"),
+                        });
                     let mut body = r.body;
                     if r.content_type == "text/html" {
                         let mut text = String::from_utf8_lossy(&body).into_owned();
@@ -1534,9 +1585,16 @@ pub fn run() {
         .setup(|app| {
             let _ = ANDROID_APP.set(app.handle().clone());
 
-            // 1. Load verified ROS bundle (staged signed OTA or build-time fallback).
-            let bundle = load_android_bundle(app.handle())?;
-            app.manage(bundle);
+            // 1. Load verified ROS bundle (staged signed OTA or build-time fallback) OFF the
+            //    main thread so the WebView window is created without waiting for the ~19 MB
+            //    tar.zst unpack. The `ros://` handler waits (bounded) on the slot instead.
+            let slot = std::sync::Arc::new(BundleSlot::new());
+            app.manage(slot.clone());
+            let bundle_boot = app.handle().clone();
+            std::thread::spawn(move || match load_android_bundle(&bundle_boot) {
+                Ok(bundle) => slot.set(bundle),
+                Err(e) => eprintln!("android: bundle load failed: {e}"),
+            });
 
             // 2. Initialize full pure-Rust Monero Wallet, Arti Tor, and Multi-Wallet SyncPool.
             let wallet_state = wallet::WalletState::new(app.handle().clone())?;
