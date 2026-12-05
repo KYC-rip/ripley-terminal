@@ -633,6 +633,7 @@ fn android_runtime_status(webview: WebviewWindow) -> Result<RuntimeStatus, Strin
             "xmradarApp": true,
             "homeLauncher": true,
             "deviceApps": true,
+            "notificationListener": true,
             "immersiveStatusBar": true,
             "nativePreferences": true,
             "nativeClipboardText": true,
@@ -851,6 +852,47 @@ async fn android_launch_device_app(
         json!({ "packageName": pkg, "activityName": act }),
     )
     .await
+}
+
+#[tauri::command]
+async fn android_list_device_notifications(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "listDeviceNotifications", json!({})).await
+}
+
+#[tauri::command]
+async fn android_cancel_device_notification(
+    app: AppHandle,
+    webview: WebviewWindow,
+    key: String,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    let k = key.trim();
+    if k.is_empty() || k.len() > 512 {
+        return Err("Invalid notification key".to_string());
+    }
+    run_native_io(&app, "cancelDeviceNotification", json!({ "key": k })).await
+}
+
+#[tauri::command]
+async fn android_notification_listener_status(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "notificationListenerStatus", json!({})).await
+}
+
+#[tauri::command]
+async fn android_open_notification_settings(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "openNotificationListenerSettings", json!({})).await
 }
 
 #[tauri::command]
@@ -1582,6 +1624,10 @@ pub fn run() {
             android_open_settings,
             android_list_device_apps,
             android_launch_device_app,
+            android_list_device_notifications,
+            android_cancel_device_notification,
+            android_notification_listener_status,
+            android_open_notification_settings,
             android_bio_status,
             android_bio_seal,
             android_bio_unseal,

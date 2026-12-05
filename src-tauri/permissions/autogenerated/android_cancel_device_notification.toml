@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-cancel-device-notification"
+description = "Enables the android_cancel_device_notification command without any pre-configured scope."
+commands.allow = ["android_cancel_device_notification"]
+
+[[permission]]
+identifier = "deny-android-cancel-device-notification"
+description = "Denies the android_cancel_device_notification command without any pre-configured scope."
+commands.deny = ["android_cancel_device_notification"]

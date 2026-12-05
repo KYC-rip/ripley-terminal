@@ -225,6 +225,12 @@
           "markdownDescription": "Enables the android_bio_unseal command without any pre-configured scope."
         },
         {
+          "description": "Enables the android_cancel_device_notification command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-cancel-device-notification",
+          "markdownDescription": "Enables the android_cancel_device_notification command without any pre-configured scope."
+        },
+        {
           "description": "Enables the android_clipboard_read command without any pre-configured scope.",
           "type": "string",
           "const": "allow-android-clipboard-read",
@@ -237,16 +243,64 @@
           "markdownDescription": "Enables the android_clipboard_write command without any pre-configured scope."
         },
         {
+          "description": "Enables the android_device_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-device-status",
+          "markdownDescription": "Enables the android_device_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_home_launcher_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-home-launcher-status",
+          "markdownDescription": "Enables the android_home_launcher_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_launch_device_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-launch-device-app",
+          "markdownDescription": "Enables the android_launch_device_app command without any pre-configured scope."
+        },
+        {
           "description": "Enables the android_list_app_icons command without any pre-configured scope.",
           "type": "string",
           "const": "allow-android-list-app-icons",
           "markdownDescription": "Enables the android_list_app_icons command without any pre-configured scope."
         },
         {
+          "description": "Enables the android_list_device_apps command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-list-device-apps",
+          "markdownDescription": "Enables the android_list_device_apps command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_list_device_notifications command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-list-device-notifications",
+          "markdownDescription": "Enables the android_list_device_notifications command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_notification_listener_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-notification-listener-status",
+          "markdownDescription": "Enables the android_notification_listener_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the android_notify command without any pre-configured scope.",
           "type": "string",
           "const": "allow-android-notify",
           "markdownDescription": "Enables the android_notify command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_open_notification_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-open-notification-settings",
+          "markdownDescription": "Enables the android_open_notification_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_open_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-open-settings",
+          "markdownDescription": "Enables the android_open_settings command without any pre-configured scope."
         },
         {
           "description": "Enables the android_open_xmradar command without any pre-configured scope.",
@@ -319,6 +373,18 @@
           "type": "string",
           "const": "allow-android-set-app-icon",
           "markdownDescription": "Enables the android_set_app_icon command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_set_home_launcher command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-set-home-launcher",
+          "markdownDescription": "Enables the android_set_home_launcher command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the android_set_immersive_status_bar command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-android-set-immersive-status-bar",
+          "markdownDescription": "Enables the android_set_immersive_status_bar command without any pre-configured scope."
         },
         {
           "description": "Enables the android_set_secure_screen command without any pre-configured scope.",
@@ -655,6 +721,36 @@
           "type": "string",
           "const": "allow-inspect-seed",
           "markdownDescription": "Enables the inspect_seed command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-close",
+          "markdownDescription": "Enables the linux_net_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_connect command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-connect",
+          "markdownDescription": "Enables the linux_net_connect command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_session_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-session-close",
+          "markdownDescription": "Enables the linux_net_session_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_session_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-session-open",
+          "markdownDescription": "Enables the linux_net_session_open command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the linux_net_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-linux-net-write",
+          "markdownDescription": "Enables the linux_net_write command without any pre-configured scope."
         },
         {
           "description": "Enables the local_ai_clear_all command without any pre-configured scope.",
@@ -1257,6 +1353,12 @@
           "markdownDescription": "Denies the android_bio_unseal command without any pre-configured scope."
         },
         {
+          "description": "Denies the android_cancel_device_notification command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-cancel-device-notification",
+          "markdownDescription": "Denies the android_cancel_device_notification command without any pre-configured scope."
+        },
+        {
           "description": "Denies the android_clipboard_read command without any pre-configured scope.",
           "type": "string",
           "const": "deny-android-clipboard-read",
@@ -1269,16 +1371,64 @@
           "markdownDescription": "Denies the android_clipboard_write command without any pre-configured scope."
         },
         {
+          "description": "Denies the android_device_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-device-status",
+          "markdownDescription": "Denies the android_device_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_home_launcher_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-home-launcher-status",
+          "markdownDescription": "Denies the android_home_launcher_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_launch_device_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-launch-device-app",
+          "markdownDescription": "Denies the android_launch_device_app command without any pre-configured scope."
+        },
+        {
           "description": "Denies the android_list_app_icons command without any pre-configured scope.",
           "type": "string",
           "const": "deny-android-list-app-icons",
           "markdownDescription": "Denies the android_list_app_icons command without any pre-configured scope."
         },
         {
+          "description": "Denies the android_list_device_apps command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-list-device-apps",
+          "markdownDescription": "Denies the android_list_device_apps command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_list_device_notifications command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-list-device-notifications",
+          "markdownDescription": "Denies the android_list_device_notifications command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_notification_listener_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-notification-listener-status",
+          "markdownDescription": "Denies the android_notification_listener_status command without any pre-configured scope."
+        },
+        {
           "description": "Denies the android_notify command without any pre-configured scope.",
           "type": "string",
           "const": "deny-android-notify",
           "markdownDescription": "Denies the android_notify command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_open_notification_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-open-notification-settings",
+          "markdownDescription": "Denies the android_open_notification_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_open_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-open-settings",
+          "markdownDescription": "Denies the android_open_settings command without any pre-configured scope."
         },
         {
           "description": "Denies the android_open_xmradar command without any pre-configured scope.",
@@ -1351,6 +1501,18 @@
           "type": "string",
           "const": "deny-android-set-app-icon",
           "markdownDescription": "Denies the android_set_app_icon command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_set_home_launcher command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-set-home-launcher",
+          "markdownDescription": "Denies the android_set_home_launcher command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the android_set_immersive_status_bar command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-android-set-immersive-status-bar",
+          "markdownDescription": "Denies the android_set_immersive_status_bar command without any pre-configured scope."
         },
         {
           "description": "Denies the android_set_secure_screen command without any pre-configured scope.",
@@ -1687,6 +1849,36 @@
           "type": "string",
           "const": "deny-inspect-seed",
           "markdownDescription": "Denies the inspect_seed command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-close",
+          "markdownDescription": "Denies the linux_net_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_connect command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-connect",
+          "markdownDescription": "Denies the linux_net_connect command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_session_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-session-close",
+          "markdownDescription": "Denies the linux_net_session_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_session_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-session-open",
+          "markdownDescription": "Denies the linux_net_session_open command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the linux_net_write command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-linux-net-write",
+          "markdownDescription": "Denies the linux_net_write command without any pre-configured scope."
         },
         {
           "description": "Denies the local_ai_clear_all command without any pre-configured scope.",

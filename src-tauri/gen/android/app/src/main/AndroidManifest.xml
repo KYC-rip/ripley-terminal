@@ -890,6 +890,19 @@
             </intent-filter>
         </activity>
 
+        <!-- Feeds active third-party Android notifications into the RipleyOS in-shell
+             bell panel + per-icon dots. Bound only after the user grants Notification
+             access; read-only snapshot + explicit dismiss, nothing persisted. -->
+        <service
+            android:name=".RosNotificationListener"
+            android:exported="false"
+            android:label="RipleyOS notifications"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <provider
           android:name=".NostrSignerContentProvider"
           android:authorities="${applicationId}.SIGN_EVENT;${applicationId}.GET_PUBLIC_KEY"

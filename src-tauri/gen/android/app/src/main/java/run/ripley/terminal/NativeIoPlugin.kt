@@ -95,6 +95,7 @@ import javax.crypto.spec.GCMParameterSpec
   var bg: String? = null
   var zoom: Double? = null
 }
+@InvokeArg class NotificationKeyArgs { lateinit var key: String }
 @InvokeArg class XappNavArgs { lateinit var url: String }
 @InvokeArg class XappHistoryArgs { lateinit var action: String }
 @InvokeArg class XappEvalArgs { lateinit var js: String }
@@ -1340,6 +1341,69 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       }
     } catch (e: Exception) {
       invoke.reject(e.message ?: "Could not launch app")
+    }
+  }
+
+  /** Snapshot of the active third-party notifications the user can see in the system
+   *  shade. Empty (not an error) when Notification access has not been granted yet. */
+  @Command fun listDeviceNotifications(invoke: Invoke) {
+    ioExecutor.execute {
+      try {
+        val svc = RosNotificationListener.current()
+        val arr = svc?.snapshotJson() ?: org.json.JSONArray()
+        invoke.resolve(
+          JSObject()
+            .put("notifications", arr)
+            .put("granted", RosNotificationListener.isAccessGranted(activity))
+            .put("connected", svc != null && RosNotificationListener.isConnected())
+        )
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "Failed to list Android notifications")
+      }
+    }
+  }
+
+  /** Dismiss one active notification (same effect as swiping it away in the system shade). */
+  @Command fun cancelDeviceNotification(invoke: Invoke) {
+    ioExecutor.execute {
+      try {
+        val a = invoke.parseArgs(NotificationKeyArgs::class.java)
+        val key = a.key.trim()
+        require(key.isNotEmpty() && key.length <= 512) { "Invalid notification key" }
+        val ok = RosNotificationListener.current()?.cancelByKey(key) ?: false
+        invoke.resolve(JSObject().put("cancelled", ok))
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "Could not dismiss notification")
+      }
+    }
+  }
+
+  /** Whether the user granted Notification access and whether the listener is bound. */
+  @Command fun notificationListenerStatus(invoke: Invoke) {
+    try {
+      invoke.resolve(
+        JSObject()
+          .put("granted", RosNotificationListener.isAccessGranted(activity))
+          .put("connected", RosNotificationListener.current() != null && RosNotificationListener.isConnected())
+      )
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Notification listener status unavailable")
+    }
+  }
+
+  /** Open Settings → Notification access so the user can grant it from the UI. */
+  @Command fun openNotificationListenerSettings(invoke: Invoke) {
+    try {
+      activity.runOnUiThread {
+        try {
+          RosNotificationListener.openAccessSettings(activity)
+          invoke.resolve(JSObject().put("opened", true))
+        } catch (e: Exception) {
+          invoke.reject(e.message ?: "Could not open notification access settings")
+        }
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not open notification access settings")
     }
   }
 }
