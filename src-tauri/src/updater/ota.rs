@@ -214,7 +214,7 @@ pub fn verify_archive_hash(bytes: &[u8], expected_hex: &str) -> bool {
 /// disk. Rejects path traversal (absolute paths, `..`, drive/UNC-ish) so a hostile
 /// archive can't reference outside the virtual root. `index.html` is expected at the
 /// archive root (the build tars the `dist/` CONTENTS, not the `dist/` dir).
-pub fn extract_tar_zst(bytes: &[u8]) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+pub fn extract_tar_zst(bytes: &[u8]) -> Result<std::collections::HashMap<String, bytes::Bytes>, String> {
     use std::io::Read;
     let decoder = zstd::stream::read::Decoder::new(bytes).map_err(|e| format!("zstd: {e}"))?;
     let mut archive = tar::Archive::new(decoder);
@@ -240,7 +240,7 @@ pub fn extract_tar_zst(bytes: &[u8]) -> Result<std::collections::HashMap<String,
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("tar read: {e}"))?;
-        out.insert(rel, buf);
+        out.insert(rel, bytes::Bytes::from(buf));
     }
     if out.is_empty() {
         return Err("archive contained no files".into());

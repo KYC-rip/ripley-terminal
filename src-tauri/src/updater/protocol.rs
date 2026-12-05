@@ -33,8 +33,10 @@ form-action 'self'; \
 frame-ancestors 'none'";
 
 /// An in-memory, verified ROS UI bundle. Built once at launch, then read-only.
+/// Bodies are `Bytes` so a per-request clone is a refcount bump, not a copy of the
+/// (multi-MB) first-screen JS/CSS.
 pub struct RosBundle {
-    files: HashMap<String, Vec<u8>>,
+    files: HashMap<String, bytes::Bytes>,
 }
 
 /// A resolved response: HTTP status, MIME type, and the body bytes to serve.
@@ -42,7 +44,7 @@ pub struct RosBundle {
 pub struct RosResponse {
     pub status: u16,
     pub content_type: &'static str,
-    pub body: Vec<u8>,
+    pub body: bytes::Bytes,
 }
 
 impl RosBundle {
@@ -59,7 +61,12 @@ impl RosBundle {
 
     #[cfg(test)]
     pub fn from_map(files: HashMap<String, Vec<u8>>) -> Self {
-        Self { files }
+        Self {
+            files: files
+                .into_iter()
+                .map(|(k, v)| (k, bytes::Bytes::from(v)))
+                .collect(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -103,7 +110,7 @@ impl RosBundle {
         RosResponse {
             status: 404,
             content_type: "text/plain",
-            body: b"not found".to_vec(),
+            body: bytes::Bytes::from_static(b"not found"),
         }
     }
 }
