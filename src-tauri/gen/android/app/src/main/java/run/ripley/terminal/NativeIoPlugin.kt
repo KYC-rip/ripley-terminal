@@ -184,6 +184,13 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   private val ioExecutor = Executors.newSingleThreadExecutor()
+
+  // Notifications are polled on their own worker thread so a heavy notification
+  // snapshot (RosNotificationListener.snapshotJson) never serializes ahead of the
+  // app-list call on ioExecutor. Before this split, DeviceAppsGrid's mount-time
+  // subscribeDeviceNotices()->refreshDeviceNotices()->android_list_device_notifications
+  // occupied the single ioExecutor and delayed android_list_device_apps by 6.7-21.4s.
+  private val notifyExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
 
   private fun mainActivity(): MainActivity? = activity as? MainActivity
@@ -1347,7 +1354,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   /** Snapshot of the active third-party notifications the user can see in the system
    *  shade. Empty (not an error) when Notification access has not been granted yet. */
   @Command fun listDeviceNotifications(invoke: Invoke) {
-    ioExecutor.execute {
+    notifyExecutor.execute {
       try {
         val svc = RosNotificationListener.current()
         val arr = svc?.snapshotJson() ?: org.json.JSONArray()
@@ -1365,7 +1372,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
 
   /** Dismiss one active notification (same effect as swiping it away in the system shade). */
   @Command fun cancelDeviceNotification(invoke: Invoke) {
-    ioExecutor.execute {
+    notifyExecutor.execute {
       try {
         val a = invoke.parseArgs(NotificationKeyArgs::class.java)
         val key = a.key.trim()
