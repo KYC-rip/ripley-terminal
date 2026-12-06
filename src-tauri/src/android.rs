@@ -1532,7 +1532,7 @@ pub fn run() {
                     );
                     let mut script = prefix.into_bytes();
                     script.extend_from_slice(include_bytes!("android/boot.js"));
-                    ("text/javascript", script, 200)
+                    ("text/javascript", bytes::Bytes::from(script), 200)
                 }
                 _ => {
                     let r = ctx
@@ -1562,13 +1562,19 @@ pub fn run() {
                                 "http://ipc.localhost https://ipc.localhost",
                             );
                         }
-                        body = text
-                            .replacen(
-                                "</head>",
-                                "<script src=\"/__android_boot.js\"></script></head>",
-                                1,
-                            )
-                            .into_bytes();
+                        // Inject the capability probe / boot shim as the FIRST thing in
+                        // <head>, before any module script, so that on a WebView below the
+                        // supported floor it can replace the unmounted black/skeleton root
+                        // with a readable "WebView too old" screen (see android/boot.js).
+                        // The meta tag records the documented minimum (Chromium/WebView 73+).
+                        let inject = "<meta name=\"ros-webview-min\" content=\"73\">\
+                                      <script src=\"/__android_boot.js\"></script>";
+                        if text.contains("<head>") {
+                            text = text.replacen("<head>", &format!("<head>{inject}"), 1);
+                        } else {
+                            text = text.replacen("</head>", &format!("{inject}</head>"), 1);
+                        }
+                        body = bytes::Bytes::from(text.into_bytes());
                     }
                     (r.content_type, body, r.status)
                 }
@@ -1579,7 +1585,7 @@ pub fn run() {
                 .header("Content-Type", mime)
                 .header("Content-Security-Policy", MOBILE_CSP)
                 .header("Cache-Control", cache_control)
-                .body(body)
+                .body(body.to_vec())
                 .unwrap()
         })
         .setup(|app| {
