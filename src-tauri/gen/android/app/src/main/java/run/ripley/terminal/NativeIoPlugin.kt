@@ -193,7 +193,11 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   private val notifyExecutor = Executors.newSingleThreadExecutor()
   private val mainHandler = Handler(Looper.getMainLooper())
 
-  private fun mainActivity(): MainActivity? = activity as? MainActivity
+  private fun mainActivity(): MainActivity? =
+    MainActivity.currentInstance()
+      ?: (activity as? MainActivity)?.takeIf { !it.isDestroyed && !it.isFinishing }
+
+  private fun hostActivity(): Activity = mainActivity() ?: activity
 
   @Command fun readClipboard(invoke: Invoke) {
     try {
@@ -314,7 +318,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
 
       if (alreadySoleActive) {
         pendingIconTarget = null
-        LauncherIcons.applyTaskDescription(activity, target)
+        LauncherIcons.applyTaskDescription(hostActivity(), target)
         invoke.resolve(JSObject().put("applied", true).put("changed", false).put("activeIcon", target.id))
         return
       }
@@ -323,7 +327,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       // currently active alias while foregrounded (or under a permission dialog) never
       // kills the running onboarding session on Android 14/15. Update Recents immediately.
       pendingIconTarget = target
-      LauncherIcons.applyTaskDescription(activity, target)
+      LauncherIcons.applyTaskDescription(hostActivity(), target)
       invoke.resolve(JSObject().put("applied", true).put("changed", true).put("activeIcon", target.id))
     } catch (e: Exception) { invoke.reject(e.message ?: "App icon switch failed") }
   }
@@ -357,11 +361,12 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       val a = invoke.parseArgs(PinShortcutArgs::class.java)
       require(Regex("^[a-z0-9_-]{1,32}$").matches(a.appId)) { "Invalid appId" }
       require(a.label.isNotBlank() && a.label.length <= 64) { "Invalid label" }
-      if (!ShortcutManagerCompat.isRequestPinShortcutSupported(activity)) {
+      val host = hostActivity()
+      if (!ShortcutManagerCompat.isRequestPinShortcutSupported(host)) {
         invoke.reject("Launcher does not support pinned shortcuts")
         return
       }
-      val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse("ripley://solo/${a.appId}"), activity, MainActivity::class.java).apply {
+      val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse("ripley://solo/${a.appId}"), host, MainActivity::class.java).apply {
         putExtra("ripley_solo_app", a.appId)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
       }
@@ -370,16 +375,16 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
           val bytes = Base64.decode(b64, Base64.DEFAULT)
           BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { IconCompat.createWithAdaptiveBitmap(it) }
         } catch (_: Exception) { null }
-      } ?: IconCompat.createWithResource(activity, R.mipmap.ic_launcher)
+      } ?: IconCompat.createWithResource(host, R.mipmap.ic_launcher)
 
-      val info = ShortcutInfoCompat.Builder(activity, "ros-solo-${a.appId}")
+      val info = ShortcutInfoCompat.Builder(host, "ros-solo-${a.appId}")
         .setShortLabel(a.label)
         .setLongLabel("${a.label} · RipleyOS")
         .setIcon(icon)
         .setIntent(launchIntent)
         .build()
       mainActivity()?.suppressNextAutoLock = true
-      val requested = ShortcutManagerCompat.requestPinShortcut(activity, info, null)
+      val requested = ShortcutManagerCompat.requestPinShortcut(host, info, null)
       invoke.resolve(JSObject().put("pinned", requested))
     } catch (e: Exception) { invoke.reject(e.message ?: "Pin shortcut failed") }
   }
@@ -448,7 +453,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       require((s == "https" || s == "http") && u.userInfo == null && args.url.length <= 2048) {
         "Only valid http(s) URLs without credentials are allowed"
       }
-      activity.startActivity(Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      hostActivity().startActivity(Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
       invoke.resolve(JSObject().put("opened", true))
     } catch (e: Exception) { invoke.reject(e.message ?: "Could not open external URL") }
   }
@@ -457,13 +462,14 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       val args = invoke.parseArgs(BrowserArgs::class.java)
       require(IsolatedBrowserActivity.allowed(args.url)) { "Public HTTPS only; Tor/local/private URLs are not supported" }
-      activity.startActivity(Intent(activity, IsolatedBrowserActivity::class.java).putExtra("url", args.url))
+      val host = hostActivity()
+      host.startActivity(Intent(host, IsolatedBrowserActivity::class.java).putExtra("url", args.url))
       invoke.resolve(JSObject().put("mode", "isolated-activity").put("walletBridge", false))
     } catch (e: Exception) { invoke.reject(e.message ?: "Browser could not open") }
   }
 
   @Command fun closeBrowser(invoke: Invoke) {
-    activity.runOnUiThread {
+    hostActivity().runOnUiThread {
       IsolatedBrowserActivity.current?.get()?.finish()
       mainActivity()?.embedClose()
       invoke.resolve(JSObject().put("closed", true))
@@ -697,14 +703,15 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         mainActivity()?.suppressNextAutoLock = false
         if (settled.compareAndSet(false, true)) invoke.resolve(obj)
       }
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
           mainActivity()?.suppressNextAutoLock = true
           if (Build.VERSION.SDK_INT >= 28) {
             // Pure AOSP framework BiometricPrompt (API 28+): zero FragmentManager / ViewModel / R8 dependency.
-            val exec = ContextCompat.getMainExecutor(activity)
+            val exec = ContextCompat.getMainExecutor(host)
             val cancel = CancellationSignal()
-            val builder = android.hardware.biometrics.BiometricPrompt.Builder(activity)
+            val builder = android.hardware.biometrics.BiometricPrompt.Builder(host)
               .setTitle(a.title.ifBlank { "Biometric unlock" })
               .apply { a.subtitle?.takeIf { it.isNotBlank() }?.let { setSubtitle(it) } }
               .setNegativeButton("Cancel", exec) { _, _ ->
@@ -810,14 +817,15 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         mainActivity()?.suppressNextAutoLock = false
         if (settled.compareAndSet(false, true)) invoke.resolve(obj)
       }
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
           mainActivity()?.suppressNextAutoLock = true
           if (Build.VERSION.SDK_INT >= 28) {
             // Pure AOSP framework BiometricPrompt (API 28+): zero FragmentManager / ViewModel / R8 dependency.
-            val exec = ContextCompat.getMainExecutor(activity)
+            val exec = ContextCompat.getMainExecutor(host)
             val cancel = CancellationSignal()
-            val builder = android.hardware.biometrics.BiometricPrompt.Builder(activity)
+            val builder = android.hardware.biometrics.BiometricPrompt.Builder(host)
               .setTitle(a.title.ifBlank { "Unlock" })
               .apply { a.subtitle?.takeIf { it.isNotBlank() }?.let { setSubtitle(it) } }
               .setNegativeButton("Use passcode", exec) { _, _ ->
@@ -923,9 +931,10 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         launchIntent
       }
       targetIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
-          activity.startActivity(targetIntent)
+          host.startActivity(targetIntent)
           invoke.resolve(JSObject().put("opened", true).put("installed", true).put("packageName", pkg))
         } catch (e: Exception) {
           invoke.reject(e.message ?: "Could not launch XMRadar")
@@ -982,10 +991,11 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       }
 
       val chooser = Intent.createChooser(sendIntent, title?.takeIf { it.isNotEmpty() } ?: "Share")
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
           mainActivity()?.suppressNextAutoLock = true
-          activity.startActivity(chooser)
+          host.startActivity(chooser)
           invoke.resolve(JSObject().put("shared", true))
         } catch (e: Exception) {
           mainActivity()?.suppressNextAutoLock = false
@@ -1121,11 +1131,12 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
             return
           }
           picker.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-          activity.runOnUiThread {
+          val host = hostActivity()
+          host.runOnUiThread {
             try {
               mainActivity()?.suppressNextAutoLock = true
               mainActivity()?.pendingDisableHomeAlias = true
-              activity.startActivity(picker)
+              host.startActivity(picker)
             } catch (_: Exception) {
               mainActivity()?.suppressNextAutoLock = false
               mainActivity()?.pendingDisableHomeAlias = false
@@ -1153,7 +1164,8 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         val fallbackIntent = resolveSystemIntent(Intent(Settings.ACTION_HOME_SETTINGS))
           ?: resolveSystemIntent(Intent(Settings.ACTION_SETTINGS))
 
-        activity.runOnUiThread {
+        val host = hostActivity()
+        host.runOnUiThread {
           var launched = false
           mainActivity()?.suppressNextAutoLock = true
           if (roleIntent != null) {
@@ -1161,14 +1173,14 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
               // RequestRoleActivity validates getCallingPackage(), so launch via Activity.startActivityForResult
               // without tying a Tauri Invoke callback to it (HomeLauncher re-entry can preempt onActivityResult).
               @Suppress("DEPRECATION")
-              activity.startActivityForResult(roleIntent, 0x5248)
+              host.startActivityForResult(roleIntent, 0x5248)
               launched = true
             } catch (_: Exception) { /* fall through to system Home Settings */ }
           }
           if (!launched && fallbackIntent != null) {
             try {
               fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-              activity.startActivity(fallbackIntent)
+              host.startActivity(fallbackIntent)
               launched = true
             } catch (_: Exception) { /* ignore */ }
           }
@@ -1218,9 +1230,10 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         ?: resolveSystemIntent(Intent(Settings.ACTION_SETTINGS))
         ?: error("Android Settings is unavailable")
       resolved.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
-          activity.startActivity(resolved)
+          host.startActivity(resolved)
           invoke.resolve(JSObject().put("opened", true))
         } catch (e: Exception) {
           invoke.reject(e.message ?: "Could not open Android settings")
@@ -1348,9 +1361,10 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         component = ComponentName(chosen.activityInfo.packageName, chosen.activityInfo.name)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
       }
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
-          activity.startActivity(launch)
+          host.startActivity(launch)
           invoke.resolve(JSObject().put("launched", true))
         } catch (e: Exception) {
           invoke.reject(e.message ?: "Could not launch app")
@@ -1411,9 +1425,10 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   /** Open Settings → Notification access so the user can grant it from the UI. */
   @Command fun openNotificationListenerSettings(invoke: Invoke) {
     try {
-      activity.runOnUiThread {
+      val host = hostActivity()
+      host.runOnUiThread {
         try {
-          RosNotificationListener.openAccessSettings(activity)
+          RosNotificationListener.openAccessSettings(host)
           invoke.resolve(JSObject().put("opened", true))
         } catch (e: Exception) {
           invoke.reject(e.message ?: "Could not open notification access settings")

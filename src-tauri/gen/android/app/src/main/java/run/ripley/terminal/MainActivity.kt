@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.ConnectivityManager
@@ -70,6 +71,17 @@ class MainActivity : TauriActivity() {
     const val EXTRA_HOME_LAUNCH = "run.ripley.terminal.HOME_LAUNCH"
     /** Long-lived policy for Vite's content-hashed /assets files (see installClientCachePolicy). */
     const val IMMUTABLE_ASSET_CACHE = "public, max-age=31536000, immutable"
+    private const val UI_BARS_PREFS = "ripley_ui_bars_v1"
+    private const val PREF_IMMERSIVE_BAR = "immersive_status_bar"
+    private const val PREF_LIGHT_BARS = "light_system_bars"
+    @Volatile private var currentRef: java.lang.ref.WeakReference<MainActivity>? = null
+
+    /** Live MainActivity instance. Tauri's PluginManager keeps NativeIoPlugin alive across
+     *  Activity recreations (configuration/cutout/relaunch), so plugin commands must resolve
+     *  the current live Activity instead of the stale constructor reference. */
+    fun currentInstance(): MainActivity? =
+      currentRef?.get()?.takeIf { !it.isDestroyed && !it.isFinishing }
+
     init {
       // Load the Rust JNI library before onCreate calls nativeSetLaunchSoloApp/nativeDeepLink
       // (WryActivity only triggers Rust's static init inside super.onCreate).
@@ -97,7 +109,8 @@ class MainActivity : TauriActivity() {
   private var insetBottom = 0
   private var insetLeft = 0
   private var insetRight = 0
-  private var immersiveStatusBar = false
+  private var immersiveStatusBar = true
+  private var lightSystemBars = false
   private var cutoutTop = 0
   private var cutoutCenterWidth = 0
   private var cutoutLeftPad = 0
@@ -188,12 +201,23 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun applySystemBars() {
+    WindowCompat.getInsetsController(window, window.decorView).apply {
+      isAppearanceLightStatusBars = lightSystemBars
+      isAppearanceLightNavigationBars = lightSystemBars
+    }
+  }
+
   fun setSystemBars(light: Boolean) {
     runOnUiThread {
-      WindowCompat.getInsetsController(window, window.decorView).apply {
-        isAppearanceLightStatusBars = light
-        isAppearanceLightNavigationBars = light
-      }
+      lightSystemBars = light
+      try {
+        getSharedPreferences(UI_BARS_PREFS, Context.MODE_PRIVATE)
+          .edit()
+          .putBoolean(PREF_LIGHT_BARS, light)
+          .apply()
+      } catch (_: Exception) { }
+      applySystemBars()
     }
   }
 
@@ -201,6 +225,12 @@ class MainActivity : TauriActivity() {
   fun setImmersiveStatusBar(enabled: Boolean) {
     runOnUiThread {
       immersiveStatusBar = enabled
+      try {
+        getSharedPreferences(UI_BARS_PREFS, Context.MODE_PRIVATE)
+          .edit()
+          .putBoolean(PREF_IMMERSIVE_BAR, enabled)
+          .apply()
+      } catch (_: Exception) { }
       handler.removeCallbacks(reapplyImmersiveRunnable)
       applyImmersiveStatusBar()
       findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
@@ -1457,10 +1487,23 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onCreate(state: Bundle?) {
+    currentRef = java.lang.ref.WeakReference(this)
     // Capture cold-start SOLO shortcut / deep link BEFORE Tauri setup creates the WebView.
     handleLaunchIntent(intent, coldStart = true)
     super.onCreate(state)
     LauncherIcons.applyTaskDescription(this)
+    // Restore last known bar preferences immediately so cold starts and Activity recreations
+    // never flash a duplicate Android status bar or wrong-contrast (white-on-light) system icons.
+    val defaultLightBars =
+      (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES
+    try {
+      val uiPrefs = getSharedPreferences(UI_BARS_PREFS, Context.MODE_PRIVATE)
+      immersiveStatusBar = uiPrefs.getBoolean(PREF_IMMERSIVE_BAR, true)
+      lightSystemBars = uiPrefs.getBoolean(PREF_LIGHT_BARS, defaultLightBars)
+    } catch (_: Exception) {
+      immersiveStatusBar = true
+      lightSystemBars = defaultLightBars
+    }
     // Edge-to-edge: the WebView reaches the screen edges; system bar insets go to ROS as
     // --sa-*, while IME (soft keyboard) pads the root bottom so composers never hide behind the keyboard.
     WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -1486,10 +1529,8 @@ class MainActivity : TauriActivity() {
     if (Build.VERSION.SDK_INT >= 29) {
       window.isNavigationBarContrastEnforced = false
     }
-    WindowCompat.getInsetsController(window, window.decorView).apply {
-      isAppearanceLightStatusBars = false
-      isAppearanceLightNavigationBars = false
-    }
+    applySystemBars()
+    applyImmersiveStatusBar()
     val content = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { v, i ->
       val b = i.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -1605,6 +1646,9 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    if (currentRef?.get() === this) {
+      currentRef = null
+    }
     handler.removeCallbacksAndMessages(null)
     pendingCameraRequest?.deny()
     pendingCameraRequest = null
@@ -1646,15 +1690,20 @@ class MainActivity : TauriActivity() {
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
-    if (hasFocus && immersiveStatusBar) {
-      scheduleImmersiveReapply()
+    if (hasFocus) {
+      applySystemBars()
+      if (immersiveStatusBar) {
+        scheduleImmersiveReapply()
+      }
     }
   }
 
   override fun onResume() {
     super.onResume()
+    currentRef = java.lang.ref.WeakReference(this)
     suppressNextAutoLock = false
     finalizePendingHomeDisable()
+    applySystemBars()
     if (immersiveStatusBar) {
       scheduleImmersiveReapply()
     }
