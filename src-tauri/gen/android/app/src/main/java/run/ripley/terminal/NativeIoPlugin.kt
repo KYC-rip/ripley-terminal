@@ -1045,8 +1045,16 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     ComponentName(activity.packageName, "${activity.packageName}.HomeLauncher")
 
   private fun isHomeAliasEnabled(): Boolean {
+    // Single source of truth: MainActivity.isHomeAliasEnabled() also treats the
+    // manifest default (never toggled) as enabled, which is what the OS does.
+    mainActivity()?.let { return it.isHomeAliasEnabled() }
     return try {
-      activity.packageManager.getComponentEnabledSetting(homeAliasComponent()) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+      when (activity.packageManager.getComponentEnabledSetting(homeAliasComponent())) {
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+        PackageManager.COMPONENT_ENABLED_STATE_DEFAULT ->
+          activity.packageManager.getActivityInfo(homeAliasComponent(), 0).enabled
+        else -> false
+      }
     } catch (_: Exception) {
       false
     }

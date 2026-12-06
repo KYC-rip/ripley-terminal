@@ -359,11 +359,20 @@ class MainActivity : TauriActivity() {
     } catch (_: Exception) { }
   }
 
-  /** True when the optional .HomeLauncher trampoline activity is enabled. */
+  /** True when the optional .HomeLauncher trampoline activity is enabled.
+   *
+   *  COMPONENT_ENABLED_STATE_DEFAULT means "use the manifest value": a never-toggled
+   *  .HomeLauncher declared android:enabled="true" is live and can hold the HOME role,
+   *  so treating DEFAULT as disabled made a fresh install report isDefaultHome=false
+   *  even when the user had just selected RipleyOS as the system Home app. */
   fun isHomeAliasEnabled(): Boolean {
     return try {
       val cn = ComponentName(packageName, "$packageName.HomeLauncher")
-      packageManager.getComponentEnabledSetting(cn) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+      when (packageManager.getComponentEnabledSetting(cn)) {
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+        PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> packageManager.getActivityInfo(cn, 0).enabled
+        else -> false
+      }
     } catch (_: Exception) {
       false
     }
