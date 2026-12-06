@@ -20,7 +20,9 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "run.ripley.terminal"
-        minSdk = 24
+        // Supported Android floor is API 26 (Android 8.0): tauri-android pulls in
+        // jackson-databind 2.15.3 which uses API 26+ reflection / BootstrapMethodError.
+        minSdk = 26
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")

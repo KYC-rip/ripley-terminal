@@ -588,13 +588,10 @@ mod tests {
         let zst = zstd::stream::encode_all(&tar_buf[..], 3).unwrap();
         let map = extract_tar_zst(&zst).unwrap();
         assert_eq!(
-            map.get("index.html").map(|v| v.as_slice()),
+            map.get("index.html").map(|v| &v[..]),
             Some(&b"<h1>ros</h1>"[..])
         );
-        assert_eq!(
-            map.get("assets/x.js").map(|v| v.as_slice()),
-            Some(&b"1"[..])
-        );
+        assert_eq!(map.get("assets/x.js").map(|v| &v[..]), Some(&b"1"[..]));
     }
 
     #[test]

@@ -871,7 +871,9 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- Optional Android Home Launcher trampoline (disabled by default so normal users are never prompted) -->
+        <!-- Product design decision: keep .HomeLauncher disabled by default (opt-in via
+             Settings -> Launcher) so installing or upgrading Ripley Terminal never triggers
+             Android's "Select a Home app" prompt for normal users. Do not flip to true. -->
         <activity
             android:name=".HomeLauncher"
             android:enabled="false"

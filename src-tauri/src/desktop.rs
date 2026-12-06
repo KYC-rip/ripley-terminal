@@ -174,7 +174,7 @@ pub fn run() {
                 None => updater::protocol::RosResponse {
                     status: 503,
                     content_type: "text/plain",
-                    body: b"ROS bundle not loaded".to_vec(),
+                    body: bytes::Bytes::from_static(b"ROS bundle not loaded"),
                 },
             };
             let mut builder = tauri::http::Response::builder()
@@ -185,7 +185,7 @@ pub fn run() {
                     .header("Content-Security-Policy", updater::protocol::ROS_CSP);
             }
             builder
-                .body(std::borrow::Cow::<'static, [u8]>::Owned(resp.body))
+                .body(std::borrow::Cow::<'static, [u8]>::Owned(resp.body.to_vec()))
                 .unwrap_or_else(|_| {
                     tauri::http::Response::new(std::borrow::Cow::Borrowed(&b""[..]))
                 })
