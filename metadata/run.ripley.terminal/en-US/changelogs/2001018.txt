@@ -1,0 +1,4 @@
+- Fix Android dual status bar and white-on-light system icon contrast after Activity recreation; seamless transparent Home status bar
+- Launcher3-parity mobile UX: bottom-sheet menus, unified search, widget picker, user folders, dock management, and Android notification mirroring with icon dots
+- Faster Android cold start (neutral launch canvas, parallel KV boot, off-main-thread bundle unpack, lazy-loaded games/locales, smaller APK)
+- Opaque mobile panels and scrims for crisp legibility, predictive back, and FLAG_SECURE hardening
