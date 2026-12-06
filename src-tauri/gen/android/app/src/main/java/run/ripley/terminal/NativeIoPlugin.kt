@@ -220,7 +220,9 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   @Command fun setSecureScreen(invoke: Invoke) {
     try {
       val a = invoke.parseArgs(SecureScreenArgs::class.java)
-      mainActivity()?.setSecureScreen(a.enabled)
+      val act = mainActivity()
+      if (act == null) { invoke.reject("no MainActivity for setSecureScreen"); return }
+      act.setSecureScreen(a.enabled)
       invoke.resolve(JSObject().put("enabled", a.enabled))
     } catch (e: Exception) { invoke.reject(e.message ?: "Secure screen update failed") }
   }
