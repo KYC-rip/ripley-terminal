@@ -20,7 +20,7 @@ if (window === window.top && window.__TAURI__ && window.__TAURI__.core) {
     if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value: {} });
     Object.defineProperty(navigator.clipboard, 'readText', { value: clipboardRead, configurable: true });
     Object.defineProperty(navigator.clipboard, 'writeText', { value: clipboardWrite, configurable: true });
-  } catch { /* WebView clipboard shim best effort */ }
+  } catch (e) { /* WebView clipboard shim best effort */ }
 
   const originalFetch = window.fetch.bind(window);
   const downloadBlobs = new Map();
