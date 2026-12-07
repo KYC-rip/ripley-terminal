@@ -1,6 +1,6 @@
 [package]
 name = "ripley-terminal"
-version = "2.1.19"
+version = "2.1.20"
 description = "Tactical Monero Desktop Wallet"
 authors = ["KYC.rip"]
 edition = "2021"
