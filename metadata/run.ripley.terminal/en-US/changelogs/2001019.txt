@@ -1,0 +1,7 @@
+Ripley Terminal v2.1.19
+
+- Linux: build AppImage/.deb/.rpm on Ubuntu 24.04 for modern WebKitGTK compatibility on Fedora/Nobara 44+
+- Linux: safe WebKitWebProcess termination recovery with crash-loop guard and self-healing Wayland fallback (sandbox intact)
+- Linux: sync desktop reduced-motion setting from GNOME GSettings and KDE Plasma 6 xdg-desktop-portal
+- Wallet: prevent crash-replaying failed wallet sessions on boot without locking out wrong-passphrase attempts
+- Updated bundled RipleyOS fallback to 02c302d0
