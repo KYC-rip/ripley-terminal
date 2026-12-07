@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-wallet-session-failure"
+description = "Enables the get_wallet_session_failure command without any pre-configured scope."
+commands.allow = ["get_wallet_session_failure"]
+
+[[permission]]
+identifier = "deny-get-wallet-session-failure"
+description = "Denies the get_wallet_session_failure command without any pre-configured scope."
+commands.deny = ["get_wallet_session_failure"]

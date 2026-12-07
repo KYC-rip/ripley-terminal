@@ -169,6 +169,24 @@ pub fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to resolve app data dir: {e}"))
 }
 
+/// Resolve the Linux app data directory BEFORE Tauri initializes GTK/WebKit
+/// (used by early Wayland crash-recovery fallback in `desktop.rs`).
+#[cfg(target_os = "linux")]
+pub fn early_data_dir() -> Option<PathBuf> {
+    if let Some(s) = PORTABLE.get() {
+        return Some(s.data.clone());
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    Some(base.join("run.ripley.terminal"))
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     if let Some(s) = PORTABLE.get() {

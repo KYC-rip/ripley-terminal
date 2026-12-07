@@ -310,3 +310,46 @@
 .animate-mascot-side {
   animation: mascot-side 12s infinite ease-in-out;
 }
+
+/* ── Reduced motion (goal #597) ──
+   Kill the two expensive compositor effects under EITHER signal: the OS/browser
+   'prefers-reduced-motion' and the app's own data-motion="off" pin (ripley-os sets
+   that attribute from the desktop reduced-motion setting). backdrop-filter blur is
+   the single most expensive effect in WebKitGTK on the reported hardware (Ultra 9
+   275HX / RTX 5090M), and the infinite pulse/spin/mascot animations force continuous
+   repaints. Entrance transitions are left alone — they are finite and cheap. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  .animate-pulse,
+  .animate-spin,
+  .animate-ping,
+  .animate-bounce,
+  .animate-mascot-front,
+  .animate-mascot-side,
+  [class*="animate-pulse"],
+  [class*="animate-spin"] {
+    animation: none !important;
+  }
+}
+
+html[data-motion="off"],
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-motion="off"] .animate-pulse,
+html[data-motion="off"] .animate-spin,
+html[data-motion="off"] .animate-ping,
+html[data-motion="off"] .animate-bounce,
+html[data-motion="off"] .animate-mascot-front,
+html[data-motion="off"] .animate-mascot-side,
+html[data-motion="off"] [class*="animate-pulse"],
+html[data-motion="off"] [class*="animate-spin"] {
+  animation: none !important;
+}

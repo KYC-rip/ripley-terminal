@@ -1878,6 +1878,104 @@ pub fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+/// Parse `gdbus call ... org.freedesktop.portal.Settings.ReadOne` stdout for
+/// `org.freedesktop.appearance reduced-motion`.
+///
+/// `gdbus` formats the GVariant reply as `(<uint32 2>,)` (modern GLib) or
+/// `(uint32 2, )` depending on version. Trimming non-digit characters off each
+/// whitespace token extracts the numeric preference cleanly across both:
+/// `0` = no preference (`false`), `1` = subtle / `2` = reduce (`true`).
+fn parse_portal_reduced_motion(stdout: &str) -> Option<bool> {
+    stdout.split_whitespace().find_map(|tok| {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | ','));
+        cleaned.parse::<u32>().ok().map(|n| n != 0)
+    })
+}
+
+/// Whether the desktop environment asks for REDUCED MOTION.
+///
+/// WebKitGTK's `prefers-reduced-motion: reduce` media query does not reliably track the
+/// desktop setting on Linux, so the renderer probes the system directly. Two sources, both
+/// read with a fixed-argv Command (no shell — the ROS windows deliberately exclude shell:*):
+///   1. GSettings `org.gnome.desktop.interface enable-animations` — "false" means animations OFF.
+///   2. xdg-desktop-portal `org.freedesktop.appearance reduced-motion` via gdbus —
+///      1 (subtle) or 2 (reduce) mean reduced; this is what KDE Plasma 6 publishes.
+/// Returns None when neither source answers (non-Linux host, tool missing, or no session
+/// bus) — callers fall back to the media-query path.
+#[tauri::command]
+pub fn get_desktop_reduced_motion() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        // 1. GSettings enable-animations.
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+        {
+            if out.status.success() {
+                let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                match value.as_str() {
+                    "false" => return Some(true),
+                    "true" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. xdg-desktop-portal Settings (KDE Plasma 6 / portal-aware compositors).
+        if let Ok(out) = std::process::Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.ReadOne",
+                "org.freedesktop.appearance",
+                "reduced-motion",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(reduced) = parse_portal_reduced_motion(&text) {
+                    return Some(reduced);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod portal_reduced_motion_tests {
+    use super::parse_portal_reduced_motion;
+
+    #[test]
+    fn parses_modern_gvariant_variant_wrapping() {
+        assert_eq!(parse_portal_reduced_motion("(<uint32 0>,)\n"), Some(false));
+        assert_eq!(parse_portal_reduced_motion("(<uint32 1>,)\n"), Some(true));
+        assert_eq!(parse_portal_reduced_motion("(<uint32 2>,)\n"), Some(true));
+    }
+
+    #[test]
+    fn parses_unwrapped_tuple_format() {
+        assert_eq!(parse_portal_reduced_motion("(uint32 0, )"), Some(false));
+        assert_eq!(parse_portal_reduced_motion("(uint32 2, )"), Some(true));
+    }
+
+    #[test]
+    fn returns_none_on_empty_or_error_output() {
+        assert_eq!(parse_portal_reduced_motion(""), None);
+        assert_eq!(parse_portal_reduced_motion("Error: GDBus.Error"), None);
+    }
+}
+
 /// Put a PNG on the system clipboard as an IMAGE.
 ///
 /// The webview cannot do this itself: WKWebView exposes a text-only clipboard, so RipleyOS's

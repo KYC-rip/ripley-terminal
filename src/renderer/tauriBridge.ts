@@ -151,6 +151,17 @@ function createTauriApi() {
       }
     },
 
+    // ── Wallet-session failure marker (goal #596) ──
+    // Persisted when a wallet session dies so the next boot shows a recovery
+    // screen instead of auto-replaying the flow that just crashed. All three
+    // are best-effort: a failure here must never break unlock itself.
+    getWalletSessionFailure: () =>
+      invoke('get_wallet_session_failure').catch(() => null),
+    recordWalletSessionFailure: (reason: string) =>
+      invoke('record_wallet_session_failure', { reason }).catch(() => null),
+    clearWalletSessionFailure: () =>
+      invoke('clear_wallet_session_failure').catch(() => {}),
+
     // ── Uplink Status ──
     // In Tauri, there's no separate engine process — the wallet connects directly.
     // Always return ONLINE so the unlock flow proceeds.

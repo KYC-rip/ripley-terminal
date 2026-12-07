@@ -46,6 +46,12 @@ ripley-vpn-broker = { path = "../broker" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Linux webview crash watch: desktop.rs uses the safe typed
+# WebViewExt::connect_web_process_terminated signal (v2_20+) on the main
+# webview. Matches the webkit2gtk 2.0.x already resolved by tauri/wry.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_20"] }
+
 [target.'cfg(all(not(target_os = "macos"), not(target_os = "android")))'.dependencies]
 # CPU fallback for the native shells on platforms where we have not enabled a
 # llama.cpp GPU backend yet. The renderer surfaces the runtime honestly.

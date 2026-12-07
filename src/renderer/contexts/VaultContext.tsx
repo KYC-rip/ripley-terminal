@@ -34,6 +34,13 @@ export interface VaultContextType {
   isLocked: boolean;
   isSending: boolean;
   hasVaultFile: boolean;
+  /** True when a PREVIOUS wallet session failed (marker at boot) — the UI shows a
+   *  recovery screen instead of auto-routing into the wallet flow. */
+  sessionFailed: boolean;
+  /** The persisted failure marker behind sessionFailed (null once cleared/absent). */
+  sessionFailure: import('../window').WalletSessionFailure | null;
+  /** User-initiated reset of the failure marker (recovery screen "Try Again"). */
+  clearSessionFailure: () => Promise<void>;
   identities: Identity[];
   activeId: string;
   isStagenet: boolean;
@@ -116,9 +123,23 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [requestedAction, setRequestedAction] = useState<string | null>(null);
   const [deepLinkData, setDeepLinkData] = useState<any>(null);
   const [monero402Challenge, setMonero402Challenge] = useState<any>(null);
+  // Wallet-session failure marker — queried once at boot; only a boot-time
+  // marker flips the recovery screen (a failed attempt in the CURRENT session
+  // records the marker for the next boot without yanking the active UI).
+  const [sessionFailed, setSessionFailed] = useState(false);
+  const [sessionFailure, setSessionFailure] = useState<import('../window').WalletSessionFailure | null>(null);
   const lastHeightRef = useRef<number>(0);
   const daemonHeightRef = useRef<number>(0);
   const isRefreshing = useRef<boolean>(false);
+  // Bump per unlock() run so a superseded poll loop cancels immediately.
+  const unlockRunIdRef = useRef<number>(0);
+
+  // Auth typos, invalid user inputs, and superseded/cancelled attempts must NOT
+  // persist a crash-recovery marker that shows the recovery screen on next boot.
+  const isNonCrashWalletError = (err: unknown): boolean => {
+    const msg = String((err as { message?: unknown })?.message ?? err ?? '');
+    return /\b(invalid password|incorrect passphrase|wrong password|invalid seed|invalid mnemonic|invalid address|invalid view key|unlock_superseded|cancelled|canceled)\b/i.test(msg);
+  };
 
   const determineSyncStatus = useCallback((height: number, daemonH: number) => {
     if (daemonH > 0) {
@@ -352,6 +373,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     restoreHeight?: number,
     seedLanguage?: string
   ) => {
+    const runId = ++unlockRunIdRef.current;
     setIsInitializing(true);
     addLog("🛡️ Waiting for darknet uplink to stabilize...", "process");
     try {
@@ -365,13 +387,19 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
         await new Promise(r => setTimeout(r, 3000)); // Give engine some buffer time to change state
       }
 
-      for (let i = 0; i < 20; i++) {
+      // Progressive backoff (8 checks, ~25 s worst case) instead of a fixed
+      // 20x3 s (60 s) hang, and cancelable when superseded by a newer unlock.
+      const uplinkDelays = [1000, 2000, 3000, 3000, 4000, 4000, 5000, 5000];
+      for (let i = 0; i < uplinkDelays.length; i++) {
         uplink = await window.api.getUplinkStatus();
         if (uplink.status === 'ONLINE') break;
         if (uplink.status === 'ERROR') throw new Error(uplink.error || "Engine failed to start.");
 
-        addLog(`⏳ Uplink bootstrapping... (Attempt ${i + 1}/20)`, "warning");
-        await new Promise(r => setTimeout(r, 3000));
+        addLog(`⏳ Uplink bootstrapping... (Attempt ${i + 1}/${uplinkDelays.length})`, "warning");
+        await new Promise(r => setTimeout(r, uplinkDelays[i]));
+        if (unlockRunIdRef.current !== runId) {
+          throw new Error("UNLOCK_SUPERSEDED: a newer unlock attempt replaced this one.");
+        }
       }
 
       if (!uplink || uplink.status !== 'ONLINE') {
@@ -472,12 +500,18 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       setHasVaultFile(true);
       setIsLocked(false);
       setIsInitializing(false);
+      await window.api.clearWalletSessionFailure?.().catch(() => { });
+      setSessionFailed(false);
+      setSessionFailure(null);
       addLog("✅ Vault unlocked. Synchronizing with network...", "success");
 
     } catch (e: any) {
       addLog(`❌ FATAL: ${e.message}`, 'error');
       setIsInitializing(false);
       setIsLocked(true);
+      if (!isNonCrashWalletError(e)) {
+        try { await window.api.recordWalletSessionFailure?.(String(e?.message ?? e)); } catch { /* best-effort */ }
+      }
       throw e;
     }
   }, [activeId, identities, addLog]);
@@ -513,11 +547,17 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       setHasVaultFile(true);
       setIsLocked(false);
       setIsInitializing(false);
+      await window.api.clearWalletSessionFailure?.().catch(() => { });
+      setSessionFailed(false);
+      setSessionFailure(null);
       addLog('✅ View-only wallet open — incoming funds only. Synchronizing with network...', 'success');
     } catch (e: any) {
       addLog(`❌ FATAL: ${e.message}`, 'error');
       setIsInitializing(false);
       setIsLocked(true);
+      if (!isNonCrashWalletError(e)) {
+        try { await window.api.recordWalletSessionFailure?.(String(e?.message ?? e)); } catch { /* best-effort */ }
+      }
       throw e;
     }
   }, [identities, addLog]);
@@ -622,20 +662,29 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const loadIdentities = async () => {
       try {
-        const [ids, current] = await Promise.all([
+        const [ids, current, failure] = await Promise.all([
           window.api.getIdentities(),
-          window.api.getActiveIdentity()
+          window.api.getActiveIdentity(),
+          window.api.getWalletSessionFailure?.().catch(() => null) ?? Promise.resolve(null),
         ]);
         const validIds = ids || [];
         setIdentities(validIds);
         const nextActiveId = current || (validIds.length > 0 ? validIds[0].id : '');
         setActiveId(nextActiveId);
         setHasVaultFile(validIds.length > 0 && !!nextActiveId);
+        setSessionFailure(failure ?? null);
+        setSessionFailed(!!failure);
       } catch (err) { console.warn('[Vault] Failed to load identities:', err); } finally {
         setIsAppLoading(false);
       }
     };
     loadIdentities();
+  }, []);
+
+  const clearSessionFailure = useCallback(async () => {
+    try { await window.api.clearWalletSessionFailure?.(); } catch { /* best-effort */ }
+    setSessionFailed(false);
+    setSessionFailure(null);
   }, []);
 
   const rescan = useCallback(async (height: number) => {
@@ -764,6 +813,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     accounts, selectedAccountIndex,
     balance, isViewOnly, address, subaddresses, status, logs, txs, currentHeight, totalHeight, syncPercent, nodeLabel,
     isAppLoading, isInitializing, isLocked, isSending, hasVaultFile, identities, activeId, isStagenet,
+    sessionFailed, sessionFailure, clearSessionFailure,
     unlock, importViewOnly, lock, purgeIdentity, sendXmr, refresh, createSubaddress, renameIdentity, outputs, setSelectedAccountIndex, addLog,
     rescan, renameAccount, churn, splinter, vanishCoin, vanishSubaddress, setSubaddressLabel, switchIdentity,
     createAccount, sendMulti, getFeeEstimates,
@@ -775,6 +825,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     accounts, selectedAccountIndex, balance, address, subaddresses, status, logs, txs,
     currentHeight, totalHeight, syncPercent, nodeLabel, isAppLoading, isInitializing, isLocked,
     isSending, hasVaultFile, identities, activeId, isStagenet, outputs,
+    sessionFailed, sessionFailure, clearSessionFailure,
     unlock, importViewOnly, lock, purgeIdentity, sendXmr, refresh, createSubaddress, renameIdentity, setSelectedAccountIndex, addLog,
     rescan, renameAccount, churn, splinter, vanishCoin, vanishSubaddress, setSubaddressLabel, switchIdentity,
     createAccount, sendMulti, getFeeEstimates, requestedAction, setRequestedAction,

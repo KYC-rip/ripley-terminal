@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-record-wallet-session-failure"
+description = "Enables the record_wallet_session_failure command without any pre-configured scope."
+commands.allow = ["record_wallet_session_failure"]
+
+[[permission]]
+identifier = "deny-record-wallet-session-failure"
+description = "Denies the record_wallet_session_failure command without any pre-configured scope."
+commands.deny = ["record_wallet_session_failure"]

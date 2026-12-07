@@ -72,6 +72,14 @@ export interface WalletActionResponse {
   };
 }
 
+/** Persisted wallet-session failure marker (goal #596, session_guard.rs — serde keeps
+ *  the Rust snake_case field names). null/absent = no recorded failure. */
+export interface WalletSessionFailure {
+  failed_at: number;
+  consecutive_failures: number;
+  last_reason: string;
+}
+
 export interface IApi {
   // --- VPN (native host only; absent in the legacy Electron shell) ---
   vpnStatus?: () => Promise<Record<string, unknown>>;
@@ -118,6 +126,11 @@ export interface IApi {
 
   // --- Core Wallet Operations (Delegated to RPC) ---
   walletAction: (action: 'create' | 'open' | 'close' | 'hard-close' | 'label_account' | 'mnemonic' | 'keys', payload?: { name?: string; pwd?: string, seed?: string, height?: number, language?: string, account_index?: number, label?: string }) => Promise<WalletActionResponse>;
+
+  // --- Wallet-session failure marker (native host only; absent in the legacy Electron shell) ---
+  getWalletSessionFailure?: () => Promise<WalletSessionFailure | null>;
+  recordWalletSessionFailure?: (reason: string) => Promise<WalletSessionFailure | null>;
+  clearWalletSessionFailure?: () => Promise<void>;
 
   // --- Engine Telemetry ---
   getUplinkStatus: () => Promise<EngineStatus>;

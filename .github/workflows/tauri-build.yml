@@ -29,7 +29,10 @@ jobs:
           - platform: macos-latest      # universal-apple-darwin — verified locally: 15 MB dmg
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             args: '--target universal-apple-darwin'
-          - platform: ubuntu-22.04       # Linux AppImage + .deb (22.04 → broad glibc compat)
+          - platform: ubuntu-24.04       # Linux AppImage + .deb (24.04 → newer bundled
+                                         # WebKitGTK/GTK stack; 22.04's 2022-era bundled
+                                         # WebKit aborted in the WebProcess on Fedora 44
+                                         # hosts — RipleyOS #594)
             rust_target: x86_64-unknown-linux-gnu
             args: ''
           - platform: windows-latest     # NSIS .exe + .msi
@@ -45,7 +48,7 @@ jobs:
       # RUNTIME. Verify self-containment on Debian 13 / trixie (Whonix workstation) —
       # if the target lacks libwebkit2gtk-4.1, either require it or bundle it.
       - name: Install Linux build deps
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \

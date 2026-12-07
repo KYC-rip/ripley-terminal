@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 #[tauri::command]
 pub async fn create_wallet(
+    app: AppHandle,
     state: State<'_, WalletState>,
     name: String,
     password: String,
@@ -31,6 +32,9 @@ pub async fn create_wallet(
     let mnemonic = state
         .create_wallet(&name, &password, seed.as_deref(), restore_height)
         .await?;
+    if let Ok(dir) = crate::paths::data_dir(&app) {
+        crate::wallet::session_guard::clear_failure(&dir);
+    }
     Ok(serde_json::json!({ "success": true, "seed": mnemonic }))
 }
 
@@ -56,6 +60,9 @@ pub async fn open_wallet(
     if state.is_active_identity(&name).await && state.has_scanner().await {
         state.restore_spend_key(&name, &password).await?;
         refresh_pool(&app, &state, &pool, &name, &password).await;
+        if let Ok(dir) = crate::paths::data_dir(&app) {
+            crate::wallet::session_guard::clear_failure(&dir);
+        }
         emit_log(
             &app,
             "Wallet",
@@ -124,6 +131,9 @@ pub async fn open_wallet(
     }
 
     refresh_pool(&app, &state, &pool, &name, &password).await;
+    if let Ok(dir) = crate::paths::data_dir(&app) {
+        crate::wallet::session_guard::clear_failure(&dir);
+    }
 
     Ok(serde_json::json!({ "success": true }))
 }
@@ -2778,6 +2788,44 @@ pub async fn import_signed_transfer(
     let result = broadcast_and_commit(&app, &state, signed, join_key.clone()).await;
     state.clear_offline_meta(&join_key).await;
     result
+}
+
+// ── Wallet-session failure marker ──
+//
+// Persisted when a wallet session dies (fatal unlock/open error in the renderer,
+// or WebKitWebProcess termination — see desktop.rs crash watch). The renderer
+// queries it at boot to skip auto-replaying the crashed flow, and the watch-tier
+// boot scan is gated on it.
+
+/// Read the persisted wallet-session failure marker (None = no recorded failure).
+#[tauri::command]
+pub fn get_wallet_session_failure(
+    app: AppHandle,
+) -> Option<crate::wallet::session_guard::WalletSessionFailure> {
+    let Ok(dir) = crate::paths::data_dir(&app) else {
+        return None;
+    };
+    crate::wallet::session_guard::load_failure(&dir)
+}
+
+/// Record a failed wallet session; returns the updated failure state.
+#[tauri::command]
+pub fn record_wallet_session_failure(
+    app: AppHandle,
+    reason: String,
+) -> crate::wallet::session_guard::WalletSessionFailure {
+    let Ok(dir) = crate::paths::data_dir(&app) else {
+        return crate::wallet::session_guard::WalletSessionFailure::default();
+    };
+    crate::wallet::session_guard::record_failure(&dir, &reason)
+}
+
+/// Clear the wallet-session failure marker (successful unlock or user reset).
+#[tauri::command]
+pub fn clear_wallet_session_failure(app: AppHandle) {
+    if let Ok(dir) = crate::paths::data_dir(&app) {
+        crate::wallet::session_guard::clear_failure(&dir);
+    }
 }
 
 #[cfg(test)]

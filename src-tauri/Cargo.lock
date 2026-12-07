@@ -6213,6 +6213,7 @@ dependencies = [
  "tokio-socks",
  "tor-config-path",
  "tor-rtcompat",
+ "webkit2gtk",
  "webpki-roots 0.26.11",
  "zeroize",
  "zstd",

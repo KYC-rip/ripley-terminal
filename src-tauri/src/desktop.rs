@@ -82,28 +82,49 @@ pub fn emit_sync_status(
     }));
 }
 
-/// Work around WebKitGTK triggering NVIDIA's Wayland EGL path during startup.
+/// Work around WebKitGTK instability on Wayland sessions.
 ///
-/// `WEBKIT_DISABLE_DMABUF_RENDERER` alone is not enough on some current
-/// NVIDIA/Wayland stacks: WebKitGTK still creates a Wayland EGL display and the
-/// driver can segfault before Tauri gets a window on screen. If XWayland is
-/// available, make GTK choose it before GTK/WebKit initialization. Leave every
-/// explicit user choice intact, and keep native Wayland for non-NVIDIA systems.
+///  * `WEBKIT_DISABLE_DMABUF_RENDERER=1` — avoids the fragile dmabuf FD-passing
+///    path between WebKitGTK and Wayland compositors (KWin / Mesa / NVIDIA).
+///  * `WEBKIT_DISABLE_COMPOSITING_MODE=1` — self-healing fallback enabled ONLY
+///    when a prior WebProcess/wallet-session failure marker exists on disk, so
+///    healthy hosts keep GPU compositing while crashing hosts drop into safe
+///    software compositing automatically on next launch.
+///  * `GDK_BACKEND=x11` — stays NVIDIA+Wayland+XWayland-gated to avoid the
+///    NVIDIA Wayland EGL startup segfault without degrading non-NVIDIA Wayland.
+///
+/// The WebKit bubblewrap sandbox is NEVER disabled. Every explicit user env var
+/// choice is left intact.
 #[cfg(target_os = "linux")]
 fn configure_linux_webview_environment() {
     let wayland_session = std::env::var("XDG_SESSION_TYPE")
         .map(|session| session.eq_ignore_ascii_case("wayland"))
         .unwrap_or(false)
         || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let nvidia_loaded = std::path::Path::new("/proc/driver/nvidia/version").exists()
-        || std::path::Path::new("/sys/module/nvidia").exists();
 
-    if !wayland_session || !nvidia_loaded {
+    if !wayland_session {
         return;
     }
 
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
+    // Self-healing software compositing fallback: only engage if a prior
+    // session failure marker is present on disk and the user didn't override.
+    if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+        if let Some(dir) = paths::early_data_dir() {
+            if wallet::session_guard::load_failure(&dir).is_some() {
+                std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+                eprintln!("[linux] Prior session failure marker detected; enabling WEBKIT_DISABLE_COMPOSITING_MODE=1 fallback");
+            }
+        }
+    }
+
+    let nvidia_loaded = std::path::Path::new("/proc/driver/nvidia/version").exists()
+        || std::path::Path::new("/sys/module/nvidia").exists();
+    if !nvidia_loaded {
+        return;
     }
 
     // `DISPLAY` is provided by XWayland on normal KDE/GNOME Wayland sessions.
@@ -117,6 +138,113 @@ fn configure_linux_webview_environment() {
         eprintln!("[linux] NVIDIA + Wayland detected; using XWayland for WebKitGTK stability");
     } else if !xwayland_available {
         eprintln!("[linux] NVIDIA + Wayland detected but no XWayland display is available; keeping the configured GDK backend");
+    }
+}
+
+/// Timestamp (unix seconds) of the last WebProcess-death recovery, preventing
+/// duplicate failure markers from rapid back-to-back signals. 0 = never recovered.
+#[cfg(target_os = "linux")]
+static WEBPROCESS_LAST_RECOVERY_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Number of automatic reloads performed for dead WebKitWebProcesses in this
+/// process lifetime, capped to prevent infinite reload loops on persistent crashes.
+#[cfg(target_os = "linux")]
+static WEBPROCESS_AUTO_RELOADS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+const MAX_WEBPROCESS_AUTO_RELOADS: u32 = 2;
+
+/// Claim the recovery slot for a WebProcess termination (15 s dedup window).
+#[cfg(target_os = "linux")]
+fn claim_webprocess_recovery() -> bool {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    loop {
+        let prev = WEBPROCESS_LAST_RECOVERY_SECS.load(Ordering::Acquire);
+        if now.saturating_sub(prev) < 15 {
+            return false;
+        }
+        if WEBPROCESS_LAST_RECOVERY_SECS
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Watch the main webview's WebKitWebProcess for unexpected termination.
+///
+/// Uses webkit2gtk's safe typed `web-process-terminated` signal (handles
+/// SIGABRT/SIGSEGV crashes, SIGKILL, and OOM kills). On termination we
+/// synchronously persist the wallet-session failure marker BEFORE reloading so
+/// the reloaded UI immediately observes it and skips auto-replaying the wallet
+/// flow, capped at [`MAX_WEBPROCESS_AUTO_RELOADS`] reloads per process lifetime.
+#[cfg(target_os = "linux")]
+fn install_webview_crash_watch(app: &tauri::App) {
+    use std::sync::atomic::Ordering;
+    use tauri::Manager;
+    use webkit2gtk::{WebProcessTerminationReason, WebViewExt};
+
+    let Some(webview) = MAIN_WINDOW_LABELS
+        .iter()
+        .find_map(|label| app.get_webview(label))
+    else {
+        log::warn!("[webview] no main webview yet — crash watch NOT installed (call after window build)");
+        return;
+    };
+
+    let app_handle: AppHandle = app.handle().clone();
+    if let Err(e) = webview.with_webview(move |platform_webview| {
+        let wv = platform_webview.inner();
+        wv.connect_web_process_terminated(move |web_view, reason| {
+            if reason == WebProcessTerminationReason::TerminatedByApi {
+                return;
+            }
+            if !claim_webprocess_recovery() {
+                return;
+            }
+            let reason_text = match reason {
+                WebProcessTerminationReason::Crashed => "WebKitWebProcess crashed",
+                WebProcessTerminationReason::ExceededMemoryLimit => {
+                    "WebKitWebProcess exceeded memory limit (OOM)"
+                }
+                _ => "WebKitWebProcess terminated unexpectedly",
+            };
+            log::error!("[webview] {reason_text} — recording failure marker");
+
+            // Persist synchronously BEFORE reloading so the reloaded renderer
+            // immediately reads the marker via `get_wallet_session_failure`.
+            if let Ok(dir) = crate::paths::data_dir(&app_handle) {
+                let state = crate::wallet::session_guard::record_failure(&dir, reason_text);
+                crate::emit_log(
+                    &app_handle,
+                    "Wallet",
+                    "error",
+                    &format!(
+                        "💥 The web content process terminated ({reason_text}). Consecutive failures: {}. Reloading interface — use recovery if the wallet does not resume.",
+                        state.consecutive_failures
+                    ),
+                );
+            }
+
+            let prior_reloads = WEBPROCESS_AUTO_RELOADS.fetch_add(1, Ordering::AcqRel);
+            if prior_reloads < MAX_WEBPROCESS_AUTO_RELOADS {
+                web_view.reload();
+            } else {
+                log::error!(
+                    "[webview] auto-reload cap ({MAX_WEBPROCESS_AUTO_RELOADS}) reached; leaving recovery to next launch"
+                );
+            }
+        });
+        log::info!("[webview] WebProcess termination watch installed on main window");
+    }) {
+        log::warn!("[webview] failed to attach WebProcess termination watch: {e}");
     }
 }
 
@@ -396,6 +524,12 @@ pub fn run() {
             }
             main_win.build()?;
 
+            // Linux: watch the WebKitWebProcess for unexpected termination
+            // (crash / OOM kill) AFTER the main window is built so the webview
+            // exists. Persists a failure marker synchronously before reloading.
+            #[cfg(target_os = "linux")]
+            install_webview_crash_watch(app);
+
             if let Some(root) = paths::portable_root() {
                 #[cfg(target_os = "macos")]
                 let note = " (macOS note: main WKWebView cache/localStorage remains in macOS container; all auxiliary windows use ephemeral stores and all wallet/Tor/KV/AI/VPN-profile/OTA state is portable)";
@@ -433,6 +567,25 @@ pub fn run() {
                 wallet::device_key::init_file_key(&watch_boot);
                 if !crate::wallet::scanner::read_config_bool(&watch_boot, "watchSync") {
                     return;
+                }
+
+                // A recently-failed wallet session (crashed WebProcess or fatal
+                // unlock/open failure) must not auto-trigger wallet work at boot;
+                // after repeated failures retry at most once per 24 h.
+                if let Ok(dir) = paths::data_dir(&watch_boot) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if !wallet::session_guard::boot_scan_allowed(&dir, now) {
+                        emit_log(
+                            &watch_boot,
+                            "Wallet",
+                            "info",
+                            "👁 Watch sync skipped at startup — the previous wallet session failed; resolve it on the recovery screen first.",
+                        );
+                        return;
+                    }
                 }
 
                 // Give the desktop shell time to become visible before placing any
@@ -521,6 +674,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::system::clipboard_write_image,
             commands::system::app_version,
+            commands::system::get_desktop_reduced_motion,
             commands::system::capture_window_png,
             // Wallet lifecycle
             commands::wallet::create_wallet,
@@ -565,6 +719,10 @@ pub fn run() {
             commands::wallet::check_tx_proof,
             // Sync
             commands::wallet::get_sync_status,
+            // Wallet-session failure marker
+            commands::wallet::get_wallet_session_failure,
+            commands::wallet::record_wallet_session_failure,
+            commands::wallet::clear_wallet_session_failure,
             commands::wallet::refresh,
             commands::wallet::set_vigil_hot,
             commands::wallet::verify_password,
@@ -792,6 +950,7 @@ mod ipc_manifest_tests {
         let ros_only = [
             "allow-ros-native-fetch-bytes",
             "allow-app-version",
+            "allow-get-desktop-reduced-motion",
             "allow-wallpaper-save",
             "allow-wallpaper-url",
             "allow-wallpaper-clear",

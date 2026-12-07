@@ -16,6 +16,10 @@ const APP_COMMANDS: &[&str] = &[
     "close_wallet",
     "get_mnemonic",
     "get_wallet_keys",
+    // Wallet-session failure marker (goal #596)
+    "get_wallet_session_failure",
+    "record_wallet_session_failure",
+    "clear_wallet_session_failure",
     // Account operations
     "get_accounts",
     "create_account",
@@ -86,6 +90,8 @@ const APP_COMMANDS: &[&str] = &[
     // shell version for the Feedback app, and the rev-addressed wallpaper file store.
     "ros_native_fetch_bytes",
     "app_version",
+    // Desktop reduced-motion probe for the ROS windows (goal #597; gsettings/gdbus, fixed argv).
+    "get_desktop_reduced_motion",
     "wallpaper_save",
     "wallpaper_url",
     "wallpaper_clear",

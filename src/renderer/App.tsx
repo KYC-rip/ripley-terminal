@@ -53,7 +53,7 @@ function MainApp() {
   const vault = useVault();
   const {
     address, logs, status, isAppLoading, isInitializing, syncPercent, currentHeight, totalHeight, isLocked, unlock, importViewOnly, lock, purgeIdentity,
-    hasVaultFile, identities, activeId, switchIdentity
+    hasVaultFile, identities, activeId, switchIdentity, sessionFailed, sessionFailure, clearSessionFailure
   } = vault;
 
   const fmtLogTime = (ts: number) => {
@@ -331,6 +331,47 @@ function MainApp() {
       <div className="flex flex-col items-center justify-center min-h-screen bg-xmr-base text-xmr-green font-mono p-10 relative overflow-hidden">
         <Shield size={48} className="animate-pulse mb-6 text-xmr-green" />
         <div className="text-xs text-xmr-dim uppercase tracking-[0.4em] animate-pulse">Establishing_Uplink...</div>
+      </div>
+    );
+  }
+
+  // 1b. Recovery screen (goal #596): the PREVIOUS wallet session failed (persisted
+  // marker). Offer an explicit reset instead of auto-routing into the wallet flow
+  // that just crashed — the user chooses when to try again.
+  if (isLocked && sessionFailed) {
+    const failedAt = sessionFailure?.failed_at ? new Date(sessionFailure.failed_at * 1000).toLocaleString() : 'an earlier session';
+    return (
+      <div className="relative min-h-screen bg-xmr-base text-xmr-green font-mono overflow-hidden">
+        <SkinOverlay config={appConfig} />
+        <div className="relative z-10 flex flex-col items-center justify-center min-h-screen p-10 text-center">
+          <div className="w-16 h-16 rounded-full border-2 border-xmr-accent/60 flex items-center justify-center mb-6">
+            <Lock size={28} className="text-xmr-accent" />
+          </div>
+          <div className="text-sm font-black uppercase tracking-[0.3em] mb-3">Wallet Session Recovery</div>
+          <p className="text-[11px] text-xmr-dim max-w-md leading-relaxed mb-2">
+            The last wallet session ended unexpectedly{failedAt !== 'an earlier session' ? ` (${failedAt})` : ''}.
+            To avoid repeating the failure, the wallet was not reopened automatically.
+          </p>
+          {sessionFailure?.last_reason && (
+            <p className="text-[10px] text-xmr-dim/80 max-w-md mb-2 break-all">
+              Last reason: {sessionFailure.last_reason}
+            </p>
+          )}
+          <p className="text-[10px] text-xmr-dim/60 max-w-md mb-8">
+            Consecutive failed sessions: {sessionFailure?.consecutive_failures ?? 1}
+          </p>
+          <div className="flex gap-3">
+            <button
+              onClick={() => { void clearSessionFailure(); }}
+              className="px-6 py-3 border border-xmr-green/40 text-[11px] font-black uppercase tracking-[0.2em] hover:bg-xmr-green/10 transition-colors cursor-pointer"
+            >
+              Try Again
+            </button>
+          </div>
+          <p className="text-[9px] text-xmr-dim/50 mt-6 max-w-sm">
+            "Try Again" resets the failure marker and returns you to the unlock screen. Your wallet files are untouched.
+          </p>
+        </div>
       </div>
     );
   }

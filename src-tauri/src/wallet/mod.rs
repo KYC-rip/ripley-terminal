@@ -9,6 +9,7 @@ pub mod offline;
 pub mod owner;
 pub mod reqwest_transport;
 pub mod scanner;
+pub mod session_guard;
 pub mod state;
 pub mod storage;
 pub mod sync_pool;
