@@ -151,6 +151,7 @@ pub fn default_config() -> serde_json::Value {
         "systemProxyAddress": "",
         "network": "mainnet",
         "customNodeAddress": "",
+        "stagenetNodeUrl": "",
         "autoLockMinutes": 10,
         "show_scanlines": true,
         "hide_zero_balances": false,
@@ -837,6 +838,31 @@ pub async fn save_config_and_reload(
     save_config(app.clone(), config).await?;
 
     let state = app.state::<WalletState>();
+    let pool = app.state::<crate::wallet::SyncPool>();
+
+    // Switching chain network (Mainnet ↔ Stagenet) must NEVER keep the old
+    // chain's resident outputs/height/scanner alive on the new chain. Flush the
+    // old chain's isolated cache, close the resident session cleanly, stop the
+    // background pool, and notify the renderer to re-unlock on the new chain.
+    if let Some((prev, next)) = state.switch_network_if_changed().await {
+        pool.stop_all().await;
+        crate::emit_log(
+            &app,
+            "Network",
+            "info",
+            &format!(
+                "🔀 Chain network switched ({prev:?} → {next:?}) — wallet closed cleanly; unlock again to sync the new chain."
+            ),
+        );
+        crate::emit_log(
+            &app,
+            "WALLET_STATE",
+            "info",
+            "{\"locked\":true,\"reason\":\"network-switch\"}",
+        );
+        return Ok(());
+    }
+
     if !state.is_locked().await {
         let height = state.get_scan_height().await;
         crate::emit_log(
@@ -850,7 +876,6 @@ pub async fn save_config_and_reload(
 
     // Apply the "Sync all wallets" setting immediately: reconcile the background
     // pool with the (possibly just-changed) toggle.
-    let pool = app.state::<crate::wallet::SyncPool>();
     match state.active_session().await {
         Some((id, pw)) => {
             crate::commands::wallet::refresh_pool(&app, &state, &pool, &id, &pw).await

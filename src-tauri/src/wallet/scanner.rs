@@ -112,6 +112,52 @@ fn read_config_str(app: &AppHandle, key: &str) -> Option<String> {
         .and_then(|v| v.get(key).and_then(|m| m.as_str()).map(String::from))
 }
 
+/// The chain network selected in config.json — "mainnet" | "stagenet".
+/// Returns None when config.json is absent or carries no valid "network" key,
+/// so callers can keep their own default (production: Mainnet; the
+/// ROS_ANDROID_OFFLINE_STAGENET debug host: Stagenet). Anything unrecognised
+/// is treated as absent rather than guessed.
+pub(crate) fn config_network(app: &AppHandle) -> Option<&'static str> {
+    match read_config_str(app, "network") {
+        Some(v) if v.trim().eq_ignore_ascii_case("stagenet") => Some("stagenet"),
+        Some(v) if v.trim().eq_ignore_ascii_case("mainnet") => Some("mainnet"),
+        _ => None,
+    }
+}
+
+/// RingCT scan floor for the selected chain network. Stagenet launched after
+/// RingCT was mandatory, so its whole chain is scannable — clamping to
+/// mainnet's 1_220_516 would skip nearly every stagenet block.
+fn ringct_floor(network: Option<&str>) -> u64 {
+    if network == Some("stagenet") {
+        0
+    } else {
+        RINGCT_FORK_HEIGHT
+    }
+}
+
+/// Known-dead stagenet clearnet nodes: they accept TCP but serve nothing at
+/// protocol level (finding #793 — TLS handshake reads 0 bytes, curl rc=52).
+/// The BUNDLED resources/nodes.json was pruned to kyc.rip-only in 3563cb1, but
+/// the GitHub-main copy fetched first by `load_pool_nodes` still lists all three,
+/// so the device kept racing dead nodes for every stagenet connect/sweep. Prune
+/// them app-side regardless of which nodes.json copy wins (GitHub, cache, bundled).
+const DEAD_STAGENET_NODES: &[&str] = &[
+    "xmr-lux.boldsuck.org:38081",
+    "node.sethforprivacy.com:38089",
+    "node2.sethforprivacy.com:38089",
+];
+
+/// Match a normalized clearnet URL (`scheme://host:port/path…`) against the
+/// dead-node list by authority (host:port), scheme- and case-insensitive.
+fn is_dead_stagenet_node(url: &str) -> bool {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    DEAD_STAGENET_NODES
+        .iter()
+        .any(|dead| authority.eq_ignore_ascii_case(dead))
+}
+
 /// Parse nodes for a given network + section ("clearnet" | "tor") from nodes.json.
 ///
 /// Clearnet addresses keep their scheme (bare `host:port` defaults to `http://`);
@@ -136,6 +182,12 @@ fn parse_nodes(parsed: &serde_json::Value, network: &str, section: &str) -> Vec<
                             // the only nodes that survive DPI-filtered networks (plain
                             // HTTP on 18081/18089 gets reset; TLS on 443 passes).
                             let url = super::fetch_health::clearnet_url(addr_str);
+                            // Dead stagenet direct nodes are filtered from whichever
+                            // nodes.json copy won (GitHub main still lists them —
+                            // see DEAD_STAGENET_NODES).
+                            if network == "stagenet" && is_dead_stagenet_node(&url) {
+                                continue;
+                            }
                             nodes.push((label.clone(), url));
                         } else {
                             // Tor / .onion: verbatim host:port (ArtiTransport parses it)
@@ -267,21 +319,59 @@ impl DaemonConnector for CustomProxyConnector {
 // Set to Some(("label", "url")) to force a specific node for testing
 const FORCE_NODE: Option<(&str, &str)> = None;
 
+/// Pure node-override selection rule (unit-tested): while STAGENET is the
+/// configured network, `stagenetNodeUrl` pins the app to a full (non-restricted)
+/// node — e.g. a local monerod reached from the emulator at http://10.0.2.2:38081
+/// — because the only public stagenet node (rpc-stagenet.kyc.rip) cannot serve
+/// get_outs.bin/get_o_indexes.bin or route send_raw_transaction at all (finding
+/// #848 / fact #852), so send/churn need a user-run node. The network-scoped key
+/// wins over the global pin on stagenet; otherwise the network-agnostic
+/// `customNodeAddress` applies; empty/whitespace means "no pin".
+pub(crate) fn pick_node_override(
+    network: Option<&str>,
+    stagenet_url: &str,
+    custom: &str,
+) -> Option<String> {
+    if network == Some("stagenet") {
+        let t = stagenet_url.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let t = custom.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// The node override active for the current config. Everything that resolves
+/// nodes goes through here (directly or via `load_nodes`), so the pin threads
+/// through BOTH the BlockScanner connect path and the churn/broadcast path
+/// (`sweep_with_failover`) as well as the send path (`prepare_with_failover`).
+pub(crate) fn active_node_override(app: &AppHandle) -> Option<String> {
+    pick_node_override(
+        config_network(app),
+        read_config_str(app, "stagenetNodeUrl").as_deref().unwrap_or(""),
+        read_config_str(app, "customNodeAddress").as_deref().unwrap_or(""),
+    )
+}
+
 /// Load nodes for the given section ("clearnet" | "tor"): try fresh GitHub fetch
 /// → cached disk copy → bundled fallback.
 pub(crate) async fn load_nodes(app: &AppHandle, section: &str) -> Vec<(String, String)> {
     if let Some((label, url)) = FORCE_NODE {
         return vec![(label.to_string(), url.to_string())];
     }
-    // Manual override: if the user set a custom node address in Settings, use
-    // ONLY that node (no racing). Works in any routing mode — the active
+    // Manual override: if the user set a custom node address in Settings (or a
+    // stagenet-scoped stagenetNodeUrl while stagenet is active), use ONLY that
+    // node (no racing). Works in any routing mode — the active
     // connector (clearnet/Tor/SOCKS) dials it. Clearnet needs an http:// scheme;
     // Tor/SOCKS connectors parse host:port and ignore the scheme.
-    let custom = read_config_str(app, "customNodeAddress").unwrap_or_default();
-    let custom = custom.trim();
-    if !custom.is_empty() {
+    if let Some(custom) = active_node_override(app) {
         // A bare `host:443` is TLS — `http://host:443` was refused with HTTP 400.
-        let url = super::fetch_health::clearnet_url(custom);
+        let url = super::fetch_health::clearnet_url(&custom);
         // Path redacted: authenticating proxies (mnr.network) carry the token there.
         log::info!(
             "Using manual node override: {}",
@@ -299,6 +389,10 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
     let cache_path = crate::paths::data_dir(app)
         .ok()
         .map(|d| d.join("latest_nodes.json"));
+    // The chain network decides WHICH nodes.json section is read: the fetched
+    // GitHub copy, the on-disk cache and the bundled fallback all carry both
+    // mainnet and stagenet pools, so only the section argument changes.
+    let network = config_network(app).unwrap_or("mainnet");
 
     // 1. Try fetching fresh nodes from GitHub. In Tor mode this goes over Tor
     //    (tor_get); on any failure (e.g. exit-node blocked by GitHub) we fall
@@ -341,7 +435,7 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
     };
     if let Some(text) = fetched {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-            let nodes = parse_nodes(&parsed, "mainnet", section);
+            let nodes = parse_nodes(&parsed, network, section);
             if !nodes.is_empty() {
                 // Cache to disk
                 if let Some(ref p) = cache_path {
@@ -357,7 +451,7 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
     if let Some(ref p) = cache_path {
         if let Ok(text) = crate::paths::read_confined_to_string(p) {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-                let nodes = parse_nodes(&parsed, "mainnet", section);
+                let nodes = parse_nodes(&parsed, network, section);
                 if !nodes.is_empty() {
                     log::info!("Using {} cached {} nodes from disk", nodes.len(), section);
                     return nodes;
@@ -369,7 +463,7 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
     // 3. Fall back to bundled nodes.json
     let bundled = include_str!("../../../resources/nodes.json");
     let parsed: serde_json::Value = serde_json::from_str(bundled).unwrap_or_default();
-    let nodes = parse_nodes(&parsed, "mainnet", section);
+    let nodes = parse_nodes(&parsed, network, section);
     log::info!("Using {} bundled fallback {} nodes", nodes.len(), section);
     nodes
 }
@@ -582,8 +676,7 @@ async fn run_outer<C: DaemonConnector>(app_clone: AppHandle, generation: u64, co
                 // fallback, race the PUBLIC POOL (bypassing the pin) so a dead node
                 // doesn't brick sync. Otherwise keep the pin (privacy: never silently
                 // talk to a node the user didn't choose) and surface a clear reason.
-                let custom = read_config_str(&app_clone, "customNodeAddress").unwrap_or_default();
-                let custom = custom.trim().to_string();
+                let custom = active_node_override(&app_clone).unwrap_or_default();
                 // Why the pin failed: the daemon's own refusal when it answered ("HTTP 403 ·
                 // subscription expired (-32001)"), else it never answered within the race cap.
                 let why = if custom.is_empty() {
@@ -1512,10 +1605,12 @@ async fn scan_loop<C: DaemonConnector>(
         // infinite re-scan loop of the last ~10 blocks. The SYNCED check below handles
         // scan_height >= daemon_height by idling.
 
-        // Skip pre-RingCT blocks — monero-wallet can only scan RingCT outputs
-        if scan_height < RINGCT_FORK_HEIGHT {
-            emit_log(&app, "Sync", "info", &format!("⏩ Skipping to RingCT fork (block {}), pre-RingCT blocks have no scannable outputs", RINGCT_FORK_HEIGHT));
-            scan_height = RINGCT_FORK_HEIGHT;
+        // Skip pre-RingCT blocks — monero-wallet can only scan RingCT outputs.
+        // Stagenet is RingCT-only from genesis, so its floor is 0 (no skip).
+        let floor = ringct_floor(config_network(&app));
+        if scan_height < floor {
+            emit_log(&app, "Sync", "info", &format!("⏩ Skipping to RingCT fork (block {}), pre-RingCT blocks have no scannable outputs", floor));
+            scan_height = floor;
         }
         // Lock in the restore baseline on the first iteration (after the clamps).
         if restore_base.is_none() {
@@ -2325,9 +2420,14 @@ async fn pool_loop<C: DaemonConnector>(
     use futures::stream::StreamExt;
 
     let data_dir = app.state::<WalletState>().data_dir().await;
+    let pool_network = if config_network(&app) == Some("stagenet") {
+        monero_address::Network::Stagenet
+    } else {
+        monero_address::Network::Mainnet
+    };
 
-    // Resume from (and accumulate into) the wallet's own cache.
-    let mut cache = storage::load_output_cache(&data_dir, &identity_id);
+    // Resume from (and accumulate into) the wallet's network-scoped cache.
+    let mut cache = storage::load_output_cache_for_network(&data_dir, &identity_id, pool_network);
 
     // View-only scanner watching the same wallet2-sized window as the active wallet
     // (state::lookahead_indices), seeded with the indices its cached outputs show are
@@ -2361,8 +2461,9 @@ async fn pool_loop<C: DaemonConnector>(
     if cache.scan_height > scan_height {
         scan_height = cache.scan_height;
     }
-    if scan_height < RINGCT_FORK_HEIGHT {
-        scan_height = RINGCT_FORK_HEIGHT;
+    let bg_floor = ringct_floor(config_network(&app));
+    if scan_height < bg_floor {
+        scan_height = bg_floor;
     }
 
     let short = identity_id
@@ -2443,11 +2544,11 @@ async fn pool_loop<C: DaemonConnector>(
                 scan_height = daemon_height.saturating_sub(10);
             } else if start_beyond_tip(scan_height, daemon_height) {
                 log::warn!("[bg {short}] start height {scan_height} is far above the tip {daemon_height}; scanning from the start");
-                scan_height = RINGCT_FORK_HEIGHT;
+                scan_height = bg_floor;
             }
             if scan_height >= daemon_height {
                 cache.scan_height = scan_height;
-                let _ = storage::save_output_cache(&data_dir, &identity_id, &cache);
+                let _ = storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache);
                 if !synced_logged {
                     synced_logged = true;
                     emit_log(&app, "Sync", "info", &format!("✓ Background …{short}: caught up ({scan_height})"));
@@ -2595,7 +2696,7 @@ async fn pool_loop<C: DaemonConnector>(
             }
             scan_height = scan_height + blocks.len() as u64;
             cache.scan_height = scan_height;
-            let _ = storage::save_output_cache(&data_dir, &identity_id, &cache);
+            let _ = storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache);
             log::info!(
                 "[bg {short}] {scan_height} / {daemon_height} ({} outputs)",
                 cache.outputs.len()
@@ -3057,5 +3158,122 @@ mod bulk_recovery_tests {
             assert!(!st.on_height_bulk_success());
         }
         assert!(st.disabled);
+    }
+}
+
+#[cfg(test)]
+mod stagenet_network_tests {
+    use super::{is_dead_stagenet_node, parse_nodes, pick_node_override, ringct_floor, RINGCT_FORK_HEIGHT};
+
+    fn bundled() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../resources/nodes.json")).unwrap()
+    }
+
+    #[test]
+    fn stagenet_clearnet_pool_is_proxy_only_and_keeps_its_scheme() {
+        // Finding #793: the three direct stagenet nodes (boldsuck, both
+        // sethforprivacy) accept TCP but serve nothing at protocol level; the
+        // only live node is the RPC proxy, which answers on POST /json_rpc —
+        // so its URL must keep the https:// scheme (ReqwestTransport posts
+        // {base}/json_rpc, verified against monero-oxide's "json_rpc" route).
+        let nodes = parse_nodes(&bundled(), "stagenet", "clearnet");
+        assert!(!nodes.is_empty(), "stagenet clearnet pool must not be empty");
+        for (label, url) in &nodes {
+            assert!(
+                url.starts_with("https://"),
+                "dead bare host:port nodes were pruned; only the https proxy may remain, got {label} {url}"
+            );
+            assert_eq!(label, "kyc.rip");
+        }
+    }
+
+    #[test]
+    fn stagenet_tor_pool_parses_verbatim() {
+        let nodes = parse_nodes(&bundled(), "stagenet", "tor");
+        assert!(!nodes.is_empty());
+        for (_, url) in &nodes {
+            assert!(url.ends_with(".onion:38081") || url.ends_with(".onion:38089"));
+        }
+    }
+
+    #[test]
+    fn mainnet_pool_selection_is_unchanged() {
+        let nodes = parse_nodes(&bundled(), "mainnet", "clearnet");
+        assert!(nodes.len() > 4);
+        assert!(nodes.iter().any(|(_, u)| u.starts_with("http")));
+    }
+
+    #[test]
+    fn ringct_floor_is_zero_only_on_stagenet() {
+        // Stagenet is RingCT-only from genesis — a 1_220_516 clamp would skip
+        // nearly its whole chain; mainnet keeps the fork-height floor.
+        assert_eq!(ringct_floor(Some("stagenet")), 0);
+        assert_eq!(ringct_floor(Some("mainnet")), RINGCT_FORK_HEIGHT);
+        assert_eq!(ringct_floor(None), RINGCT_FORK_HEIGHT);
+    }
+
+    /// The stagenet clearnet section as it still stands on GitHub main (fact #852):
+    /// the 3 dead direct nodes + the kyc.rip proxy. load_pool_nodes fetches this
+    /// copy FIRST, so app-side pruning must neutralize it.
+    fn github_main_style() -> serde_json::Value {
+        serde_json::from_str(
+            r#"{"stagenet":{"clearnet":{
+                "kyc.rip":["https://rpc-stagenet.kyc.rip"],
+                "boldsuck":["xmr-lux.boldsuck.org:38081"],
+                "sethforprivacy":["node.sethforprivacy.com:38089","node2.sethforprivacy.com:38089"]
+            }}} "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dead_stagenet_nodes_are_pruned_whichever_nodes_json_copy_wins() {
+        // GitHub-main copy: the 3 dead nodes must be filtered app-side, leaving
+        // only the https kyc.rip proxy (its scheme preserved for ReqwestTransport).
+        let nodes = parse_nodes(&github_main_style(), "stagenet", "clearnet");
+        assert_eq!(
+            nodes,
+            vec![(
+                "kyc.rip".to_string(),
+                "https://rpc-stagenet.kyc.rip".to_string()
+            )],
+        );
+        // mainnet is untouched even though the same hosts exist there (both
+        // sethforprivacy nodes are LIVE on mainnet:18089 — pruning must be
+        // stagenet-scoped).
+        let mainnet = parse_nodes(&bundled(), "mainnet", "clearnet");
+        assert!(mainnet.iter().any(|(_, u)| u.contains("node.sethforprivacy.com:18089")));
+    }
+
+    #[test]
+    fn dead_node_match_is_scheme_and_case_insensitive_by_authority() {
+        assert!(is_dead_stagenet_node("http://xmr-lux.boldsuck.org:38081"));
+        assert!(is_dead_stagenet_node("HTTPS://Node.SethForPrivacy.com:38089/json_rpc"));
+        assert!(!is_dead_stagenet_node("https://rpc-stagenet.kyc.rip"));
+        // a live node merely sharing a hostname prefix must not match
+        assert!(!is_dead_stagenet_node("http://node.sethforprivacy.com:18089"));
+    }
+
+    #[test]
+    fn stagenet_node_override_wins_only_on_stagenet() {
+        // On stagenet the scoped key pins a full local node (10.0.2.2 = host
+        // loopback from the emulator) and beats the global pin…
+        assert_eq!(
+            pick_node_override(Some("stagenet"), "http://10.0.2.2:38081", ""),
+            Some("http://10.0.2.2:38081".to_string())
+        );
+        assert_eq!(
+            pick_node_override(Some("stagenet"), " http://10.0.2.2:38081 ", "https://node.kyc.rip"),
+            Some("http://10.0.2.2:38081".to_string())
+        );
+        // …an empty scoped key falls back to the global pin…
+        assert_eq!(
+            pick_node_override(Some("stagenet"), "   ", "https://node.kyc.rip"),
+            Some("https://node.kyc.rip".to_string())
+        );
+        // …and on mainnet/unknown the scoped key is ignored entirely.
+        assert_eq!(pick_node_override(Some("mainnet"), "http://10.0.2.2:38081", ""), None);
+        assert_eq!(pick_node_override(None, "http://10.0.2.2:38081", ""), None);
+        assert_eq!(pick_node_override(None, "", "  "), None);
     }
 }

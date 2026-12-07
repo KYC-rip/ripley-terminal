@@ -307,13 +307,25 @@ pub struct OutputCache {
     pub spends_checked_height: Option<u64>,
 }
 
-fn output_cache_path(data_dir: &Path, identity_id: &str) -> Result<PathBuf, String> {
+fn output_cache_path_for_network(
+    data_dir: &Path,
+    identity_id: &str,
+    network: monero_address::Network,
+) -> Result<PathBuf, String> {
     if !valid_identity_id(identity_id) {
         return Err("Invalid identity id".into());
     }
-    Ok(data_dir
-        .join("wallets")
-        .join(format!("{}.cache", identity_id)))
+    let filename = match network {
+        monero_address::Network::Mainnet => format!("{identity_id}.cache"),
+        monero_address::Network::Stagenet => format!("{identity_id}.stagenet.cache"),
+        monero_address::Network::Testnet => format!("{identity_id}.testnet.cache"),
+    };
+    Ok(data_dir.join("wallets").join(filename))
+}
+
+#[cfg(test)]
+fn output_cache_path(data_dir: &Path, identity_id: &str) -> Result<PathBuf, String> {
+    output_cache_path_for_network(data_dir, identity_id, monero_address::Network::Mainnet)
 }
 
 // ── Device-key sealed container (watch tier) ────────────────────────────────
@@ -370,7 +382,17 @@ pub fn save_output_cache(
     identity_id: &str,
     cache: &OutputCache,
 ) -> Result<(), String> {
-    let path = output_cache_path(data_dir, identity_id)?;
+    save_output_cache_for_network(data_dir, identity_id, monero_address::Network::Mainnet, cache)
+}
+
+/// Network-isolated output cache write (`<id>.cache` on Mainnet, `<id>.stagenet.cache` on Stagenet).
+pub fn save_output_cache_for_network(
+    data_dir: &Path,
+    identity_id: &str,
+    network: monero_address::Network,
+    cache: &OutputCache,
+) -> Result<(), String> {
+    let path = output_cache_path_for_network(data_dir, identity_id, network)?;
     let data =
         serde_json::to_vec(cache).map_err(|e| format!("Failed to serialize cache: {}", e))?;
     let body = match super::device_key::cache_key() {
@@ -388,7 +410,16 @@ pub fn save_output_cache(
 /// JSON — which is transparently re-saved sealed when a device key is available
 /// (atomic + idempotent: once sealed, the magic sniff skips this path forever).
 pub fn load_output_cache(data_dir: &Path, identity_id: &str) -> OutputCache {
-    let Ok(path) = output_cache_path(data_dir, identity_id) else {
+    load_output_cache_for_network(data_dir, identity_id, monero_address::Network::Mainnet)
+}
+
+/// Network-isolated output cache read (`<id>.cache` on Mainnet, `<id>.stagenet.cache` on Stagenet).
+pub fn load_output_cache_for_network(
+    data_dir: &Path,
+    identity_id: &str,
+    network: monero_address::Network,
+) -> OutputCache {
+    let Ok(path) = output_cache_path_for_network(data_dir, identity_id, network) else {
         return OutputCache::default();
     };
     let Ok(data) = crate::paths::read_confined_bytes(&path) else {
@@ -413,7 +444,7 @@ pub fn load_output_cache(data_dir: &Path, identity_id: &str) -> OutputCache {
         Err(_) => return OutputCache::default(),
     };
     if super::device_key::cache_key().is_some() {
-        if save_output_cache(data_dir, identity_id, &cache).is_ok() {
+        if save_output_cache_for_network(data_dir, identity_id, network, &cache).is_ok() {
             log::info!("output cache for {identity_id} migrated to sealed format");
         }
     }
@@ -752,14 +783,38 @@ mod tests {
         assert_eq!(ids, vec!["vault_ok".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn output_cache_is_isolated_between_mainnet_and_stagenet() {
+        let dir = tmpdir("netcache");
+        let mut main_cache = OutputCache::default();
+        main_cache.scan_height = 3_600_000;
+        let mut stage_cache = OutputCache::default();
+        stage_cache.scan_height = 2_266_300;
+        save_output_cache_for_network(&dir, "vault_net", monero_address::Network::Mainnet, &main_cache).unwrap();
+        save_output_cache_for_network(&dir, "vault_net", monero_address::Network::Stagenet, &stage_cache).unwrap();
+        assert_eq!(
+            load_output_cache_for_network(&dir, "vault_net", monero_address::Network::Mainnet).scan_height,
+            3_600_000
+        );
+        assert_eq!(
+            load_output_cache_for_network(&dir, "vault_net", monero_address::Network::Stagenet).scan_height,
+            2_266_300
+        );
+        // Mainnet keeps the legacy `<id>.cache` filename; stagenet uses `<id>.stagenet.cache`.
+        assert!(dir.join("wallets/vault_net.cache").exists());
+        assert!(dir.join("wallets/vault_net.stagenet.cache").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // Android has no Keystore integration yet. Seal the cache with the unlocked
 // wallet password, never a plaintext fallback; this is software encryption only.
 #[cfg(target_os = "android")]
-pub fn android_save_cache(
+pub fn android_save_cache_for_network(
     dir: &Path,
     id: &str,
+    network: monero_address::Network,
     cache: &OutputCache,
     password: &str,
 ) -> Result<(), String> {
@@ -782,15 +837,17 @@ pub fn android_save_cache(
     data.extend_from_slice(&salt);
     data.extend_from_slice(&nonce);
     data.extend_from_slice(&ct);
-    atomic_write(&output_cache_path(dir, id)?, &data)
+    atomic_write(&output_cache_path_for_network(dir, id, network)?, &data)
 }
+
 #[cfg(target_os = "android")]
-pub fn android_load_cache(
+pub fn android_load_cache_for_network(
     dir: &Path,
     id: &str,
+    network: monero_address::Network,
     password: &str,
 ) -> Result<Option<OutputCache>, String> {
-    let path = output_cache_path(dir, id)?;
+    let path = output_cache_path_for_network(dir, id, network)?;
     let data = match std::fs::read(path) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -799,7 +856,7 @@ pub fn android_load_cache(
     if !data.starts_with(b"RIPA2") {
         let cache: OutputCache = serde_json::from_slice(&data)
             .map_err(|_| "Legacy Android cache invalid; original retained")?;
-        android_save_cache(dir, id, &cache, password)?;
+        android_save_cache_for_network(dir, id, network, &cache, password)?;
         return Ok(Some(cache));
     }
     if data.len() < 49 {

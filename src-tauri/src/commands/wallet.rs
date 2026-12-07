@@ -29,6 +29,10 @@ pub async fn create_wallet(
         (None, Some(true)) => Some(u64::MAX),
         (None, _) => None,
     };
+    // Pin the resident wallet to the config.json chain network (mainnet|
+    // stagenet) before any key material lands, so address derivation and node
+    // racing use the same chain.
+    state.apply_config_network().await;
     let mnemonic = state
         .create_wallet(&name, &password, seed.as_deref(), restore_height)
         .await?;
@@ -60,6 +64,22 @@ pub async fn open_wallet(
     if state.is_active_identity(&name).await && state.has_scanner().await {
         state.restore_spend_key(&name, &password).await?;
         refresh_pool(&app, &state, &pool, &name, &password).await;
+        // Android background lock fences the scan loop (lock() bumps the scanner
+        // generation) while the resident Scanner keeps has_scanner() true — restart
+        // from the saved height so sync never silently freezes after resume.
+        if state.scan_loop_fenced() {
+            let scan_height = state.get_scan_height().await;
+            emit_log(
+                &app,
+                "Sync",
+                "info",
+                &format!(
+                    "🔄 Scan loop was stopped by the background lock — restarting from height {}...",
+                    scan_height
+                ),
+            );
+            BlockScanner::start(app.clone(), "", "", scan_height).await?;
+        }
         if let Ok(dir) = crate::paths::data_dir(&app) {
             crate::wallet::session_guard::clear_failure(&dir);
         }
@@ -558,8 +578,18 @@ async fn prepare_with_failover(
         "tor"
     };
 
-    // Candidate URLs: the connected node first, then the rest of the pool.
-    let mut candidates: Vec<String> = vec![primary_url.clone()];
+    // Candidate URLs: explicit node override first (e.g. stagenetNodeUrl /
+    // customNodeAddress), then the connected node, then the rest of the pool.
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(ovr) = crate::wallet::scanner::active_node_override(app) {
+        let url = crate::wallet::fetch_health::clearnet_url(&ovr);
+        if !candidates.contains(&url) {
+            candidates.push(url);
+        }
+    }
+    if !candidates.contains(&primary_url) {
+        candidates.push(primary_url.clone());
+    }
     for (_label, url) in crate::wallet::scanner::load_nodes(app, section).await {
         if !candidates.contains(&url) {
             candidates.push(url);
@@ -1210,7 +1240,16 @@ async fn sweep_with_failover(
     } else {
         "tor"
     };
-    let mut candidates: Vec<String> = vec![primary_url.clone()];
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(ovr) = crate::wallet::scanner::active_node_override(app) {
+        let url = crate::wallet::fetch_health::clearnet_url(&ovr);
+        if !candidates.contains(&url) {
+            candidates.push(url);
+        }
+    }
+    if !candidates.contains(&primary_url) {
+        candidates.push(primary_url.clone());
+    }
     for (_label, url) in crate::wallet::scanner::load_nodes(app, section).await {
         if !candidates.contains(&url) {
             candidates.push(url);

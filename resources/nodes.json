@@ -143,15 +143,8 @@
     },
     "i2p": {},
     "clearnet": {
-      "boldsuck": [
-        "xmr-lux.boldsuck.org:38081"
-      ],
       "kyc.rip": [
         "https://rpc-stagenet.kyc.rip"
-      ],
-      "sethforprivacy": [
-        "node.sethforprivacy.com:38089",
-        "node2.sethforprivacy.com:38089"
       ]
     }
   }

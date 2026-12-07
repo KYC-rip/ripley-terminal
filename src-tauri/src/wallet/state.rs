@@ -306,6 +306,24 @@ pub fn tx_meta_key(meta: &[u8]) -> String {
     hex::encode(out)
 }
 
+/// Fence-state primitives, free of `WalletState`/`AppHandle` so the lock→unlock
+/// state machine is unit-testable on the host (finding #843).
+///
+/// `bump_and_fence`: background lock — bump the generation so the scan loop exits
+/// at its next checkpoint, and record that the loop is fenced.
+/// `note_scanner_started`: a new scan is (re)starting — bump the generation and
+/// clear the fence, because EVERY caller (BlockScanner::start, the rescan paths)
+/// spawns the replacement loop immediately after.
+fn bump_and_fence(generation: &AtomicU64, fenced: &AtomicBool) {
+    generation.fetch_add(1, Ordering::SeqCst);
+    fenced.store(true, Ordering::SeqCst);
+}
+
+fn note_scanner_started(generation: &AtomicU64, fenced: &AtomicBool) -> u64 {
+    fenced.store(false, Ordering::SeqCst);
+    generation.fetch_add(1, Ordering::SeqCst)
+}
+
 /// Core wallet state — holds keys, scanned outputs, accounts, sync progress.
 pub struct WalletState {
     app: AppHandle,
@@ -313,6 +331,13 @@ pub struct WalletState {
     /// Incremented each time a new scanner is started. Old scanners check this
     /// and stop if it doesn't match their generation.
     pub scanner_generation: AtomicU64,
+    /// Set when `lock()` fenced the scan loop (Android background lock bumps the
+    /// generation, so the loop exits at its next checkpoint while the resident
+    /// `Scanner` — and thus `has_scanner()` — stays alive). The light re-unlock
+    /// path in `open_wallet` consults this to restart the loop instead of
+    /// wrongly logging "background sync continued" over a dead loop (finding #843).
+    /// Cleared by `next_scanner_generation()` — every caller of it restarts the loop.
+    pub scan_fenced: AtomicBool,
     /// When true (an EJECT vigil is armed), a UI lock retains the Monero spend
     /// key so the order can dispatch unattended. Mirrors the renderer's
     /// vigilHotWallet flag via the set_vigil_hot command. Default false: lock
@@ -582,7 +607,7 @@ impl WalletState {
       cache.sent.retain(|s|s.height<from);
       cache.scan_height=from;
       crate::android_chain::validate_retained(from,chain.floor,chain.retained_from.ok_or("Missing retained floor")?,&chain.anchors)?;
-      storage::android_save_cache(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,&cache,w.password.as_deref().ok_or("Locked")?)?;
+      storage::android_save_cache_for_network(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,w.password.as_deref().ok_or("Locked")?)?;
       // Disk first, under exclusive lock: no saver can commit an older snapshot.
       w.scanned_outputs.retain(|o|o.height<from);w.spent=cache.spent.into_iter().collect();w.sent=cache.sent;
       w.android_chain=cache.android_chain;w.scan_height=from;w.android_chain_verified=true;
@@ -622,7 +647,7 @@ impl WalletState {
       chain.retained_from=Some(chain.anchors.first().unwrap().0);
       cache.scan_height=height.checked_add(1).ok_or("Height overflow")?;
       crate::android_chain::validate_retained(cache.scan_height,chain.floor,chain.retained_from.ok_or("Missing retained floor")?,&chain.anchors)?;
-      storage::android_save_cache(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,&cache,w.password.as_deref().ok_or("Locked")?)?;
+      storage::android_save_cache_for_network(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,w.password.as_deref().ok_or("Locked")?)?;
       let before=w.subaddress_next.clone();
       for output in fresh{if let Some(s)=output.subaddress(){note_used_index(&mut w,s.account(),s.address());}w.scanned_outputs.push(OwnedOutput{output,height,timestamp});}
       let growth=window_growth(&before,&w.subaddress_next);if let Some(s)=w.scanner.as_mut(){register_indices(s,&growth);}
@@ -639,6 +664,7 @@ impl WalletState {
         Ok(Self {
             app,
             scanner_generation: AtomicU64::new(0),
+            scan_fenced: AtomicBool::new(false),
             vigil_hot: AtomicBool::new(false),
             transfer_grants,
             inner: Arc::new(RwLock::new(WalletInner::empty(data_dir))),
@@ -650,7 +676,7 @@ impl WalletState {
     pub fn new_android_debug_test(app: AppHandle, data_dir: PathBuf) -> Self {
         let mut inner=WalletInner::empty(data_dir.clone());
         inner.network=if cfg!(any(android_mainnet_readonly,android_offline_regtest)){Network::Mainnet}else{Network::Stagenet};
-        Self {app,scanner_generation:AtomicU64::new(0),vigil_hot:AtomicBool::new(false),
+        Self {app,scanner_generation:AtomicU64::new(0),scan_fenced:AtomicBool::new(false),vigil_hot:AtomicBool::new(false),
             transfer_grants:tokio::sync::Mutex::new(super::transfer_ledger::GrantLedger::load(data_dir.join("transfer_grants.json"))),
             inner:Arc::new(RwLock::new(inner))}
     }
@@ -716,12 +742,15 @@ impl WalletState {
 
     /// Open an existing wallet with password.
     pub async fn unlock(&self, identity_id: &str, password: &str) -> Result<(), String> {
+        // Chain-network selection must be resident BEFORE keys/scanner go live,
+        // so every address this session derives lands on the configured chain.
+        self.apply_config_network().await;
         let mut inner = self.inner.write().await;
 
         // Load and decrypt wallet file
         let wallet_data = storage::load_wallet(&inner.data_dir, identity_id, password)?;
         #[cfg(target_os = "android")]
-        let android_cache = storage::android_load_cache(&inner.data_dir, identity_id, password)?;
+        let android_cache = storage::android_load_cache_for_network(&inner.data_dir, identity_id, inner.network, password)?;
         #[cfg(target_os="android")]
         if let Some(cache)=android_cache.as_ref(){
          if let Some(chain)=&cache.android_chain{
@@ -883,9 +912,9 @@ impl WalletState {
         inner.offline_staged.clear();
         inner.pending_change.clear();
 
-        // Load cached outputs (avoids full rescan on relaunch)
+        // Load cached outputs (network-scoped so mainnet & stagenet never collide)
         #[cfg(not(target_os = "android"))]
-        let cache = storage::load_output_cache(&inner.data_dir, identity_id);
+        let cache = storage::load_output_cache_for_network(&inner.data_dir, identity_id, inner.network);
         #[cfg(target_os = "android")]
         let cache_present = android_cache.is_some();
         #[cfg(target_os = "android")]
@@ -1106,8 +1135,13 @@ impl WalletState {
     }
 
     pub async fn lock(&self) {
+        // Android: the background lock is meant to stop the scan loop (battery/data
+        // while backgrounded), so fence it — the generation bump makes the loop exit
+        // at its next checkpoint and `scan_fenced` lets the next light re-unlock
+        // restart it from the saved height (finding #843). Desktop keeps the loop
+        // alive across a soft lock, as before.
         #[cfg(target_os="android")]
-        self.scanner_generation.fetch_add(1,Ordering::SeqCst);
+        self.fence_scan_loop();
         // Save output cache before taking exclusive lock
         self.save_output_cache().await;
 
@@ -1118,33 +1152,38 @@ impl WalletState {
 
         let mut inner = self.inner.write().await;
 
-        // Save scan progress before locking
-        if let (Some(identity_id), Some(password)) = (&inner.active_identity, &inner.password) {
-            if let Some(spend_key) = &inner.spend_key {
-                let entropy_hex = hex::encode(<[u8; 32]>::from(**spend_key));
-                let wallet_data = WalletFileData {
-                    seed_entropy: entropy_hex,
-                    scan_height: inner.scan_height,
-                    accounts: inner
-                        .accounts
-                        .iter()
-                        .map(|a| AccountLabel {
-                            index: a.index,
-                            label: a.label.clone(),
-                        })
-                        .collect(),
-                    subaddress_labels: inner
-                        .subaddress_labels
-                        .iter()
-                        .map(|(account, idx, label)| storage::SubaddressLabel {
-                            account: *account,
-                            index: *idx,
-                            label: label.clone(),
-                        })
-                        .collect(),
-                    view_only: None,
-                };
-                let _ = storage::save_wallet(&inner.data_dir, identity_id, &wallet_data, password);
+        // Save scan progress before locking. Only overwrite the shared `.vault`
+        // file's `scan_height` on Mainnet so opening a wallet on Stagenet never
+        // downgrades its persisted Mainnet cursor (Stagenet progress lives in
+        // `<id>.stagenet.cache`).
+        if inner.network == Network::Mainnet {
+            if let (Some(identity_id), Some(password)) = (&inner.active_identity, &inner.password) {
+                if let Some(spend_key) = &inner.spend_key {
+                    let entropy_hex = hex::encode(<[u8; 32]>::from(**spend_key));
+                    let wallet_data = WalletFileData {
+                        seed_entropy: entropy_hex,
+                        scan_height: inner.scan_height,
+                        accounts: inner
+                            .accounts
+                            .iter()
+                            .map(|a| AccountLabel {
+                                index: a.index,
+                                label: a.label.clone(),
+                            })
+                            .collect(),
+                        subaddress_labels: inner
+                            .subaddress_labels
+                            .iter()
+                            .map(|(account, idx, label)| storage::SubaddressLabel {
+                                account: *account,
+                                index: *idx,
+                                label: label.clone(),
+                            })
+                            .collect(),
+                        view_only: None,
+                    };
+                    let _ = storage::save_wallet(&inner.data_dir, identity_id, &wallet_data, password);
+                }
             }
         }
 
@@ -1784,6 +1823,61 @@ impl WalletState {
         self.inner.read().await.network
     }
 
+    /// Apply the config.json "network" selection (mainnet|stagenet) to the
+    /// resident wallet so address derivation (subaddress generation,
+    /// android_net address parsing, OpenAlias validation) follows the
+    /// configured chain. An absent/unknown key keeps the constructor default.
+    pub async fn apply_config_network(&self) {
+        if let Some(net) = crate::wallet::scanner::config_network(&self.app) {
+            let mut inner = self.inner.write().await;
+            inner.network = if net == "stagenet" {
+                Network::Stagenet
+            } else {
+                Network::Mainnet
+            };
+        }
+    }
+
+    /// Detect a Mainnet ↔ Stagenet config switch. When the network actually
+    /// changed: flush the OLD network's output cache first, stop any running
+    /// scanner, clear in-memory outputs/keys/scanner so state from the old
+    /// chain can NEVER mix into the new chain, and flip `inner.network`.
+    /// Returns `Some((prev, next))` when a switch occurred, `None` otherwise.
+    pub async fn switch_network_if_changed(&self) -> Option<(Network, Network)> {
+        let next = match crate::wallet::scanner::config_network(&self.app)? {
+            "stagenet" => Network::Stagenet,
+            _ => Network::Mainnet,
+        };
+        let prev = self.inner.read().await.network;
+        if prev == next {
+            return None;
+        }
+        // Flush the old chain's cache BEFORE changing `inner.network` or clearing state.
+        self.save_output_cache().await;
+        // Supersede any running scanner on the old chain.
+        self.scanner_generation.fetch_add(1, Ordering::SeqCst);
+        let mut inner = self.inner.write().await;
+        inner.network = next;
+        inner.is_locked = true;
+        inner.spend_key = None;
+        inner.view_key = None;
+        inner.view_pair = None;
+        inner.scanner = None;
+        inner.mnemonic = None;
+        inner.password = None;
+        inner.active_identity = None;
+        inner.scanned_outputs.clear();
+        inner.spent.clear();
+        inner.frozen.clear();
+        inner.sent.clear();
+        inner.pending_spends.clear();
+        inner.pending_change.clear();
+        inner.offline_staged.clear();
+        inner.scan_height = 0;
+        inner.sync_status.status = "LOCKED".to_string();
+        Some((prev, next))
+    }
+
     pub async fn data_dir(&self) -> PathBuf {
         self.inner.read().await.data_dir.clone()
     }
@@ -1853,11 +1947,29 @@ impl WalletState {
 
     /// Increment scanner generation — any running scanner with an older generation will stop.
     pub fn next_scanner_generation(&self) -> u64 {
-        self.scanner_generation.fetch_add(1, Ordering::SeqCst) + 1
+        let gen = note_scanner_started(&self.scanner_generation, &self.scan_fenced);
+        gen + 1
     }
 
     pub fn current_scanner_generation(&self) -> u64 {
         self.scanner_generation.load(Ordering::SeqCst)
+    }
+
+    /// True when the background scan loop was fenced by a lock (Android background
+    /// lock) and no scanner start has happened since — i.e. the light re-unlock
+    /// path must restart the loop instead of assuming it is still running.
+    pub fn scan_loop_fenced(&self) -> bool {
+        self.scan_fenced.load(Ordering::SeqCst)
+    }
+
+    /// Fence the scan loop: bump the generation (the running loop sees the mismatch
+    /// at its next checkpoint and exits) and record that the loop is dead. Used by
+    /// the Android background lock, where stopping the loop on `lock()` is intended
+    /// but the resident `Scanner` would otherwise make `has_scanner()` claim a live
+    /// sync that no longer exists (finding #843).
+    #[cfg(target_os = "android")]
+    fn fence_scan_loop(&self) {
+        bump_and_fence(&self.scanner_generation, &self.scan_fenced);
     }
 
     /// Reset scan progress for a rescan and persist it before returning. The output
@@ -2123,9 +2235,9 @@ impl WalletState {
         if let Some(identity_id) = &inner.active_identity {
             let cache = inner.cache_snapshot();
             #[cfg(not(target_os = "android"))]
-            storage::save_output_cache(&inner.data_dir, identity_id, &cache)?;
+            storage::save_output_cache_for_network(&inner.data_dir, identity_id, inner.network, &cache)?;
             #[cfg(target_os = "android")]
-            storage::android_save_cache(&inner.data_dir, identity_id, &cache,
+            storage::android_save_cache_for_network(&inner.data_dir, identity_id, inner.network, &cache,
                 inner.password.as_deref().ok_or("Android cache is locked")?)?;
             log::info!(
                 "Output cache saved: {} outputs at height {}",
@@ -2419,6 +2531,42 @@ mod key_reveal_tests {
         assert_eq!(inner.scan_height, 3_600_000);
         assert!(apply_sync_status_if_current(&generation, 8, &mut inner, 3_600_100, 3_790_100));
         assert_eq!(inner.scan_height, 3_600_100);
+    }
+
+    /// Finding #843: the Android background lock fences the scan loop while the
+    /// resident Scanner keeps has_scanner() true; the light re-unlock path must
+    /// see the fence and restart the loop — and the restart must clear it so the
+    /// next unlock doesn't double-start.
+    #[test]
+    fn background_lock_fence_survives_until_the_next_scanner_start_clears_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let generation = AtomicU64::new(5);
+        let fenced = AtomicBool::new(false);
+
+        // nativeBackgroundLock → ws.lock(): loop fenced, generation bumped so the
+        // running loop exits ("🛑 Scan loop stopped (superseded)").
+        bump_and_fence(&generation, &fenced);
+        assert!(fenced.load(Ordering::SeqCst));
+        assert_eq!(generation.load(Ordering::SeqCst), 6);
+
+        // Re-unlock via the LIGHT path (open_wallet): the fence is still set, so
+        // open_wallet must restart BlockScanner instead of logging "background sync
+        // continued" over a dead loop.
+        assert!(fenced.load(Ordering::SeqCst));
+
+        // BlockScanner::start (restart): generation bumps AND the fence clears —
+        // the replacement loop is now the current one, so a later unlock takes the
+        // no-restart branch (no double-start).
+        let new_gen = note_scanner_started(&generation, &fenced);
+        assert!(!fenced.load(Ordering::SeqCst));
+        // fetch_add semantics: returns the PREVIOUS value, so the new current
+        // generation (what next_scanner_generation hands to the loop) is new_gen+1.
+        assert_eq!(new_gen + 1, 7);
+
+        // A second lock after that re-fences exactly the same way (idempotent cycle).
+        bump_and_fence(&generation, &fenced);
+        assert!(fenced.load(Ordering::SeqCst));
+        assert_eq!(generation.load(Ordering::SeqCst), 8);
     }
 
     #[test]
