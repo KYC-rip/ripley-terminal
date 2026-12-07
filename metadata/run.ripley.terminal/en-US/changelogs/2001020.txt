@@ -1,0 +1,8 @@
+Ripley Terminal v2.1.20
+
+- Android Wallet: fix post-background lockout on unified Monero wallets (retain engine credential, lock unified session cleanly, verify passcode before unlock)
+- Android Wallet: restart fenced BlockScanner on light re-unlock after background lock
+- Android Wallet: pin mobile Receive modal actions as a sticky footer so taps never hit the backdrop
+- Wallet: add Stagenet network support with network-isolated output caches, sXMR labels, network-aware send/pay-link validation, dead stagenet node pruning, and visible churn/splinter error toasts
+- Linux: Ubuntu 24.04 AppImage/.deb/.rpm, safe WebKitWebProcess termination recovery, and GNOME/KDE Plasma 6 reduced-motion sync
+- Updated bundled RipleyOS fallback to f4f60914
