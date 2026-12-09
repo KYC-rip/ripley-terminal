@@ -619,6 +619,53 @@ class MainActivity : TauriActivity() {
     handler.postDelayed({ sampleWebViewTheme(view, eventSource) }, 2800)
   }
 
+  // #3911: gestures on a native embed WebView (Pos/Browser/XApp — no DOM parent, so the
+  // DOM-root listeners in mobileHomeGestures can never see them). Mirror
+  // mobileHomeGestures.resolveSwipeEnd thresholds (CSS px × the SAME density factor `d`
+  // the embed bounds use) and forward the recognized action to the DOM via the existing
+  // evaluateJavascript + CustomEvent bridge; the ripley-os DOM half owns navBack()/openRecents().
+  // Per-view attachment (NOT a dispatchTouchEvent override): the listener exists only on the
+  // embed child, so DOM apps keep the existing touch path and cannot double-fire.
+  // Returns false in every branch so the embed page still sees every real touch — a
+  // vertical scroll inside the embed is never stolen.
+  private fun attachEmbedGestureListener(view: View) {
+    val d = resources.displayMetrics.density
+    var downX = 0f; var downY = 0f; var axis: Int? = null
+    view.setOnTouchListener { _, ev ->
+      when (ev.actionMasked) {
+        android.view.MotionEvent.ACTION_DOWN -> {
+          downX = ev.rawX; downY = ev.rawY; axis = null
+          false
+        }
+        android.view.MotionEvent.ACTION_MOVE -> {
+          if (axis == null) {
+            val x = Math.abs(ev.rawX - downX); val y = Math.abs(ev.rawY - downY)
+            if (Math.max(x, y) >= 12 * d) {
+              axis = if (x >= y * 1.25f) 1 else if (y >= x * 1.25f) 2 else null
+            }
+          }
+          false
+        }
+        android.view.MotionEvent.ACTION_UP -> {
+          val dx = ev.rawX - downX; val dy = ev.rawY - downY
+          val action: String? = when {
+            // left-edge swipe right → back (startX ≤ 28, dx > 64, |dy| < 50)
+            axis == 1 && downX <= 28 * d && dx > 64 * d && Math.abs(dy) < 50 * d -> "back"
+            // top-edge pull down over a window → recents (startY ≤ 70, dy > 64, |dx| < 60)
+            axis == 2 && downY <= 70 * d && dy > 64 * d && Math.abs(dx) < 60 * d -> "recents"
+            else -> null
+          }
+          if (action != null) {
+            val js = "(function(){try{window.dispatchEvent(new CustomEvent('ros:native-gesture',{detail:{action:'$action'}}));}catch(e){}})()"
+            web?.evaluateJavascript(js, null)
+          }
+          false // never consume: the embed page still sees every touch
+        }
+        else -> false
+      }
+    }
+  }
+
   @SuppressLint("SetJavaScriptEnabled")
   fun embedOpen(url: String, x: Double, y: Double, w: Double, h: Double, bg: String?, zoom: Double?, allowOnion: Boolean, onDone: (Result<Unit>) -> Unit) {
     if (!isSafeBrowserUrl(url, allowOnion)) {
@@ -748,6 +795,7 @@ class MainActivity : TauriActivity() {
         }
         root.addView(child, lp)
         embedWeb = child
+        attachEmbedGestureListener(child) // #3911 native-half gesture forward
         child.loadUrl(url)
         onDone(Result.success(Unit))
       } catch (e: Exception) {
@@ -1021,6 +1069,7 @@ class MainActivity : TauriActivity() {
         }
         root.addView(child, lp)
         xappWeb = child
+        attachEmbedGestureListener(child) // #3911 native-half gesture forward
         child.loadUrl(url)
         onDone(Result.success(Unit))
       } catch (e: Exception) {
