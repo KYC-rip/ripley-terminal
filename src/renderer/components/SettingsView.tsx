@@ -366,21 +366,30 @@ export function SettingsView() {
               </div>
             </div>
 
-            {/* Network Toggle (Mainnet vs Stagenet) */}
-            <div className={`flex items-center justify-between p-4 border rounded-sm transition-all ${localSettings.network === 'stagenet' ? 'bg-xmr-accent/10 border-xmr-accent/40' : 'bg-xmr-green/5 border-xmr-border opacity-60'}`}>
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <RefreshCw size={14} className={localSettings.network === 'stagenet' ? "text-xmr-accent animate-spin" : "text-xmr-dim"} />
-                  <span className={`text-xs font-black uppercase ${localSettings.network === 'stagenet' ? 'text-xmr-accent' : ''}`}>Stagenet_Protocol</span>
-                </div>
-                <p className="text-xs text-xmr-dim uppercase font-black">Sandbox_Test_Network</p>
+            {/* Network Selector (Mainnet / Stagenet / Testnet) */}
+            <div className={`p-4 bg-xmr-green/5 border rounded-sm space-y-3 transition-all ${localSettings.network !== 'mainnet' ? 'border-xmr-accent/40 bg-xmr-accent/10' : 'border-xmr-border opacity-80'}`}>
+              <div className="flex items-center gap-2">
+                <RefreshCw size={14} className={localSettings.network !== 'mainnet' ? "text-xmr-accent animate-spin" : "text-xmr-dim"} />
+                <span className={`text-xs font-black uppercase ${localSettings.network !== 'mainnet' ? 'text-xmr-accent' : 'text-xmr-green'}`}>Chain_Network</span>
               </div>
-              <button
-                onClick={() => setLocalSettings({ ...localSettings, network: localSettings.network === 'stagenet' ? 'mainnet' : 'stagenet' })}
-                className={`w-10 h-5 rounded-full relative transition-all cursor-pointer ${localSettings.network === 'stagenet' ? 'bg-xmr-accent' : 'bg-xmr-base border border-xmr-border'}`}
-              >
-                <div className={`absolute top-0.5 w-3 h-3 rounded-full transition-all ${localSettings.network === 'stagenet' ? 'right-1 bg-xmr-base' : 'left-1 bg-xmr-border'}`}></div>
-              </button>
+              <p className="text-xs text-xmr-dim uppercase font-black">
+                {localSettings.network === 'stagenet' ? 'Sandbox_Test_Network' : localSettings.network === 'testnet' ? 'Public_Test_Network' : 'Production_Network'}
+              </p>
+              <div className="grid grid-cols-3 gap-1">
+                {(['mainnet', 'stagenet', 'testnet'] as const).map((netOption) => (
+                  <button
+                    key={netOption}
+                    onClick={() => setLocalSettings({ ...localSettings, network: netOption })}
+                    className={`py-2 rounded-sm border text-[10px] font-black uppercase tracking-wide transition-all cursor-pointer ${
+                      localSettings.network === netOption
+                        ? (netOption === 'mainnet' ? 'border-xmr-green/60 bg-xmr-green/15 text-xmr-green' : 'border-xmr-accent/60 bg-xmr-accent/15 text-xmr-accent')
+                        : 'border-xmr-border/50 text-xmr-dim hover:border-xmr-green/30'
+                    }`}
+                  >
+                    {netOption === 'mainnet' ? 'Mainnet' : netOption === 'stagenet' ? 'Stagenet' : 'Testnet'}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* System Proxy */}

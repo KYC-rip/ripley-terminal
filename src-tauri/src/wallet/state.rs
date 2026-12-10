@@ -1823,22 +1823,22 @@ impl WalletState {
         self.inner.read().await.network
     }
 
-    /// Apply the config.json "network" selection (mainnet|stagenet) to the
+    /// Apply the config.json "network" selection (mainnet|stagenet|testnet) to the
     /// resident wallet so address derivation (subaddress generation,
     /// android_net address parsing, OpenAlias validation) follows the
     /// configured chain. An absent/unknown key keeps the constructor default.
     pub async fn apply_config_network(&self) {
         if let Some(net) = crate::wallet::scanner::config_network(&self.app) {
             let mut inner = self.inner.write().await;
-            inner.network = if net == "stagenet" {
-                Network::Stagenet
-            } else {
-                Network::Mainnet
+            inner.network = match net {
+                "stagenet" => Network::Stagenet,
+                "testnet" => Network::Testnet,
+                _ => Network::Mainnet,
             };
         }
     }
 
-    /// Detect a Mainnet ↔ Stagenet config switch. When the network actually
+    /// Detect a Mainnet ↔ Stagenet ↔ Testnet config switch. When the network actually
     /// changed: flush the OLD network's output cache first, stop any running
     /// scanner, clear in-memory outputs/keys/scanner so state from the old
     /// chain can NEVER mix into the new chain, and flip `inner.network`.
@@ -1846,6 +1846,7 @@ impl WalletState {
     pub async fn switch_network_if_changed(&self) -> Option<(Network, Network)> {
         let next = match crate::wallet::scanner::config_network(&self.app)? {
             "stagenet" => Network::Stagenet,
+            "testnet" => Network::Testnet,
             _ => Network::Mainnet,
         };
         let prev = self.inner.read().await.network;

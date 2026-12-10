@@ -3,6 +3,7 @@ import { Wallet, DollarSign, Send, Loader2, CheckCircle2, ChevronDown, ChevronUp
 import { useVault } from '../../contexts/VaultContext';
 import { useStats } from '../../hooks/useStats';
 import { WalletService } from '../../services/walletService';
+import { RpcClient } from '../../services/rpcClient';
 
 interface ParsedDest {
   address: string;
@@ -69,6 +70,19 @@ export function DirectSendTab({
   const [priority, setPriority] = useState(0); // 0 = AUTO (Normal x4)
   const [feeEstimates, setFeeEstimates] = useState<Record<number, string>>({});
   const { stats } = useStats();
+
+  // --- USD amount entry ---
+  // Same street price the fee estimates and the "≈ $X USD" label use
+  // (stats.price.street). Typed dollars are converted to XMR at that price;
+  // sendAmount always stays the source of truth in XMR (RpcClient.toAtomic
+  // floors to piconero), the USD text is only the input mirror while the
+  // USD unit is selected.
+  const [amountUnit, setAmountUnit] = useState<'XMR' | 'USD'>('XMR');
+  const [usdInput, setUsdInput] = useState('');
+  const streetPrice = (() => {
+    const p = parseFloat((stats?.price?.street || '0').replace(/[$,]/g, ''));
+    return isFinite(p) && p > 0 ? p : 0;
+  })();
 
   // --- Coin Control ---
   const [showCoinControl, setShowCoinControl] = useState(sourceSubaddressIndex !== undefined);
@@ -443,21 +457,58 @@ export function DirectSendTab({
           <div className="space-y-1.5">
             <div className="flex justify-between items-center">
               <label className="text-[11px] text-xmr-dim uppercase tracking-widest flex items-center gap-1.5">
-                <DollarSign size={10} /> Amount (XMR)
+                <DollarSign size={10} /> Amount ({amountUnit})
               </label>
-              <div className="text-[10px] font-black text-xmr-green/60 uppercase tracking-widest">
-                Unlocked: {balance.unlocked} XMR
+              <div className="flex items-center gap-2">
+                <div className="flex rounded-sm border border-xmr-border/50 overflow-hidden">
+                  {(['XMR', 'USD'] as const).map((unit) => (
+                    <button
+                      key={unit}
+                      onClick={() => {
+                        if (unit === amountUnit) return;
+                        if (unit === 'USD') {
+                          // XMR → USD: mirror the current XMR amount into the dollar field.
+                          const amt = parseFloat(sendAmount);
+                          setUsdInput(isFinite(amt) && amt > 0 && streetPrice > 0 ? (amt * streetPrice).toFixed(2) : '');
+                        } else {
+                          // USD → XMR: convert the typed dollars back (12 dp = piconero-exact).
+                          const usd = parseFloat(usdInput);
+                          setSendAmount(isFinite(usd) && usd > 0 && streetPrice > 0 ? (usd / streetPrice).toFixed(12) : '');
+                        }
+                        setAmountUnit(unit);
+                      }}
+                      className={`px-2 py-0.5 text-[9px] font-black uppercase transition-all cursor-pointer ${
+                        amountUnit === unit
+                          ? 'bg-xmr-accent text-xmr-base'
+                          : 'text-xmr-dim hover:text-xmr-green hover:bg-xmr-green/5'
+                      }`}
+                    >
+                      {unit}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-[10px] font-black text-xmr-green/60 uppercase tracking-widest">
+                  Unlocked: {balance.unlocked} XMR
+                </div>
               </div>
             </div>
             <div className="relative group">
               <input
                 type="number"
                 min="0"
-                value={sendAmount}
+                value={amountUnit === 'USD' ? usdInput : sendAmount}
                 onChange={(e) => {
                   const val = e.target.value;
                   if (parseFloat(val) < 0) return;
-                  setSendAmount(val);
+                  if (amountUnit === 'USD') {
+                    setUsdInput(val);
+                    const usd = parseFloat(val);
+                    // Keep sendAmount exact: 12 dp is piconero granularity, which
+                    // RpcClient.toAtomic floors against when building the tx.
+                    setSendAmount(isFinite(usd) && usd > 0 && streetPrice > 0 ? (usd / streetPrice).toFixed(12) : '');
+                  } else {
+                    setSendAmount(val);
+                  }
                 }}
                 placeholder="0.00"
                 className="w-full bg-xmr-base border border-xmr-border p-3 text-2xl font-black text-xmr-accent focus:border-xmr-accent outline-none pr-24"
@@ -472,10 +523,19 @@ export function DirectSendTab({
               </div>
             </div>
 
-            {/* Live USD equivalent of the entered amount (same street price the fee uses) */}
+            {/* Live USD equivalent of the entered amount (same street price the fee uses);
+                in USD mode the dollars are what was typed, so warn only when the feed
+                that should convert them is missing. */}
             {(() => {
+              if (amountUnit === 'USD') {
+                if (streetPrice) return null;
+                return (
+                  <div className="mt-1 text-[11px] text-xmr-error font-mono">
+                    ⚠ No price feed — USD cannot be converted yet
+                  </div>
+                );
+              }
               const amt = parseFloat(sendAmount);
-              const streetPrice = parseFloat((stats?.price?.street || '0').replace(/[$,]/g, ''));
               if (!isFinite(amt) || amt <= 0 || !streetPrice) return null;
               return (
                 <div className="mt-1 text-[11px] text-xmr-dim font-mono">
@@ -492,14 +552,13 @@ export function DirectSendTab({
                   onClick={() => {
                     const unlocked = parseFloat(balance.unlocked);
                     if (unlocked > 0) {
-                      if (pct === 100) {
-                        // For 100% selection in the UI, we subtract a small fee buffer 
-                        // but ensure it never goes below zero.
-                        // Note: Users should use the 'Sweep_All' button for percision.
-                        setSendAmount(Math.max(0, unlocked - 0.0001).toFixed(6));
-                      } else {
-                        setSendAmount((unlocked * (pct / 100)).toFixed(6));
-                      }
+                      // For 100% selection in the UI, we subtract a small fee buffer 
+                      // but ensure it never goes below zero.
+                      // Note: Users should use the 'Sweep_All' button for percision.
+                      const xmr = pct === 100 ? Math.max(0, unlocked - 0.0001) : unlocked * (pct / 100);
+                      setSendAmount(xmr.toFixed(6));
+                      // Keep the USD input mirror in sync while USD mode is active.
+                      if (streetPrice > 0) setUsdInput((xmr * streetPrice).toFixed(2));
                     }
                   }}
                   className="py-1.5 bg-xmr-surface/50 border border-xmr-border/30 text-[9px] text-xmr-dim font-black uppercase hover:border-xmr-accent hover:text-xmr-accent transition-all cursor-pointer"
@@ -648,6 +707,35 @@ export function DirectSendTab({
           CLAIM_XMR_BIO_PAGE
         </a>
       </div>
+
+      {/* ── Pre-confirm review (single send): recipient, XMR amount, USD value ── */}
+      {sendMode === 'single' && (() => {
+        const amt = parseFloat(sendAmount);
+        if (!destAddr || !isFinite(amt) || amt <= 0) return null;
+        return (
+          <div className="border border-xmr-accent/30 bg-xmr-accent/5 rounded-sm p-3 space-y-1.5 mt-2">
+            <div className="text-[10px] font-black uppercase tracking-widest text-xmr-accent flex items-center gap-1.5">
+              <Info size={10} /> Review_Dispatch
+            </div>
+            <div className="flex justify-between items-center text-xs font-mono gap-2">
+              <span className="text-xmr-dim uppercase shrink-0">To</span>
+              <span className="text-xmr-green truncate">{destAddr.slice(0, 14)}…{destAddr.slice(-10)}</span>
+            </div>
+            <div className="flex justify-between items-center text-xs font-mono gap-2">
+              <span className="text-xmr-dim uppercase shrink-0">Amount</span>
+              <span className="text-xmr-green">{RpcClient.formatXmr(RpcClient.toAtomic(amt))} XMR</span>
+            </div>
+            {streetPrice > 0 && (
+              <div className="flex justify-between items-center text-xs font-mono gap-2">
+                <span className="text-xmr-dim uppercase shrink-0">Value</span>
+                <span className="text-xmr-accent">
+                  ≈ ${(amt * streetPrice).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD
+                </span>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <button
         disabled={

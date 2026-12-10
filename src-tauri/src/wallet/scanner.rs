@@ -112,7 +112,7 @@ fn read_config_str(app: &AppHandle, key: &str) -> Option<String> {
         .and_then(|v| v.get(key).and_then(|m| m.as_str()).map(String::from))
 }
 
-/// The chain network selected in config.json — "mainnet" | "stagenet".
+/// The chain network selected in config.json — "mainnet" | "stagenet" | "testnet".
 /// Returns None when config.json is absent or carries no valid "network" key,
 /// so callers can keep their own default (production: Mainnet; the
 /// ROS_ANDROID_OFFLINE_STAGENET debug host: Stagenet). Anything unrecognised
@@ -120,6 +120,7 @@ fn read_config_str(app: &AppHandle, key: &str) -> Option<String> {
 pub(crate) fn config_network(app: &AppHandle) -> Option<&'static str> {
     match read_config_str(app, "network") {
         Some(v) if v.trim().eq_ignore_ascii_case("stagenet") => Some("stagenet"),
+        Some(v) if v.trim().eq_ignore_ascii_case("testnet") => Some("testnet"),
         Some(v) if v.trim().eq_ignore_ascii_case("mainnet") => Some("mainnet"),
         _ => None,
     }
@@ -127,9 +128,10 @@ pub(crate) fn config_network(app: &AppHandle) -> Option<&'static str> {
 
 /// RingCT scan floor for the selected chain network. Stagenet launched after
 /// RingCT was mandatory, so its whole chain is scannable — clamping to
-/// mainnet's 1_220_516 would skip nearly every stagenet block.
+/// mainnet's 1_220_516 would skip nearly every stagenet block. Testnet likewise
+/// launched RingCT-mandatory (March 2017), so its floor is 0 as well.
 fn ringct_floor(network: Option<&str>) -> u64 {
-    if network == Some("stagenet") {
+    if matches!(network, Some("stagenet") | Some("testnet")) {
         0
     } else {
         RINGCT_FORK_HEIGHT
@@ -2420,10 +2422,10 @@ async fn pool_loop<C: DaemonConnector>(
     use futures::stream::StreamExt;
 
     let data_dir = app.state::<WalletState>().data_dir().await;
-    let pool_network = if config_network(&app) == Some("stagenet") {
-        monero_address::Network::Stagenet
-    } else {
-        monero_address::Network::Mainnet
+    let pool_network = match config_network(&app) {
+        Some("stagenet") => monero_address::Network::Stagenet,
+        Some("testnet") => monero_address::Network::Testnet,
+        _ => monero_address::Network::Mainnet,
     };
 
     // Resume from (and accumulate into) the wallet's network-scoped cache.
@@ -3204,12 +3206,20 @@ mod stagenet_network_tests {
     }
 
     #[test]
-    fn ringct_floor_is_zero_only_on_stagenet() {
-        // Stagenet is RingCT-only from genesis — a 1_220_516 clamp would skip
-        // nearly its whole chain; mainnet keeps the fork-height floor.
+    fn ringct_floor_is_zero_only_on_post_ringct_chains() {
+        // Stagenet and testnet are RingCT-only from genesis — a 1_220_516 clamp
+        // would skip nearly their whole chain; mainnet keeps the fork-height floor.
         assert_eq!(ringct_floor(Some("stagenet")), 0);
+        assert_eq!(ringct_floor(Some("testnet")), 0);
         assert_eq!(ringct_floor(Some("mainnet")), RINGCT_FORK_HEIGHT);
         assert_eq!(ringct_floor(None), RINGCT_FORK_HEIGHT);
+    }
+
+    #[test]
+    fn testnet_clearnet_pool_has_a_node_and_keeps_its_scheme() {
+        let nodes = parse_nodes(&bundled(), "testnet", "clearnet");
+        assert!(!nodes.is_empty(), "testnet clearnet pool must not be empty");
+        assert!(nodes.iter().all(|(_, u)| u.starts_with("http")));
     }
 
     /// The stagenet clearnet section as it still stands on GitHub main (fact #852):
