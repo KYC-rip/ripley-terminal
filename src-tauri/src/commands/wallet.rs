@@ -602,7 +602,7 @@ async fn prepare_with_failover(
     // Tor/custom bandwidth makes the ~20MB distribution + circuit build far slower
     // than clearnet, so give them a much larger per-node budget; clearnet stays tight
     // so a dead node is abandoned fast.
-    let per_node_secs: u64 = if mode == "clearnet" { 25 } else { 180 };
+    let per_node_secs: u64 = if mode == "clearnet" { 180 } else { 180 };
     // Tor's .onion pool has many dead hidden services to skip, so try more nodes
     // to reach a healthy one; clearnet nodes are mostly up, so 4 is plenty.
     let max_nodes: usize = if mode == "clearnet" { 4 } else { 10 };
@@ -1259,7 +1259,7 @@ async fn sweep_with_failover(
     // Tor/custom bandwidth makes the ~20MB distribution + circuit build far slower
     // than clearnet, so give them a much larger per-node budget; clearnet stays tight
     // so a dead node is abandoned fast.
-    let per_node_secs: u64 = if mode == "clearnet" { 25 } else { 180 };
+    let per_node_secs: u64 = if mode == "clearnet" { 180 } else { 180 };
     // Tor's .onion pool has many dead hidden services to skip, so try more nodes
     // to reach a healthy one; clearnet nodes are mostly up, so 4 is plenty.
     let max_nodes: usize = if mode == "clearnet" { 4 } else { 10 };
