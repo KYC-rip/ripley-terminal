@@ -10,7 +10,29 @@ interface ParsedDest {
   amount: number;
 }
 
-function parseMultiSend(text: string): { destinations: ParsedDest[]; errors: string[] } {
+export type MoneroNetwork = 'mainnet' | 'stagenet' | 'testnet';
+
+/**
+ * First-character prefixes of each network's standard and subaddress (vendored
+ * monero-address, src-tauri/vendor/monero-oxide/monero-oxide/wallet/address/src/lib.rs:169-183:
+ * mainnet legacy 18 / subaddress 42 → '4' / '8', stagenet 24 / 36 → '5' / '7',
+ * testnet 53 / 63 → '9' / 'B'). The old hardcoded /^[48]/ mainnet regex made
+ * Multi-send reject every valid Testnet/Stagenet recipient before the backend
+ * ever saw it (audit defect D1).
+ */
+const NETWORK_ADDRESS_PREFIX: Record<MoneroNetwork, RegExp> = {
+  mainnet: /^[48]/,
+  stagenet: /^[57]/,
+  testnet: /^[9B]/
+};
+
+export function isValidAddressForNetwork(address: string, network: MoneroNetwork): boolean {
+  return NETWORK_ADDRESS_PREFIX[network] !== undefined
+    ? NETWORK_ADDRESS_PREFIX[network].test(address)
+    : NETWORK_ADDRESS_PREFIX.mainnet.test(address);
+}
+
+export function parseMultiSend(text: string, network: MoneroNetwork = 'mainnet'): { destinations: ParsedDest[]; errors: string[] } {
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
   const destinations: ParsedDest[] = [];
   const errors: string[] = [];
@@ -22,7 +44,7 @@ function parseMultiSend(text: string): { destinations: ParsedDest[]; errors: str
     }
     const address = parts[0];
     const amount = parseFloat(parts[parts.length - 1]);
-    if (!address.match(/^[48]/)) {
+    if (!isValidAddressForNetwork(address, network)) {
       errors.push(`Line ${i + 1}: invalid XMR address`);
       return;
     }
@@ -33,6 +55,32 @@ function parseMultiSend(text: string): { destinations: ParsedDest[]; errors: str
     destinations.push({ address, amount });
   });
   return { destinations, errors };
+}
+
+/**
+ * USD (typed decimal string, up to 6 decimals, optional leading "$" or comma
+ * decimal) → an exact XMR decimal string (12 dp) at the given USD-per-XMR
+ * street price. Port of ripley-os src/os/wallet/webMonero/amounts.ts
+ * usdToPiconero's BigInt micro-unit floor algorithm: both sides scale to
+ * micro units and integer division truncates DOWN, so piconero =
+ * floor(usd_scaled * 10^12 / price_scaled) with no float multiply and no ±1
+ * drift (the old `(usd / streetPrice).toFixed(12)` float chain measured
+ * off-by-1 on ~50% of price/USD pairs — audit fact 5090). Null on
+ * unparseable/zero/negative input, a nonsensical price, or when the result
+ * rounds below 1 piconero.
+ */
+export function usdToXmrString(usd: string, usdPerXmr: number): string | null {
+  if (!Number.isFinite(usdPerXmr) || usdPerXmr <= 0) return null;
+  const v = String(usd).trim().replace(/^\$/, '').replace(',', '.');
+  const m = /^(\d{0,9})(?:\.(\d{0,6}))?$/.exec(v);
+  if (!m || (!m[1] && !m[2])) return null;
+  const micro = BigInt((m[1] || '0') + (m[2] || '').padEnd(6, '0'));   // USD × 10^6
+  const priceMicro = BigInt(Math.round(usdPerXmr * 1_000_000));
+  const piconero = (micro * 1_000_000_000_000n) / priceMicro;         // truncated down
+  if (piconero <= 0n) return null;
+  const whole = piconero / 1_000_000_000_000n;
+  const frac = (piconero % 1_000_000_000_000n).toString().padStart(12, '0');
+  return `${whole}.${frac}`;
 }
 
 interface DirectSendTabProps {
@@ -84,6 +132,23 @@ export function DirectSendTab({
     return isFinite(p) && p > 0 ? p : 0;
   })();
 
+  // --- Chain network (drives the address-prefix gate: parseMultiSend D1 and
+  // the xmr.bio handle classifier D2 must only accept the network's own
+  // prefixes). A network switch relocks and remounts the vault UI, so loading
+  // at mount is enough; the default is mainnet until the config answers.
+  const [chainNetwork, setChainNetwork] = useState<MoneroNetwork>('mainnet');
+  useEffect(() => {
+    let alive = true;
+    window.api.getConfig()
+      .then((cfg: any) => {
+        if (!alive) return;
+        const n = cfg?.network;
+        setChainNetwork(n === 'stagenet' || n === 'testnet' ? n : 'mainnet');
+      })
+      .catch(() => { /* keep mainnet default */ });
+    return () => { alive = false; };
+  }, []);
+
   // --- Coin Control ---
   const [showCoinControl, setShowCoinControl] = useState(sourceSubaddressIndex !== undefined);
   const [selectedOutputs, setSelectedOutputs] = useState<Set<string>>(new Set());
@@ -103,7 +168,10 @@ export function DirectSendTab({
     }
 
     const val = destAddr.trim();
-    if (val.length > 0 && val.length < 50 && !val.includes(' ') && !/^[48]/.test(val)) {
+    // D2 fix: the old mainnet-only /^[48]/ test misclassified short
+    // stagenet/testnet address strings as xmr.bio handles; gate on the
+    // current network's own address prefixes instead.
+    if (val.length > 0 && val.length < 50 && !val.includes(' ') && !isValidAddressForNetwork(val, chainNetwork)) {
       if (resolveBioRef.current) clearTimeout(resolveBioRef.current);
 
       setIsResolvingBio(true);
@@ -135,7 +203,7 @@ export function DirectSendTab({
       setIsResolvingBio(false);
       if (resolveBioRef.current) clearTimeout(resolveBioRef.current);
     }
-  }, [destAddr, sendMode]);
+  }, [destAddr, sendMode, chainNetwork]);
 
   // 🔗 Consume Deep Link Data
   useEffect(() => {
@@ -158,7 +226,7 @@ export function DirectSendTab({
     } else setIsBanned(false);
   }, [destAddr, sendMode]);
 
-  const parsed = sendMode === 'multi' ? parseMultiSend(multiText) : { destinations: [], errors: [] };
+  const parsed = sendMode === 'multi' ? parseMultiSend(multiText, chainNetwork) : { destinations: [], errors: [] };
   const multiTotal = parsed.destinations.reduce((sum, d) => sum + d.amount, 0);
 
   const toggleOutput = (keyImage: string) => {
@@ -471,9 +539,9 @@ export function DirectSendTab({
                           const amt = parseFloat(sendAmount);
                           setUsdInput(isFinite(amt) && amt > 0 && streetPrice > 0 ? (amt * streetPrice).toFixed(2) : '');
                         } else {
-                          // USD → XMR: convert the typed dollars back (12 dp = piconero-exact).
-                          const usd = parseFloat(usdInput);
-                          setSendAmount(isFinite(usd) && usd > 0 && streetPrice > 0 ? (usd / streetPrice).toFixed(12) : '');
+                          // USD → XMR: exact BigInt micro-unit floor conversion
+                          // (port of ripley-os usdToPiconero; 12 dp = piconero-exact).
+                          setSendAmount(usdToXmrString(usdInput, streetPrice) ?? '');
                         }
                         setAmountUnit(unit);
                       }}
@@ -502,10 +570,11 @@ export function DirectSendTab({
                   if (parseFloat(val) < 0) return;
                   if (amountUnit === 'USD') {
                     setUsdInput(val);
-                    const usd = parseFloat(val);
-                    // Keep sendAmount exact: 12 dp is piconero granularity, which
-                    // RpcClient.toAtomic floors against when building the tx.
-                    setSendAmount(isFinite(usd) && usd > 0 && streetPrice > 0 ? (usd / streetPrice).toFixed(12) : '');
+                    // Exact fill: usdToXmrString floors with BigInt integer math
+                    // (never float), yielding the 12-dp decimal string that
+                    // RpcClient.toAtomic parses piconero-exactly when building
+                    // the tx — review value ≡ sent value.
+                    setSendAmount(usdToXmrString(val, streetPrice) ?? '');
                   } else {
                     setSendAmount(val);
                   }
@@ -723,7 +792,11 @@ export function DirectSendTab({
             </div>
             <div className="flex justify-between items-center text-xs font-mono gap-2">
               <span className="text-xmr-dim uppercase shrink-0">Amount</span>
-              <span className="text-xmr-green">{RpcClient.formatXmr(RpcClient.toAtomic(amt))} XMR</span>
+              {/* SAME helper on the SAME source string as the send path:
+                  RpcClient.toAtomic parses this exact 12-dp decimal (BigInt,
+                  no float), and WalletService.sendTransaction runs the identical
+                  toAtomic on parseFloat(sendAmount) — review value ≡ sent value. */}
+              <span className="text-xmr-green">{RpcClient.formatXmr(RpcClient.toAtomic(sendAmount))} XMR</span>
             </div>
             {streetPrice > 0 && (
               <div className="flex justify-between items-center text-xs font-mono gap-2">
