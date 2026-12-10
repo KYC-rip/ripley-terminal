@@ -26,3 +26,13 @@ dist-ssr
 
 # Binaries
 resources/bin/
+
+# tsc -b re-emits compiled twins next to sources (tsconfig.renderer/node have
+# no outDir); these are build artifacts, never source (only window.d.ts is
+# hand-written and tracked under src/)
+/electron.vite.config.js
+/electron.vite.config.d.ts
+src/**/*.js
+src/**/*.js.map
+src/**/*.d.ts
+!src/renderer/window.d.ts
