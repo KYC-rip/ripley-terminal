@@ -62,6 +62,52 @@ fn validate_non_onion_host(url: &tauri::Url) -> Result<(), String> {
     Ok(())
 }
 
+/// Read a string field from config.json, if present (same confined-read pattern as
+/// `wallet::scanner::read_config_str`, kept local so the fetch guard needs no new pub API).
+fn read_config_string(app: &AppHandle, key: &str) -> Option<String> {
+    let dir = crate::paths::data_dir(app).ok()?;
+    let path = dir.join("config.json");
+    crate::paths::read_confined_to_string(&path)
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v.get(key).and_then(|m| m.as_str()).map(String::from))
+}
+
+/// Pure core of the custom-Esplora allowlist: the request's ORIGIN (scheme + host +
+/// effective port, paths ignored) must equal the origin of the user's configured custom
+/// Esplora backend URL. Anything else — other hosts, other ports, a scheme downgrade —
+/// keeps the default deny.
+fn target_matches_configured_origin(target: &tauri::Url, configured: &str) -> bool {
+    let Ok(cfg) = tauri::Url::parse(configured.trim()) else {
+        return false;
+    };
+    if cfg.scheme() != target.scheme() {
+        return false;
+    }
+    match (target.host_str(), cfg.host_str()) {
+        (Some(a), Some(b)) if !a.is_empty() && a.eq_ignore_ascii_case(b) => {}
+        _ => return false,
+    }
+    target.port_or_known_default() == cfg.port_or_known_default()
+}
+
+/// Custom-Esplora allowlist for the private/loopback deny. The default deny stays: a
+/// private/loopback destination is exempt ONLY when the user explicitly opted in via the
+/// Bitcoin backend modal ("Allow private/LAN node on this device" → `esploraAllowPrivateNode`)
+/// AND the request origin is exactly their persisted custom backend (`esploraBackendUrl`).
+/// Both keys are written together by that one user action; the URL-match leg stops the
+/// opt-in from becoming a blanket private-network allow for arbitrary fetches.
+fn custom_esplora_private_allowed(app: &AppHandle, target: &tauri::Url) -> bool {
+    if !crate::wallet::scanner::read_config_bool(app, "esploraAllowPrivateNode") {
+        return false;
+    }
+    let configured = match read_config_string(app, "esploraBackendUrl") {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => return false,
+    };
+    target_matches_configured_origin(target, &configured)
+}
+
 fn is_tun_fake_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
@@ -220,11 +266,21 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
 
     let parsed = tauri::Url::parse(&target).map_err(|_| "Invalid URL".to_string())?;
     let onion = is_onion(&target);
+    // Custom-Esplora allowlist: private/loopback destinations are exempt from the deny
+    // ONLY for the user's own opted-in backend node (see custom_esplora_private_allowed).
+    let esplora_private = !onion && custom_esplora_private_allowed(app, &parsed);
     if !onion {
         if parsed.scheme() != "https" && parsed.scheme() != "http" {
             return Err("Only http(s) URLs are supported".into());
         }
-        validate_non_onion_host(&parsed)?;
+        if esplora_private {
+            // Keep the credentials ban even on the allowlisted origin.
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("URL credentials are not allowed".into());
+            }
+        } else {
+            validate_non_onion_host(&parsed)?;
+        }
     }
 
     let route = if onion { "tor" } else { mode.as_str() };
@@ -277,6 +333,20 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
             .await
         }
         _ => {
+            if esplora_private {
+                // The destination is the user's own opted-in Esplora node: it may be a
+                // literal private IP or an mDNS `.local` name that clearnet DNS cannot
+                // resolve, so the resolve-then-pin step adds nothing — fetch as-is.
+                return ros_reqwest(
+                    reqwest::Client::builder(),
+                    &method,
+                    &target,
+                    &req.headers,
+                    &body,
+                    has_body,
+                )
+                .await;
+            }
             let host = parsed.host_str().unwrap_or("");
             let port = parsed.port_or_known_default().unwrap_or(443);
             let addrs: Vec<_> = tokio::time::timeout(
@@ -596,4 +666,71 @@ pub async fn resolve_openalias(
         dnssec: true,
         ticker,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> tauri::Url {
+        tauri::Url::parse(s).unwrap()
+    }
+
+    /// The reported defect (finding 5261): a user-configured LAN node
+    /// http://192.168.0.245:8899/api must be origin-matched exactly — the same
+    /// origin on any path is allowed, everything one field off stays denied.
+    #[test]
+    fn esplora_origin_match_is_exact_on_scheme_host_and_port() {
+        assert!(target_matches_configured_origin(
+            &url("http://192.168.0.245:8899/api"),
+            "http://192.168.0.245:8899/api"
+        ));
+        // Path is irrelevant — only the ORIGIN is allowlisted.
+        assert!(target_matches_configured_origin(
+            &url("http://192.168.0.245:8899/api/blocks/tip/height"),
+            "http://192.168.0.245:8899/api"
+        ));
+        // Deny: different host in the same LAN, different port, scheme mismatch.
+        assert!(!target_matches_configured_origin(
+            &url("http://192.168.0.246:8899/api"),
+            "http://192.168.0.245:8899/api"
+        ));
+        assert!(!target_matches_configured_origin(
+            &url("http://192.168.0.245:3002/api"),
+            "http://192.168.0.245:8899/api"
+        ));
+        assert!(!target_matches_configured_origin(
+            &url("https://192.168.0.245:8899/api"),
+            "http://192.168.0.245:8899/api"
+        ));
+        // Deny: absent or garbage configured URL (no opt-in URL → no exemption).
+        assert!(!target_matches_configured_origin(
+            &url("http://192.168.0.245:8899/api"),
+            ""
+        ));
+        assert!(!target_matches_configured_origin(
+            &url("http://192.168.0.245:8899/api"),
+            "not a url"
+        ));
+        // Explicit default port == omitted port; hostname case-insensitive.
+        assert!(target_matches_configured_origin(
+            &url("http://10.0.0.5:80/api"),
+            "http://10.0.0.5/api"
+        ));
+        assert!(target_matches_configured_origin(
+            &url("http://umbrel.local:3006/api"),
+            "http://UMBREL.local:3006/api"
+        ));
+    }
+
+    /// The default deny itself is unchanged: private/loopback literal IPs and
+    /// local names are still rejected by validate_non_onion_host; the exemption
+    /// lives only in the custom-Esplora caller in route_fetch.
+    #[test]
+    fn default_deny_still_blocks_private_and_local() {
+        assert!(validate_non_onion_host(&url("http://192.168.0.245:8899/api")).is_err());
+        assert!(validate_non_onion_host(&url("http://127.0.0.1/api")).is_err());
+        assert!(validate_non_onion_host(&url("http://umbrel.local:3006/api")).is_err());
+        assert!(validate_non_onion_host(&url("https://mempool.space/api")).is_ok());
+    }
 }
