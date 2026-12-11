@@ -597,10 +597,17 @@ export function DirectSendTab({
                 that should convert them is missing. */}
             {(() => {
               if (amountUnit === 'USD') {
-                if (streetPrice) return null;
+                if (!streetPrice) {
+                  return (
+                    <div className="mt-1 text-[11px] text-xmr-error font-mono">
+                      ⚠ No price feed — USD cannot be converted yet
+                    </div>
+                  );
+                }
+                if (!sendAmount) return null;
                 return (
-                  <div className="mt-1 text-[11px] text-xmr-error font-mono">
-                    ⚠ No price feed — USD cannot be converted yet
+                  <div className="mt-1 text-[11px] text-xmr-dim font-mono">
+                    ≈ {RpcClient.formatXmr(RpcClient.toAtomic(sendAmount))} XMR (1 XMR ≈ ${streetPrice.toFixed(2)})
                   </div>
                 );
               }
