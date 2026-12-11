@@ -23,7 +23,7 @@ export type MoneroNetwork = 'mainnet' | 'stagenet' | 'testnet';
 const NETWORK_ADDRESS_PREFIX: Record<MoneroNetwork, RegExp> = {
   mainnet: /^[48]/,
   stagenet: /^[57]/,
-  testnet: /^[9B]/
+  testnet: /^[9AB]/
 };
 
 export function isValidAddressForNetwork(address: string, network: MoneroNetwork): boolean {

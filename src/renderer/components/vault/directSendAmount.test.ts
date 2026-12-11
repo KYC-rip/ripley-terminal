@@ -154,6 +154,8 @@ describe('parseMultiSend — network-aware address prefixes (D1)', () => {
   it('isValidAddressForNetwork defaults unknown networks to the mainnet gate', () => {
     expect(isValidAddressForNetwork('4x', 'mainnet')).toBe(true);
     expect(isValidAddressForNetwork('9x', 'testnet')).toBe(true);
+    expect(isValidAddressForNetwork('Ax', 'testnet')).toBe(true);
+    expect(isValidAddressForNetwork('Bx', 'testnet')).toBe(true);
     expect(isValidAddressForNetwork('9x', 'mainnet')).toBe(false);
   });
 });
