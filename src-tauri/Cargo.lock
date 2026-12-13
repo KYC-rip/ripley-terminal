@@ -2342,6 +2342,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fips204"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a823e139c2d539b1b735d31cdce8b0b356671585eac3d54dec79d1d15052093b"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6144,7 +6155,7 @@ dependencies = [
 
 [[package]]
 name = "ripley-terminal"
-version = "2.1.22"
+version = "2.1.23"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6160,6 +6171,7 @@ dependencies = [
  "ed25519-dalek",
  "encoding_rs",
  "env_logger",
+ "fips204",
  "futures",
  "hex",
  "hex-literal",
@@ -6809,12 +6821,13 @@ dependencies = [
 
 [[package]]
 name = "sha3"
-version = "0.10.8"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75872d278a8f37ef87fa0ddbda7802605cb18344497949862c0d4dcb291eba60"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest",
  "keccak",
+ "zeroize",
 ]
 
 [[package]]

@@ -655,8 +655,7 @@ pub fn run() {
             if ros_source == "ota" {
                 let ota_boot = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                    let r = updater::check_and_stage_update(&ota_boot).await;
+                    let r = updater::wait_for_network_then_check(&ota_boot).await;
                     if let Some(e) = &r.error {
                         emit_log(&ota_boot, "OTA", "warn", &format!("update check failed: {e}"));
                     } else if r.updated {

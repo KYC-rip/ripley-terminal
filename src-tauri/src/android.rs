@@ -1650,8 +1650,15 @@ pub fn run() {
             if !DEBUG_LOCAL_UI {
                 let ota_boot = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                    updater::check_and_stage_update(&ota_boot).await;
+                    let r = updater::wait_for_network_then_check(&ota_boot).await;
+                    if let Some(e) = &r.error {
+                        log::warn!("[ota] boot update check failed: {e}");
+                    } else if r.updated {
+                        log::info!(
+                            "[ota] staged RipleyOS v{} — applies next launch",
+                            r.version.unwrap_or_default()
+                        );
+                    }
                 });
             }
 

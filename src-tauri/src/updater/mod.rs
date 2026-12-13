@@ -32,11 +32,26 @@ fn read_state(app: &AppHandle) -> Option<ota::State> {
     serde_json::from_slice(&raw).ok()
 }
 
+/// True when a cached OTA `version` is strictly newer than this native binary's own
+/// bundled fallback (`CARGO_PKG_VERSION`). Upgrading the native app (e.g. `2.1.23` ->
+/// `2.1.24`) automatically supersedes older cached OTAs (e.g. `2.1.23.1`) instead of
+/// leaving the user stuck on stale cached JS.
+fn is_newer_than_bundled(candidate: &str) -> bool {
+    match (
+        ota::parse_semver(candidate),
+        ota::parse_semver(env!("CARGO_PKG_VERSION")),
+    ) {
+        (Some(c), Some(b)) => c > b,
+        _ => false,
+    }
+}
+
 /// Resolve-at-launch + re-verify (runbook §5.2–5.3). Returns a ready in-memory bundle:
 ///
-/// 1. If `state.json` names a cached archive, read it and re-hash against
-///    `state.sha256` — this closes the TOCTOU/tamper window between the download-time
-///    check and now. On any mismatch or read error, fall through to the fallback.
+/// 1. If `state.json` names a cached archive strictly newer than this binary's bundled
+///    fallback (`CARGO_PKG_VERSION`), read it and re-hash against `state.sha256` — this
+///    closes the TOCTOU/tamper window between the download-time check and now. On any
+///    mismatch, read error, or native-upgrade supersession, fall through to the fallback.
 /// 2. Otherwise (or on cache failure) use the binary-embedded fallback, re-checked
 ///    against the pinned [`ota::FALLBACK_SHA256`].
 ///
@@ -44,27 +59,36 @@ fn read_state(app: &AppHandle) -> Option<ota::State> {
 /// itself is compromised; the caller should refuse to load ROS (fail closed).
 pub fn load_bundle_at_launch(app: &AppHandle) -> Option<protocol::RosBundle> {
     if let (Ok(dir), Some(state)) = (ota_dir(app), read_state(app)) {
-        let path = dir.join(format!("ros-{}.tar.zst", state.version));
-        match crate::paths::read_confined_bytes(&path) {
-            Ok(bytes) if ota::verify_archive_hash(&bytes, &state.sha256) => {
-                match protocol::RosBundle::from_archive(&bytes) {
-                    Ok(b) => {
-                        log::info!("[ota] loaded verified cache bundle v{}", state.version);
-                        return Some(b);
+        if !is_newer_than_bundled(&state.version) {
+            log::info!(
+                "[ota] native bundle v{} supersedes cached OTA v{} — using bundled fallback",
+                env!("CARGO_PKG_VERSION"),
+                state.version
+            );
+            let _ = crate::paths::remove_confined_file(&dir.join("state.json"));
+        } else {
+            let path = dir.join(format!("ros-{}.tar.zst", state.version));
+            match crate::paths::read_confined_bytes(&path) {
+                Ok(bytes) if ota::verify_archive_hash(&bytes, &state.sha256) => {
+                    match protocol::RosBundle::from_archive(&bytes) {
+                        Ok(b) => {
+                            log::info!("[ota] loaded verified cache bundle v{}", state.version);
+                            return Some(b);
+                        }
+                        Err(e) => log::warn!(
+                            "[ota] cache archive v{} unreadable ({e}) — using fallback",
+                            state.version
+                        ),
                     }
-                    Err(e) => log::warn!(
-                        "[ota] cache archive v{} unreadable ({e}) — using fallback",
-                        state.version
-                    ),
                 }
+                Ok(_) => log::warn!("[ota] cache archive hash mismatch — using fallback"),
+                Err(e) => log::warn!("[ota] cache archive missing ({e}) — using fallback"),
             }
-            Ok(_) => log::warn!("[ota] cache archive hash mismatch — using fallback"),
-            Err(e) => log::warn!("[ota] cache archive missing ({e}) — using fallback"),
+            // The cached archive named by state.json is gone/corrupt: drop the stale pointer
+            // so status + the rollback gate reflect the fallback and the updater re-fetches
+            // that version instead of treating it as already-installed.
+            let _ = crate::paths::remove_confined_file(&dir.join("state.json"));
         }
-        // The cached archive named by state.json is gone/corrupt: drop the stale pointer
-        // so status + the rollback gate reflect the fallback and the updater re-fetches
-        // that version instead of treating it as already-installed.
-        let _ = crate::paths::remove_confined_file(&dir.join("state.json"));
     }
 
     // Bundled fallback (first run, offline, or a bad cache).
@@ -84,31 +108,32 @@ pub fn load_bundle_at_launch(app: &AppHandle) -> Option<protocol::RosBundle> {
     }
 }
 
-/// The currently active bundle version for status reporting: the cached state version,
-/// else `"fallback"`.
+/// The currently active bundle version for status reporting: the cached state version
+/// when strictly newer than the native bundled fallback, else `"fallback"`.
 pub fn active_version(app: &AppHandle) -> String {
     read_state(app)
         .map(|s| s.version)
+        .filter(|v| is_newer_than_bundled(v))
         .unwrap_or_else(|| "fallback".to_string())
 }
 
 /// Current version for the rollback gate, RECONCILED with reality: the cached state
-/// version only if its archive is present AND still hashes to `state.sha256`; otherwise
-/// `"0.0.0"`. Without this, a stale `state.json` (archive lost/corrupt → launch fell back
-/// to the bundled fallback) would make the updater treat that same signed version as
-/// "up to date" and never re-download it — stranding the user on the fallback until a
-/// higher version ships. Pure (no side effects); the stale pointer is cleared at launch
-/// by `load_bundle_at_launch`.
+/// version only if its archive is present, hashes to `state.sha256`, AND is strictly
+/// newer than `CARGO_PKG_VERSION`; otherwise `CARGO_PKG_VERSION` (the bundled fallback's
+/// floor). That way native `2.1.23` only accepts OTAs `> 2.1.23` (e.g. `2.1.23.1`), and a
+/// lost/corrupt cache still allows re-fetching that newer OTA. Pure (no side effects).
 fn current_semver(app: &AppHandle) -> String {
     if let (Ok(dir), Some(state)) = (ota_dir(app), read_state(app)) {
-        let path = dir.join(format!("ros-{}.tar.zst", state.version));
-        if let Ok(bytes) = crate::paths::read_confined_bytes(&path) {
-            if ota::verify_archive_hash(&bytes, &state.sha256) {
-                return state.version;
+        if is_newer_than_bundled(&state.version) {
+            let path = dir.join(format!("ros-{}.tar.zst", state.version));
+            if let Ok(bytes) = crate::paths::read_confined_bytes(&path) {
+                if ota::verify_archive_hash(&bytes, &state.sha256) {
+                    return state.version;
+                }
             }
         }
     }
-    "0.0.0".to_string()
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 /// The manifest URL to check. Pinned to `ota::OTA_MANIFEST_URL` in release; a DEV-ONLY
@@ -201,33 +226,47 @@ pub async fn check_and_stage_update(app: &AppHandle) -> CheckResult {
     use crate::commands::system::proxied_get_bytes;
     use std::time::Duration;
 
-    // 1. manifest + detached sig (routed; ros.rip → onion in Tor mode). Small, tight caps.
+    // 1. manifest + hybrid detached sigs (Ed25519 + ML-DSA-65; routed via onion in Tor mode).
     let m_url = manifest_url();
     let manifest_raw =
-        match proxied_get_bytes(app, &m_url, Duration::from_secs(30), Some(1 << 20)).await {
+        match proxied_get_bytes(app, &m_url, Duration::from_secs(45), Some(1 << 20)).await {
             Ok(b) => b,
+            // Over Tor/SOCKS, `http_over_stream` maps HTTP 404 (empty OTA bucket before
+            // the first release) to `Err("HTTP 404 ...")`. Treat cleanly as up to date.
+            Err(e) if e.contains("HTTP 404") => {
+                log::info!("OTA manifest not published yet (404); staying on bundled RipleyOS");
+                return CheckResult::up_to_date(current_semver(app));
+            }
             Err(e) => return CheckResult::err(format!("manifest fetch failed: {e}")),
         };
     // If the OTA endpoint isn't published yet, static hosts return an HTML SPA fallback
     // (`<!doctype html>...`) instead of a JSON manifest. Treat cleanly as no update yet
-    // rather than failing with a noisy 4096-byte signature cap error on every launch.
+    // rather than failing with a noisy signature cap error on every launch.
     let first_non_ws = manifest_raw.iter().copied().find(|b| !b.is_ascii_whitespace());
     if first_non_ws != Some(b'{') {
         log::info!("OTA manifest endpoint not published yet (non-JSON response); staying on bundled RipleyOS");
         return CheckResult::up_to_date(current_semver(app));
     }
     let sig_url = format!("{m_url}.sig");
-    let sig = match proxied_get_bytes(app, &sig_url, Duration::from_secs(30), Some(4096)).await {
+    let sig = match proxied_get_bytes(app, &sig_url, Duration::from_secs(45), Some(4096)).await {
         Ok(b) => b,
-        Err(e) => return CheckResult::err(format!("signature fetch failed: {e}")),
+        Err(e) => return CheckResult::err(format!("Ed25519 signature fetch failed: {e}")),
     };
+    let pq_sig_url = format!("{m_url}.mldsa65.sig");
+    let pq_sig =
+        match proxied_get_bytes(app, &pq_sig_url, Duration::from_secs(45), Some(8192)).await {
+            Ok(b) => b,
+            Err(e) => return CheckResult::err(format!("ML-DSA-65 signature fetch failed: {e}")),
+        };
 
-    // 2. Verify + gate (pure; pinned key + injected clock/current/backend).
+    // 2. Hybrid verify + gate (pure; both pinned keys + injected clock/current/backend).
     let current = current_semver(app);
     let manifest = match ota::evaluate_manifest(
         &ota::OTA_UPDATE_PUBKEY,
+        &ota::OTA_UPDATE_MLDSA65_PUBKEY,
         &manifest_raw,
         &sig,
+        &pq_sig,
         now_unix(),
         &current,
         env!("CARGO_PKG_VERSION"),
@@ -239,12 +278,13 @@ pub async fn check_and_stage_update(app: &AppHandle) -> CheckResult {
     };
 
     // 3. Download the archive from the PINNED origin (derived from the manifest URL, not
-    //    the manifest's own `url` field), bigger timeout + hard size cap; verify its hash.
+    //    the manifest's own `url` field), generous timeout (5 min for ~23 MiB over Tor) +
+    //    hard size cap; verify its hash.
     let archive_url = archive_url_for(&m_url, &manifest.version);
     let archive = match proxied_get_bytes(
         app,
         &archive_url,
-        Duration::from_secs(120),
+        Duration::from_secs(300),
         Some(ota::OTA_MAX_BYTES),
     )
     .await
@@ -271,6 +311,26 @@ pub async fn check_and_stage_update(app: &AppHandle) -> CheckResult {
         manifest.version
     );
     CheckResult::updated(manifest.version)
+}
+
+/// Boot-time OTA check helper: lets the window paint first, then in Tor mode waits up to
+/// 90s for Arti Tor to finish bootstrapping before fetching the manifest (instead of a
+/// blind 8s sleep that routinely raced Tor bootstrap).
+pub async fn wait_for_network_then_check(app: &AppHandle) -> CheckResult {
+    use std::time::Duration;
+    use tauri::Manager;
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    if crate::wallet::scanner::read_routing_mode(app) == "tor" {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        while tokio::time::Instant::now() < deadline {
+            if app.state::<crate::tor::TorState>().get_client().await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    check_and_stage_update(app).await
 }
 
 /// Status for the Settings UI.

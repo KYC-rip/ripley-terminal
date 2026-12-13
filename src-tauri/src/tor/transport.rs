@@ -614,6 +614,7 @@ pub async fn tor_get_capped(
     tor: &TorClient<PreferredRuntime>,
     url: &str,
     limit: usize,
+    timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let (https, host, port, path) = parse_url(url)?;
     let exchange = async {
@@ -623,13 +624,18 @@ pub async fn tor_get_capped(
             .map_err(|e| format!("Tor connect to {host}:{port} failed: {e}"))?;
         http_get_over(stream, https, &host, &path, &[], Some(limit)).await
     };
-    tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
+    tokio::time::timeout(timeout, exchange)
         .await
-        .map_err(|_| format!("Tor GET to {host} timed out"))?
+        .map_err(|_| format!("Tor GET to {host} timed out after {}s", timeout.as_secs()))?
 }
 
 /// `socks_get` with the same during-collection size cap as `tor_get_capped`.
-pub async fn socks_get_capped(proxy: &str, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub async fn socks_get_capped(
+    proxy: &str,
+    url: &str,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let (https, host, port, path) = parse_url(url)?;
     let exchange = async {
         let stream = Socks5Stream::connect(proxy, (host.as_str(), port))
@@ -637,9 +643,9 @@ pub async fn socks_get_capped(proxy: &str, url: &str, limit: usize) -> Result<Ve
             .map_err(|e| format!("SOCKS connect to {host}:{port} via {proxy} failed: {e}"))?;
         http_get_over(stream, https, &host, &path, &[], Some(limit)).await
     };
-    tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
+    tokio::time::timeout(timeout, exchange)
         .await
-        .map_err(|_| format!("SOCKS GET to {host} timed out"))?
+        .map_err(|_| format!("SOCKS GET to {host} timed out after {}s", timeout.as_secs()))?
 }
 
 /// General HTTP/HTTPS request over Arti Tor supporting any HTTP method (GET/POST/PUT/DELETE),

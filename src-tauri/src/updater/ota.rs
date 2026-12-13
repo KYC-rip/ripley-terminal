@@ -2,9 +2,10 @@
 //!
 //! Design + threat model: `kyc-rip/docs/ota-signed-updates.md`. The renderer (ROS) is
 //! untrusted and drives sensitive wallet commands, so **arbitrary remote JS must never
-//! run**: an update is only accepted if it is signed by the pinned Ed25519 key AND
-//! passes rollback / freshness / backend-compat / size / content-hash gates. The server
-//! and CDN are never trusted.
+//! run**: an update is only accepted if it passes **hybrid** Ed25519 + ML-DSA-65
+//! (FIPS 204) signature verification against both pinned keys AND passes rollback /
+//! freshness / backend-compat / size / content-hash gates. The server and CDN are never
+//! trusted.
 //!
 //! Everything in this file that makes a trust decision is a **pure function** (no I/O,
 //! no clock, no network) so it is exhaustively unit-testable; the clock and the pinned
@@ -13,10 +14,19 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Ed25519 verifying key, pinned in the signed binary — the OTA trust anchor.
+/// Ed25519 verifying key, pinned in the signed binary — classical OTA trust anchor.
 /// Production key (backed up offline; rotation-via-release only — decision #5).
 pub const OTA_UPDATE_PUBKEY: [u8; 32] =
     hex_literal::hex!("499e307aa4fd84e47a2e3dffbf030eeedd95cee566a67c87ad66afd814cf8907");
+
+/// ML-DSA-65 (FIPS 204, NIST Level 3) verifying key, pinned in the signed binary —
+/// post-quantum OTA trust anchor. Both `OTA_UPDATE_PUBKEY` (Ed25519) AND this key must
+/// verify over the raw `manifest.json` bytes before any manifest is trusted.
+/// SHA-256 fingerprint: `52457ff9af5486e78651c6d63a4b880bed47dc76deaae2581e0aa18df5632e74`.
+pub const OTA_UPDATE_MLDSA65_PUBKEY: [u8; fips204::ml_dsa_65::PK_LEN] =
+    *include_bytes!("ota-mldsa65.pub");
+pub const OTA_UPDATE_MLDSA65_PUBKEY_SHA256: &str =
+    "52457ff9af5486e78651c6d63a4b880bed47dc76deaae2581e0aa18df5632e74";
 
 /// Clearnet manifest URL + its byte-identical `.onion` mirror (Tor-routed in native).
 pub const OTA_MANIFEST_URL: &str = "https://ros.rip/ota/manifest.json";
@@ -38,7 +48,7 @@ pub const OTA_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 /// load: if the on-disk resource doesn't match, the binary's integrity is compromised.
 /// Regenerated together with the resource by `ripley-os/scripts/build-ota.mjs`.
 pub const FALLBACK_SHA256: &str =
-    "32048038bdc3bb189574fd7243d8926c4f1d6acbd7ec81e40fca5cc8f4584d53";
+    "b4b4fdf4665f5c543064ba07eea6f72fb7e48eb8fa1c0faca3a688ffca65d9d6";
 
 /// The signed manifest served at `OTA_MANIFEST_URL`. Its detached `.sig` is Ed25519
 /// over the RAW bytes of this document exactly as served — so we verify the bytes
@@ -67,6 +77,7 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OtaReject {
     BadSignature,
+    BadPqSignature,
     BadJson(String),
     UnsupportedSchema(u32),
     BadSemver(String),
@@ -79,7 +90,10 @@ pub enum OtaReject {
 impl std::fmt::Display for OtaReject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OtaReject::BadSignature => write!(f, "manifest signature verification failed"),
+            OtaReject::BadSignature => write!(f, "manifest Ed25519 signature verification failed"),
+            OtaReject::BadPqSignature => {
+                write!(f, "manifest ML-DSA-65 signature verification failed")
+            }
             OtaReject::BadJson(e) => write!(f, "manifest JSON parse error: {e}"),
             OtaReject::UnsupportedSchema(s) => write!(f, "unsupported manifest schema {s}"),
             OtaReject::BadSemver(v) => write!(f, "unparseable version \"{v}\""),
@@ -118,19 +132,43 @@ pub fn verify_sig(vk_bytes: &[u8; 32], raw: &[u8], sig: &[u8]) -> bool {
     vk.verify_strict(raw, &sig).is_ok()
 }
 
-/// Parse a `major.minor.patch` core, ignoring any `-prerelease`/`+build` suffix. Returns
-/// None if the three numeric components aren't present. Enough for our own version line
-/// (we control the manifest); not a full SemVer implementation.
-pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+/// Verify an ML-DSA-65 (FIPS 204) detached signature (`sig`, 3,309 raw bytes) over `raw`
+/// with the given 1,952-byte verifying key using empty context (`b""`, matching Node
+/// `crypto.sign(null, raw, privKey)`). Pure; malformed input returns false.
+pub fn verify_mldsa65_sig(
+    pk_bytes: &[u8; fips204::ml_dsa_65::PK_LEN],
+    raw: &[u8],
+    sig: &[u8],
+) -> bool {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{SerDes, Verifier};
+    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; ml_dsa_65::SIG_LEN], _> = sig.try_into() else {
+        return false;
+    };
+    pk.verify(raw, &sig_arr, &[])
+}
+
+/// Parse a `major.minor.patch[.rev]` core, ignoring any `-prerelease`/`+build` suffix.
+/// A 3-part version `2.1.23` parses as `(2, 1, 23, 0)` so JS-only OTA hotfixes on top of
+/// `2.1.23` can use `2.1.23.1`, `2.1.23.2`, …, while a subsequent native release `2.1.24`
+/// (`(2, 1, 24, 0)`) automatically supersedes every `2.1.23.x` cached OTA.
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64, u64)> {
     let core = s.trim().split(['-', '+']).next().unwrap_or("");
     let mut it = core.split('.');
     let a = it.next()?.parse().ok()?;
     let b = it.next()?.parse().ok()?;
     let c = it.next()?.parse().ok()?;
+    let d = match it.next() {
+        None => 0,
+        Some(v) => v.parse().ok()?,
+    };
     if it.next().is_some() {
-        return None; // 1.2.3.4 is not a valid core
+        return None; // 5+ segments are invalid
     }
-    Some((a, b, c))
+    Some((a, b, c, d))
 }
 
 /// Parse an RFC 3339 timestamp (e.g. `2026-07-09T00:00:00Z`) to unix seconds.
@@ -140,25 +178,31 @@ fn released_unix(s: &str) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-/// The whole trust decision, pure. Order matters: signature FIRST (over raw bytes,
-/// before any parse), then structural + policy gates. `now_unix` and the pinned key are
-/// injected so this is deterministic and unit-testable.
+/// The whole trust decision, pure. Order matters: BOTH hybrid signatures FIRST (Ed25519
+/// AND ML-DSA-65 over raw bytes, before any JSON parse), then structural + policy gates.
+/// `now_unix` and both pinned keys are injected so this is deterministic and unit-testable.
 ///
-/// - `raw` / `sig`: the manifest bytes exactly as served and its detached signature.
-/// - `current_version`: the active bundle's version (`"0.0.0"` if none yet).
+/// - `raw` / `ed25519_sig` / `mldsa65_sig`: the manifest bytes exactly as served and both
+///   detached signatures (`manifest.json.sig` + `manifest.json.mldsa65.sig`).
+/// - `current_version`: the active bundle's version (floored at `CARGO_PKG_VERSION`).
 /// - `backend_version`: this binary's version (`CARGO_PKG_VERSION`).
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 pub fn evaluate_manifest(
     vk_bytes: &[u8; 32],
+    mldsa65_pk_bytes: &[u8; fips204::ml_dsa_65::PK_LEN],
     raw: &[u8],
-    sig: &[u8],
+    ed25519_sig: &[u8],
+    mldsa65_sig: &[u8],
     now_unix: i64,
     current_version: &str,
     backend_version: &str,
 ) -> Result<Manifest, OtaReject> {
-    // 1. Signature over the RAW bytes — before JSON parsing.
-    if !verify_sig(vk_bytes, raw, sig) {
+    // 1. Hybrid signatures over the RAW bytes — BOTH must pass before JSON parsing.
+    if !verify_sig(vk_bytes, raw, ed25519_sig) {
         return Err(OtaReject::BadSignature);
+    }
+    if !verify_mldsa65_sig(mldsa65_pk_bytes, raw, mldsa65_sig) {
+        return Err(OtaReject::BadPqSignature);
     }
     // 2. Parse.
     let m: Manifest = serde_json::from_slice(raw).map_err(|e| OtaReject::BadJson(e.to_string()))?;
@@ -318,13 +362,13 @@ pub fn prune_archives(ota_dir: &std::path::Path, keep: &str) {
     }
 }
 
-/// (major,minor,patch) parsed from a `ros-X.Y.Z.tar.zst` filename; unparseable → zeros.
-fn archive_version_key(filename: &str) -> (u64, u64, u64) {
+/// (major,minor,patch,rev) parsed from a `ros-X.Y.Z[.R].tar.zst` filename; unparseable → zeros.
+fn archive_version_key(filename: &str) -> (u64, u64, u64, u64) {
     let v = filename
         .strip_prefix("ros-")
         .and_then(|s| s.strip_suffix(".tar.zst"))
         .unwrap_or("");
-    parse_semver(v).unwrap_or((0, 0, 0))
+    parse_semver(v).unwrap_or((0, 0, 0, 0))
 }
 
 #[cfg(test)]
@@ -332,13 +376,36 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    // Deterministic test keypair (fixed seed — no rng, reproducible). Distinct from the
-    // pinned production key; evaluate_manifest takes the vk as a param exactly so tests
-    // can use their own key.
-    fn test_keys() -> (SigningKey, [u8; 32]) {
-        let sk = SigningKey::from_bytes(&[7u8; 32]);
-        let vk = sk.verifying_key().to_bytes();
-        (sk, vk)
+    // Deterministic hybrid test keypairs (fixed seeds — no rng, reproducible). Distinct
+    // from the pinned production keys; evaluate_manifest takes both keys as params.
+    struct TestKeys {
+        ed_sk: SigningKey,
+        ed_vk: [u8; 32],
+        pq_sk: fips204::ml_dsa_65::PrivateKey,
+        pq_pk: [u8; fips204::ml_dsa_65::PK_LEN],
+    }
+
+    impl TestKeys {
+        fn sign_both(&self, raw: &[u8]) -> ([u8; 64], [u8; fips204::ml_dsa_65::SIG_LEN]) {
+            use fips204::traits::Signer as PqSigner;
+            let ed = self.ed_sk.sign(raw).to_bytes();
+            let pq = self.pq_sk.try_sign_with_seed(&[0u8; 32], raw, &[]).unwrap();
+            (ed, pq)
+        }
+    }
+
+    fn test_keys() -> TestKeys {
+        use fips204::traits::{KeyGen, SerDes};
+        let ed_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let ed_vk = ed_sk.verifying_key().to_bytes();
+        let (pq_pub, pq_sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[7u8; 32]);
+        let pq_pk = pq_pub.into_bytes();
+        TestKeys {
+            ed_sk,
+            ed_vk,
+            pq_sk,
+            pq_pk,
+        }
     }
 
     fn manifest_json(version: &str, min_backend: &str, released: &str, size: u64) -> Vec<u8> {
@@ -354,37 +421,93 @@ mod tests {
     const FRESH: &str = "2026-07-09T00:00:00Z";
 
     #[test]
-    fn accepts_a_well_formed_signed_manifest() {
-        let (sk, vk) = test_keys();
+    fn accepts_a_well_formed_hybrid_signed_manifest() {
+        let k = test_keys();
         let raw = manifest_json("2.4.0", "2.0.0", FRESH, 8_000_000);
-        let sig = sk.sign(&raw).to_bytes();
-        let m = evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0").unwrap();
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
+        let m = evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0")
+            .unwrap();
         assert_eq!(m.version, "2.4.0");
     }
 
     #[test]
-    fn rejects_a_bad_signature_before_parsing() {
-        let (sk, vk) = test_keys();
+    fn accepts_4_part_hotfix_version_over_native_release() {
+        let k = test_keys();
+        let raw = manifest_json("2.1.23.1", "2.1.23", FRESH, 8_000_000);
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
+        let m = evaluate_manifest(
+            &k.ed_vk,
+            &k.pq_pk,
+            &raw,
+            &ed_sig,
+            &pq_sig,
+            NOW,
+            "2.1.23",
+            "2.1.23",
+        )
+        .unwrap();
+        assert_eq!(m.version, "2.1.23.1");
+        // Native 2.1.24 supersedes 2.1.23.1.
+        let r = evaluate_manifest(
+            &k.ed_vk,
+            &k.pq_pk,
+            &raw,
+            &ed_sig,
+            &pq_sig,
+            NOW,
+            "2.1.24",
+            "2.1.24",
+        );
+        assert!(matches!(r, Err(OtaReject::Rollback { .. })));
+    }
+
+    #[test]
+    fn rejects_a_bad_ed25519_signature_before_parsing() {
+        let k = test_keys();
         let raw = manifest_json("2.4.0", "2.0.0", FRESH, 8_000_000);
-        let mut sig = sk.sign(&raw).to_bytes();
-        sig[0] ^= 0xff; // flip a byte
+        let (mut ed_sig, pq_sig) = k.sign_both(&raw);
+        ed_sig[0] ^= 0xff; // flip a byte
         assert_eq!(
-            evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::BadSignature)
         );
     }
 
     #[test]
+    fn rejects_a_bad_mldsa65_signature_even_when_ed25519_is_valid() {
+        let k = test_keys();
+        let raw = manifest_json("2.4.0", "2.0.0", FRESH, 8_000_000);
+        let (ed_sig, mut pq_sig) = k.sign_both(&raw);
+        pq_sig[0] ^= 0xff; // flip a byte in PQ signature
+        assert_eq!(
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
+            Err(OtaReject::BadPqSignature)
+        );
+        // Truncated PQ signature also rejected.
+        assert_eq!(
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig[..100], NOW, "2.3.0", "2.0.0"),
+            Err(OtaReject::BadPqSignature)
+        );
+    }
+
+    #[test]
     fn rejects_wrong_key() {
-        let (sk, _vk) = test_keys();
-        let other_vk = SigningKey::from_bytes(&[9u8; 32])
+        use fips204::traits::{KeyGen, SerDes};
+        let k = test_keys();
+        let other_ed_vk = SigningKey::from_bytes(&[9u8; 32])
             .verifying_key()
             .to_bytes();
+        let (other_pq_pub, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&[9u8; 32]);
+        let other_pq_pk = other_pq_pub.into_bytes();
         let raw = manifest_json("2.4.0", "2.0.0", FRESH, 8_000_000);
-        let sig = sk.sign(&raw).to_bytes();
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
         assert_eq!(
-            evaluate_manifest(&other_vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&other_ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::BadSignature)
+        );
+        assert_eq!(
+            evaluate_manifest(&k.ed_vk, &other_pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
+            Err(OtaReject::BadPqSignature)
         );
     }
 
@@ -392,22 +515,23 @@ mod tests {
     fn rejects_valid_json_with_bad_sig_before_trusting_fields() {
         // Even perfectly-formed JSON is refused if the sig is wrong — the fields are
         // never trusted.
-        let (_sk, vk) = test_keys();
+        let k = test_keys();
         let raw = manifest_json("9.9.9", "0.0.0", FRESH, 1);
-        let sig = [0u8; 64];
+        let ed_sig = [0u8; 64];
+        let pq_sig = [0u8; fips204::ml_dsa_65::SIG_LEN];
         assert_eq!(
-            evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::BadSignature)
         );
     }
 
     #[test]
     fn rejects_rollback_and_equal_version() {
-        let (sk, vk) = test_keys();
+        let k = test_keys();
         for v in ["2.3.0", "2.2.9", "1.0.0"] {
             let raw = manifest_json(v, "2.0.0", FRESH, 10);
-            let sig = sk.sign(&raw).to_bytes();
-            let r = evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0");
+            let (ed_sig, pq_sig) = k.sign_both(&raw);
+            let r = evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0");
             assert!(
                 matches!(r, Err(OtaReject::Rollback { .. })),
                 "{v} must be refused"
@@ -417,62 +541,67 @@ mod tests {
 
     #[test]
     fn rejects_stale_manifest() {
-        let (sk, vk) = test_keys();
+        let k = test_keys();
         // released 40 days before NOW → older than the 30-day window.
         let raw = manifest_json("2.4.0", "2.0.0", "2026-05-30T12:00:00Z", 10);
-        let sig = sk.sign(&raw).to_bytes();
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
         assert!(matches!(
-            evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::Stale { .. })
         ));
     }
 
     #[test]
     fn rejects_backend_too_old() {
-        let (sk, vk) = test_keys();
+        let k = test_keys();
         let raw = manifest_json("2.4.0", "2.1.0", FRESH, 10);
-        let sig = sk.sign(&raw).to_bytes();
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
         assert!(matches!(
-            evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::BackendTooOld { .. })
         ));
         // equal minBackend == backend is fine.
         let raw = manifest_json("2.4.0", "2.0.0", FRESH, 10);
-        let sig = sk.sign(&raw).to_bytes();
-        assert!(evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0").is_ok());
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
+        assert!(
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0")
+                .is_ok()
+        );
     }
 
     #[test]
     fn rejects_oversize() {
-        let (sk, vk) = test_keys();
+        let k = test_keys();
         let raw = manifest_json("2.4.0", "2.0.0", FRESH, OTA_MAX_BYTES + 1);
-        let sig = sk.sign(&raw).to_bytes();
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
         assert!(matches!(
-            evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::TooLarge { .. })
         ));
     }
 
     #[test]
     fn rejects_unsupported_schema() {
-        let (sk, vk) = test_keys();
+        let k = test_keys();
         let raw = br#"{"schema":2,"version":"2.4.0","minBackend":"2.0.0","url":"x","sha256":"00","size":1,"released":"2026-07-09T00:00:00Z"}"#.to_vec();
-        let sig = sk.sign(&raw).to_bytes();
+        let (ed_sig, pq_sig) = k.sign_both(&raw);
         assert!(matches!(
-            evaluate_manifest(&vk, &raw, &sig, NOW, "2.3.0", "2.0.0"),
+            evaluate_manifest(&k.ed_vk, &k.pq_pk, &raw, &ed_sig, &pq_sig, NOW, "2.3.0", "2.0.0"),
             Err(OtaReject::UnsupportedSchema(2))
         ));
     }
 
     #[test]
     fn semver_parsing() {
-        assert_eq!(parse_semver("2.4.0"), Some((2, 4, 0)));
-        assert_eq!(parse_semver(" 2.4.0-beta.1 "), Some((2, 4, 0)));
-        assert_eq!(parse_semver("2.4.0+build5"), Some((2, 4, 0)));
+        assert_eq!(parse_semver("2.4.0"), Some((2, 4, 0, 0)));
+        assert_eq!(parse_semver("2.4.0.1"), Some((2, 4, 0, 1)));
+        assert_eq!(parse_semver(" 2.4.0-beta.1 "), Some((2, 4, 0, 0)));
+        assert_eq!(parse_semver("2.4.0+build5"), Some((2, 4, 0, 0)));
         assert_eq!(parse_semver("2.4"), None);
-        assert_eq!(parse_semver("2.4.0.1"), None);
+        assert_eq!(parse_semver("2.4.0.1.5"), None);
         assert_eq!(parse_semver("x.y.z"), None);
-        assert!((1, 0, 0) > (0, 9, 9));
+        assert!((2, 1, 24, 0) > (2, 1, 23, 99));
+        assert!((2, 1, 23, 1) > (2, 1, 23, 0));
     }
 
     #[test]
@@ -502,33 +631,43 @@ mod tests {
         assert_eq!(normalize_entry_path("C:\\win"), None);
     }
 
-    // ---- Golden fixture: a real bundle signed by the DEV key (which is the pinned
-    // OTA_UPDATE_PUBKEY), produced by ripley-os/scripts/build-ota.mjs. Exercises the whole
-    // chain against real bytes: verify (with the PINNED key) -> hash -> in-memory extract
-    // -> the index.html the ros:// handler will serve. Fixtures committed under
-    // src-tauri/tests/fixtures/ota/. -------------------------------------------------------
+    // ---- Golden fixture: a real bundle signed by BOTH pinned production keys (Ed25519
+    // + ML-DSA-65 via Node.js node:crypto), verifying cross-implementation interop
+    // end-to-end: verify (pinned Ed25519 + pinned ML-DSA-65) -> hash -> in-memory extract
+    // -> the index.html the ros:// handler will serve. ------------------------------------
     const FIX_MANIFEST: &[u8] = include_bytes!("../../tests/fixtures/ota/manifest.json");
     const FIX_SIG: &[u8] = include_bytes!("../../tests/fixtures/ota/manifest.json.sig");
+    const FIX_PQ_SIG: &[u8] = include_bytes!("../../tests/fixtures/ota/manifest.json.mldsa65.sig");
     const FIX_ARCHIVE: &[u8] = include_bytes!("../../tests/fixtures/ota/ros-2.0.0.tar.zst");
 
     #[test]
-    fn golden_fixture_verifies_end_to_end_with_the_pinned_key() {
+    fn pinned_mldsa65_pubkey_matches_fingerprint() {
+        assert!(verify_archive_hash(
+            &OTA_UPDATE_MLDSA65_PUBKEY,
+            OTA_UPDATE_MLDSA65_PUBKEY_SHA256
+        ));
+    }
+
+    #[test]
+    fn golden_fixture_verifies_end_to_end_with_both_pinned_keys() {
         // "now" = the manifest's own released time + 1h, so the freshness gate passes
         // regardless of the wall clock when the suite runs.
         let m_preview: Manifest = serde_json::from_slice(FIX_MANIFEST).unwrap();
         let now = released_unix(&m_preview.released).unwrap() + 3600;
 
-        // Verify with the PINNED production key (not a test key) — proves the dev key that
-        // signed the fixture matches OTA_UPDATE_PUBKEY.
+        // Verify with BOTH pinned production keys — proves Node.js ML-DSA-65 & Ed25519
+        // signers interoperate byte-for-byte with Rust ed25519-dalek + fips204.
         let m = evaluate_manifest(
             &OTA_UPDATE_PUBKEY,
+            &OTA_UPDATE_MLDSA65_PUBKEY,
             FIX_MANIFEST,
             FIX_SIG,
+            FIX_PQ_SIG,
             now,
             "1.0.0",
             "2.0.0",
         )
-        .expect("golden fixture must verify against the pinned key");
+        .expect("golden fixture must verify against both pinned keys");
         assert_eq!(m.version, "2.0.0");
 
         // Archive bytes hash to the manifest's sha256.
@@ -554,8 +693,33 @@ mod tests {
         .unwrap()
             + 3600;
         assert_eq!(
-            evaluate_manifest(&OTA_UPDATE_PUBKEY, &bad, FIX_SIG, now, "1.0.0", "2.0.0"),
+            evaluate_manifest(
+                &OTA_UPDATE_PUBKEY,
+                &OTA_UPDATE_MLDSA65_PUBKEY,
+                &bad,
+                FIX_SIG,
+                FIX_PQ_SIG,
+                now,
+                "1.0.0",
+                "2.0.0",
+            ),
             Err(OtaReject::BadSignature)
+        );
+        // Flipping a byte in the PQ sig alone also fails closed.
+        let mut bad_pq = FIX_PQ_SIG.to_vec();
+        bad_pq[10] ^= 0x01;
+        assert_eq!(
+            evaluate_manifest(
+                &OTA_UPDATE_PUBKEY,
+                &OTA_UPDATE_MLDSA65_PUBKEY,
+                FIX_MANIFEST,
+                FIX_SIG,
+                &bad_pq,
+                now,
+                "1.0.0",
+                "2.0.0",
+            ),
+            Err(OtaReject::BadPqSignature)
         );
     }
 

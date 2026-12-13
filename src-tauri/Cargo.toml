@@ -1,6 +1,6 @@
 [package]
 name = "ripley-terminal"
-version = "2.1.22"
+version = "2.1.23"
 description = "Tactical Monero Desktop Wallet"
 authors = ["KYC.rip"]
 edition = "2021"
@@ -173,9 +173,11 @@ tiny-keccak = { version = "2", features = ["keccak"] }
 hex = "0.4"
 tokio-socks = "0.5.3"
 
-# Signed OTA updates for the RipleyOS UI bundle (see src/updater/): Ed25519 verify of
-# the manifest signature, a pinned pubkey, and .tar.zst archive decompression.
+# Signed OTA updates for the RipleyOS UI bundle (see src/updater/): hybrid
+# Ed25519 + ML-DSA-65 (FIPS 204) verification over raw manifest bytes, pinned
+# pubkeys, and .tar.zst archive decompression.
 ed25519-dalek = "2"
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
 hex-literal = "0.4"
 tar = "0.4"
 zstd = "0.13"

@@ -479,7 +479,7 @@ pub async fn proxied_get_bytes(
     let bytes: Result<Vec<u8>, String> = match route {
         "tor" => match app.state::<crate::tor::TorState>().get_client().await {
             Some(tor) => match cap_usize {
-                Some(l) => crate::tor::tor_get_capped(&tor, &target, l).await,
+                Some(l) => crate::tor::tor_get_capped(&tor, &target, l, timeout).await,
                 None => crate::tor::tor_get(&tor, &target).await,
             },
             None => Err("Tor is not connected yet (required for this request)".into()),
@@ -490,7 +490,7 @@ pub async fn proxied_get_bytes(
                 Err("Custom routing selected but no proxy address is set".into())
             } else {
                 match cap_usize {
-                    Some(l) => crate::tor::socks_get_capped(&proxy, &target, l).await,
+                    Some(l) => crate::tor::socks_get_capped(&proxy, &target, l, timeout).await,
                     None => crate::tor::socks_get(&proxy, &target).await,
                 }
             }
