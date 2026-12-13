@@ -556,6 +556,7 @@ pub extern "system" fn Java_run_ripley_terminal_MainActivity_nativeBrowserEvent(
             "BROWSER_LOAD"
                 | "BROWSER_URI"
                 | "BROWSER_THEME"
+                | "DEEP_LINK"
                 | "XAPP_LOAD"
                 | "XAPP_URI"
                 | "XAPP_EXTERNAL"

@@ -519,6 +519,14 @@ class MainActivity : TauriActivity() {
       lower.startsWith("monero-signin:")
   }
 
+  /** RipleyOS's own App-Link origin (`https://app.ros.rip/…`): an OS navigation, never a page. */
+  private fun isSelfAppLink(raw: String): Boolean {
+    val u = try { Uri.parse(raw) } catch (_: Exception) { return false }
+    val scheme = u.scheme?.lowercase() ?: return false
+    val host = u.host?.lowercase()?.trimEnd('.') ?: return false
+    return (scheme == "https" || scheme == "http") && host == "app.ros.rip"
+  }
+
   private val themeProbeJs = """
     (function(){
       try {
@@ -743,11 +751,21 @@ class MainActivity : TauriActivity() {
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
               if (!isUserGesture || view == null) return false
               val target = view.hitTestResult.extra
-              if (!target.isNullOrBlank() && (target.startsWith("https://") || target.startsWith("http://"))) {
-                try {
-                  startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
-                } catch (_: Exception) { }
-                return true
+              if (!target.isNullOrBlank()) {
+                if (isSelfAppLink(target)) {
+                  nativeBrowserEvent("DEEP_LINK", target)
+                  return true
+                }
+                if (isWalletScheme(target)) {
+                  nativeBrowserEvent("BROWSER_URI", target)
+                  return true
+                }
+                if (target.startsWith("https://") || target.startsWith("http://")) {
+                  try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                  } catch (_: Exception) { }
+                  return true
+                }
               }
               return false
             }
@@ -769,6 +787,16 @@ class MainActivity : TauriActivity() {
               if (isWalletScheme(target)) {
                 if (request.hasGesture()) {
                   nativeBrowserEvent("BROWSER_URI", target)
+                }
+                return true
+              }
+              // A link back into RipleyOS itself is an OS navigation, not a page: forward
+              // it (real clicks and server redirects from clicked links in the top-level
+              // page; never background iframes) and cancel so the embed never hosts a
+              // second copy of the OS.
+              if (isSelfAppLink(target)) {
+                if (request.isForMainFrame && (request.hasGesture() || request.isRedirect)) {
+                  nativeBrowserEvent("DEEP_LINK", target)
                 }
                 return true
               }

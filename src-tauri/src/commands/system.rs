@@ -994,6 +994,44 @@ pub(crate) fn embed_pin_zoom(_app: &AppHandle, wv: &tauri::Webview, z: f64) {
     let _ = wv.set_zoom(z);
 }
 
+/// Where a link clicked inside the embedded browser goes. Ripley's own links must reach
+/// the OS router — never load as a page inside the sandboxed embed (that would render a
+/// second copy of the OS in a browsed page, or dead-end on a scheme the webview can't render).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EmbedNav {
+    /// A normal page: load it in the embed.
+    Load,
+    /// Cancel, and hand the URL to ROS on this core-log source. `DEEP_LINK` = the OS
+    /// deep-link path (`https://app.ros.rip/…` App Links → open the app/route);
+    /// `BROWSER_URI` = the Browser's URI router (wallet URIs; it has the opener page
+    /// that the SIWR sign-in site check needs).
+    Forward(&'static str),
+    /// Cancel and log: Ripley's local schemes would run with local-context power.
+    Refuse,
+}
+
+/// `https?://app.ros.rip/…` — RipleyOS's own App-Link origin.
+pub(crate) fn is_self_app_link(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url
+            .host_str()
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case("app.ros.rip"))
+}
+
+/// The embed's navigation rule. `app.ros.rip` is RipleyOS's own App-Link origin, so a
+/// link to it is an OS navigation (open an app / a SOLO route), not a page. Wallet and
+/// deep-link schemes (`monero:`, `xmr402:`, `ripley:`, `monero-signin:` …) can't render
+/// in a webview either, so they go to the Browser's URI router too.
+pub(crate) fn embed_navigation_route(url: &tauri::Url) -> EmbedNav {
+    match url.scheme() {
+        "ros" | "tauri" | "ipc" | "asset" | "file" => EmbedNav::Refuse,
+        "http" | "https" if is_self_app_link(url) => EmbedNav::Forward("DEEP_LINK"),
+        "monero" | "bitcoin" | "lightning" | "solana" | "ethereum" | "xmr402" | "ripley"
+        | "monero-signin" => EmbedNav::Forward("BROWSER_URI"),
+        _ => EmbedNav::Load,
+    }
+}
+
 #[tauri::command]
 pub async fn browser_embed_open(
     app: AppHandle,
@@ -1047,6 +1085,7 @@ pub async fn browser_embed_open(
     // Page-load progress → the ROS address-bar loading bar (via the core-log channel).
     let app_ev = app.clone();
     let app_nav = app.clone();
+    let app_new = app.clone();
     // OS text-scale (os.css zooms .ros; this separate webview can't inherit it) — ROS
     // passes the matching factor, default 100%.
     let z = zoom.unwrap_or(1.0);
@@ -1059,37 +1098,37 @@ pub async fn browser_embed_open(
             .initialization_script(
                 "document.addEventListener('contextmenu',function(e){e.preventDefault();},true);",
             )
-            .on_navigation(move |url| {
-                // Ripley's own and local schemes never load in the Browser view: a ros:// page
-                // there would run with local-context permissions (plans/x-app-xmradar.md R7).
-                if matches!(url.scheme(), "ros" | "tauri" | "ipc" | "asset" | "file") {
+            .on_navigation(move |url| match embed_navigation_route(url) {
+                EmbedNav::Load => true,
+                // Ripley's own links: cancel here and let ROS route them (an App Link to
+                // app.ros.rip opens the app/route; a wallet URI opens its flow). The
+                // webview stays on the current page.
+                EmbedNav::Forward(source) => {
+                    crate::emit_log(&app_nav, source, "info", url.as_str());
+                    false
+                }
+                // Ripley's own and local schemes never load in the Browser view: a ros://
+                // page there would run with local-context permissions (plans/x-app-xmradar.md R7).
+                EmbedNav::Refuse => {
                     crate::emit_log(
                         &app_nav,
                         "BROWSER",
                         "warn",
                         &format!("navigation refused ({})", url.scheme()),
                     );
-                    return false;
+                    false
                 }
-                // Wallet/payment URIs can't render as a web page — an in-page anchor like
-                // <a href="monero:8B…?tx_amount=1.5"> would just dead-end in the webview.
-                // Forward them to ROS (which routes monero: → the wallet Send flow) and
-                // CANCEL the navigation so the webview stays on the current page.
-                if matches!(
-                    url.scheme(),
-                    "monero"
-                        | "bitcoin"
-                        | "lightning"
-                        | "solana"
-                        | "ethereum"
-                        | "xmr402"
-                        | "ripley"
-                        | "monero-signin"
-                ) {
-                    crate::emit_log(&app_nav, "BROWSER_URI", "info", url.as_str());
-                    return false;
+            })
+            // A target=_blank / window.open to an App Link is still an OS navigation.
+            // Only App Links are forwarded here: a script (or a hostile frame) can open a
+            // payment URI without a gesture, so wallet URIs stay refused in new windows,
+            // exactly as they are in the X view. Popups remain denied — never a second
+            // native window.
+            .on_new_window(move |url, _features| {
+                if is_self_app_link(&url) {
+                    crate::emit_log(&app_new, "DEEP_LINK", "info", url.as_str());
                 }
-                true
+                tauri::webview::NewWindowResponse::Deny
             })
             .on_page_load(move |wv, payload| {
                 let phase = match payload.event() {
@@ -1315,8 +1354,8 @@ fn version_gt(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_onion, normalize_socks5h_proxy, resolve_browser_proxy, resolve_fetch_route,
-        validate_agent_web_url, version_gt,
+        embed_navigation_route, is_onion, normalize_socks5h_proxy, resolve_browser_proxy,
+        resolve_fetch_route, validate_agent_web_url, version_gt, EmbedNav,
     };
 
     #[test]
@@ -1390,6 +1429,49 @@ mod tests {
                 "{blocked} should be blocked"
             );
         }
+    }
+
+    #[test]
+    fn embed_forwards_ripleys_own_links_to_the_os_router() {
+        let u = |s: &str| s.parse::<tauri::Url>().unwrap();
+        // An App Link to our own origin is an OS navigation, not a page (never a second
+        // copy of the OS rendered inside the embed).
+        assert_eq!(
+            embed_navigation_route(&u("https://app.ros.rip/nostr/note/nevent1q")),
+            EmbedNav::Forward("DEEP_LINK")
+        );
+        assert_eq!(
+            embed_navigation_route(&u("http://APP.ros.rip/?app=exchange&from=btc")),
+            EmbedNav::Forward("DEEP_LINK")
+        );
+        // Wallet / deep-link schemes go to the Browser's URI router (opener page included).
+        for raw in [
+            "monero:4abc?tx_amount=1",
+            "bitcoin:bc1qexample?amount=1",
+            "solana:4abc",
+            "ethereum:0xabc@1",
+            "xmr402://abcdef",
+            "ripley://solo/nostr",
+            "ripley://sign?v=1",
+            "monero-signin:?v=1",
+        ] {
+            assert_eq!(
+                embed_navigation_route(&u(raw)),
+                EmbedNav::Forward("BROWSER_URI"),
+                "{raw}"
+            );
+        }
+        // Ordinary pages still load — and a lookalike host is not our origin.
+        assert_eq!(embed_navigation_route(&u("https://example.org/a")), EmbedNav::Load);
+        assert_eq!(
+            embed_navigation_route(&u("https://app.ros.rip.evil.example/")),
+            EmbedNav::Load
+        );
+        // Local schemes stay refused.
+        assert_eq!(
+            embed_navigation_route(&u("ros://local/index.html")),
+            EmbedNav::Refuse
+        );
     }
 
     #[test]
