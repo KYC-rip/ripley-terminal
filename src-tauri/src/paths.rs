@@ -443,7 +443,7 @@ pub fn validate_no_symlinks_from_root(
 // ============================================================================
 
 /// Platform-specific stable opened-file identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
@@ -562,8 +562,15 @@ fn clear_nonblock(fd: RawFd) {
 }
 
 /// Verify on an ALREADY-OPENED file handle that it refers to a regular,
-/// non-reparse, single-link file (`nlink <= 1`), returning its `FileIdentity`.
-pub fn check_open_file_identity(file: &File) -> Result<FileIdentity, String> {
+/// non-reparse file, returning `(FileIdentity, link_count)`.
+/// When `allow_multi_link` is `false`, any hardlinked file (`nlink > 1`) is
+/// refused immediately. When `allow_multi_link` is `true`, the caller MUST
+/// reconcile `seen_count == link_count` across the confined subtree (see
+/// `audit_confined_tree_under` for WebKitGTK `WebKitCache` internal dedup).
+fn check_open_file_identity_with_nlink(
+    file: &File,
+    allow_multi_link: bool,
+) -> Result<(FileIdentity, u64), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -573,17 +580,20 @@ pub fn check_open_file_identity(file: &File) -> Result<FileIdentity, String> {
         if !meta.file_type().is_file() {
             return Err("Refusing non-regular file in portable directory".into());
         }
-        if meta.nlink() > 1 {
+        let nlink = meta.nlink();
+        if !allow_multi_link && nlink > 1 {
             return Err(format!(
-                "Refusing hardlinked file (nlink={}) in portable directory",
-                meta.nlink()
+                "Refusing hardlinked file (nlink={nlink}) in portable directory"
             ));
         }
         clear_nonblock(file.as_raw_fd());
-        Ok(FileIdentity {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
+        Ok((
+            FileIdentity {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+            nlink,
+        ))
     }
     #[cfg(windows)]
     {
@@ -612,18 +622,27 @@ pub fn check_open_file_identity(file: &File) -> Result<FileIdentity, String> {
         if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
             return Err("Refusing directory handle where regular file expected".into());
         }
-        if info.n_number_of_links > 1 {
+        let nlink = u64::from(info.n_number_of_links);
+        if !allow_multi_link && nlink > 1 {
             return Err(format!(
-                "Refusing hardlinked file (nNumberOfLinks={}) in portable directory",
-                info.n_number_of_links
+                "Refusing hardlinked file (nNumberOfLinks={nlink}) in portable directory"
             ));
         }
-        Ok(FileIdentity {
-            volume_serial: info.dw_volume_serial_number,
-            index_high: info.n_file_index_high,
-            index_low: info.n_file_index_low,
-        })
+        Ok((
+            FileIdentity {
+                volume_serial: info.dw_volume_serial_number,
+                index_high: info.n_file_index_high,
+                index_low: info.n_file_index_low,
+            },
+            nlink,
+        ))
     }
+}
+
+/// Verify on an ALREADY-OPENED file handle that it refers to a regular,
+/// non-reparse, single-link file (`nlink <= 1`), returning its `FileIdentity`.
+pub fn check_open_file_identity(file: &File) -> Result<FileIdentity, String> {
+    check_open_file_identity_with_nlink(file, false).map(|(id, _)| id)
 }
 
 /// Lenient file identity used only when Portable Mode is inactive.
@@ -1128,10 +1147,11 @@ pub fn ensure_confined_dir_under(canonical_root: &Path, dir: &Path) -> Result<()
 }
 
 /// Open a regular, non-symlink, single-link file for reading strictly anchored under `canonical_root`.
-pub fn open_confined_read_under(
+fn open_confined_read_under_impl(
     canonical_root: &Path,
     path: &Path,
-) -> Result<(File, FileIdentity), String> {
+    allow_multi_link: bool,
+) -> Result<(File, FileIdentity, u64), String> {
     #[cfg(unix)]
     {
         #[cfg(not(target_os = "android"))]
@@ -1144,8 +1164,8 @@ pub fn open_confined_read_under(
             resolve_dir_and_name_under(canonical_root, path, root_fd_override, false)?;
         let file = open_file_at_unix(dir_fd.as_raw_fd(), &name, libc::O_RDONLY, 0)
             .map_err(|e| format!("open {} for read: {e}", path.display()))?;
-        let id = check_open_file_identity(&file)?;
-        Ok((file, id))
+        let (id, nlink) = check_open_file_identity_with_nlink(&file, allow_multi_link)?;
+        Ok((file, id, nlink))
     }
     #[cfg(not(unix))]
     {
@@ -1160,9 +1180,16 @@ pub fn open_confined_read_under(
             .map_err(|e| format!("open {} for read: {e}", norm.display()))?;
         #[cfg(windows)]
         verify_windows_handle_confined(canonical_root, &file)?;
-        let id = check_open_file_identity(&file)?;
-        Ok((file, id))
+        let (id, nlink) = check_open_file_identity_with_nlink(&file, allow_multi_link)?;
+        Ok((file, id, nlink))
     }
+}
+
+pub fn open_confined_read_under(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<(File, FileIdentity), String> {
+    open_confined_read_under_impl(canonical_root, path, false).map(|(file, id, _)| (file, id))
 }
 
 /// Open a file for reading with `FILE_SHARE_READ` ONLY on Windows (preventing any
@@ -1854,11 +1881,55 @@ pub fn remove_confined_file(path: &Path) -> Result<(), String> {
     }
 }
 
+/// If `path` is a file strictly inside a WebKitGTK Network Cache directory under
+/// `<canonical_root>` (either `webview/<surface>/WebKitCache/...` or
+/// `xdg/cache/.../WebKitCache/...`), returns that `WebKitCache` root path.
+///
+/// WebKitGTK's Network Cache legitimately deduplicates response bodies via internal
+/// hardlinks between `Blobs/<hash>` and `Resource/<id>-blob` (both inside the same
+/// `WebKitCache` directory). `audit_confined_tree_under` uses this root to perform
+/// exact per-inode link-count accounting (`seen_count == st_nlink`) so self-contained
+/// WebKit cache links pass while ANY external host-planted hardlink still fails closed.
+fn webkit_cache_root_under(canonical_root: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(canonical_root).ok()?;
+    let comps: Vec<&OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    // `webview/<surface>/WebKitCache/<...file>`
+    if comps.len() >= 4
+        && comps[0] == OsStr::new("webview")
+        && comps[2] == OsStr::new("WebKitCache")
+    {
+        return Some(canonical_root.join(comps[0]).join(comps[1]).join(comps[2]));
+    }
+    // `xdg/cache/<...>/WebKitCache/<...file>`
+    if comps.len() >= 4 && comps[0] == OsStr::new("xdg") && comps[1] == OsStr::new("cache") {
+        if let Some(idx) = comps[2..comps.len() - 1]
+            .iter()
+            .position(|c| *c == OsStr::new("WebKitCache"))
+        {
+            let mut root = canonical_root.to_path_buf();
+            for c in &comps[..=idx + 2] {
+                root.push(c);
+            }
+            return Some(root);
+        }
+    }
+    None
+}
+
 /// Recursively audit a portable subtree (e.g. `data/arti-state` and `cache/arti-cache`)
 /// BEFORE handing its path to external libraries like Arti's `fs-mistrust` / SQLite
-/// that follow symlinks. Rejects ANY symlink, Windows reparse point, hardlink
-/// (`nlink > 1`), special file (FIFO/socket/device), or group/world-writable /
-/// foreign-owner entry on Unix.
+/// that follow symlinks. Rejects ANY symlink, Windows reparse point, external hardlink,
+/// special file (FIFO/socket/device), or group/world-writable / foreign-owner entry on
+/// Unix. Inside WebKitGTK's `WebKitCache/` subtrees (`webview/<surface>/WebKitCache` or
+/// `xdg/cache/.../WebKitCache`), self-contained internal hardlinks are allowed ONLY when
+/// every link to the inode is accounted for inside that same `WebKitCache` directory
+/// (`seen_count == st_nlink`).
 pub fn audit_confined_tree_under(canonical_root: &Path, target_dir: &Path) -> Result<(), String> {
     let norm = verify_confined_path_under(canonical_root, target_dir)?;
     let meta = match fs::symlink_metadata(&norm) {
@@ -1894,6 +1965,12 @@ pub fn audit_confined_tree_under(canonical_root: &Path, target_dir: &Path) -> Re
         }
     }
 
+    // Per-WebKitCache inode accounting: `(cache_root, FileIdentity) -> (expected_nlink, seen_count, sample_path)`.
+    let mut webkit_internal_links: std::collections::HashMap<
+        (PathBuf, FileIdentity),
+        (u64, u64, PathBuf),
+    > = std::collections::HashMap::new();
+
     let mut stack = vec![norm];
     while let Some(dir) = stack.pop() {
         #[cfg(windows)]
@@ -1925,7 +2002,9 @@ pub fn audit_confined_tree_under(canonical_root: &Path, target_dir: &Path) -> Re
                 }
                 stack.push(path);
             } else if meta.file_type().is_file() {
-                let (file, _) = open_confined_read_under(canonical_root, &path)?;
+                let cache_root = webkit_cache_root_under(canonical_root, &path);
+                let (file, id, nlink) =
+                    open_confined_read_under_impl(canonical_root, &path, cache_root.is_some())?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -1941,12 +2020,46 @@ pub fn audit_confined_tree_under(canonical_root: &Path, target_dir: &Path) -> Re
                     }
                 }
                 drop(file);
+
+                if nlink > 1 {
+                    let root = cache_root.ok_or_else(|| {
+                        format!(
+                            "Refusing hardlinked file (nlink={nlink}) in portable directory: {}",
+                            path.display()
+                        )
+                    })?;
+                    let key = (root, id);
+                    match webkit_internal_links.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert((nlink, 1, path));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            let (expected, seen, sample) = o.get_mut();
+                            if *expected != nlink {
+                                return Err(format!(
+                                    "Refusing file with changing link count ({expected} -> {nlink}) in portable WebKitCache: {}",
+                                    sample.display()
+                                ));
+                            }
+                            *seen += 1;
+                        }
+                    }
+                }
             } else {
                 return Err(format!(
                     "Refusing special file (FIFO/socket/device) inside portable tree: {}",
                     path.display()
                 ));
             }
+        }
+    }
+
+    for ((_, _), (expected_nlink, seen_count, sample_path)) in webkit_internal_links {
+        if seen_count != expected_nlink {
+            return Err(format!(
+                "Refusing external hardlinked file (nlink={expected_nlink}, internal_links={seen_count}) in portable directory: {}",
+                sample_path.display()
+            ));
         }
     }
     Ok(())
@@ -3568,6 +3681,67 @@ mod tests {
             symlink(&outside, &cookies).unwrap();
             assert!(audit_confined_tree_under(&state.root, &state.webview).is_err());
             let _ = fs::remove_file(&cookies);
+
+            // WebKitGTK Network Cache internal hardlink dedup (`Blobs/` <-> `Resource/*-blob`)
+            // inside `webview/<surface>/WebKitCache/` MUST be allowed when every link to the
+            // inode lives inside that same `WebKitCache` directory (`seen_count == st_nlink`).
+            let wk_blobs = state.webview.join("main/WebKitCache/Version 17/Blobs");
+            let wk_res = state.webview.join("main/WebKitCache/Version 17/Resource");
+            fs::create_dir_all(&wk_blobs).unwrap();
+            fs::create_dir_all(&wk_res).unwrap();
+            let blob_a = wk_blobs.join("deadbeef");
+            let res_a = wk_res.join("0001-blob");
+            let res_b = wk_res.join("0002-blob");
+            fs::write(&blob_a, b"cached response body").unwrap();
+            fs::hard_link(&blob_a, &res_a).unwrap();
+            fs::hard_link(&blob_a, &res_b).unwrap(); // nlink=3, all 3 inside WebKitCache
+            assert!(
+                audit_confined_tree_under(&state.root, &state.webview).is_ok(),
+                "self-contained WebKitCache blob hardlinks must pass audit"
+            );
+
+            // Host-planted external hardlink inside `WebKitCache/` MUST STILL be refused
+            // (even if linked twice inside WebKitCache, seen_count < st_nlink).
+            let wk_evil1 = wk_blobs.join("host-linked-1");
+            let wk_evil2 = wk_res.join("host-linked-2");
+            fs::hard_link(&hard_outside, &wk_evil1).unwrap();
+            assert!(
+                audit_confined_tree_under(&state.root, &state.webview).is_err(),
+                "external hardlink inside WebKitCache must fail closed"
+            );
+            fs::hard_link(&hard_outside, &wk_evil2).unwrap();
+            assert!(
+                audit_confined_tree_under(&state.root, &state.webview).is_err(),
+                "multiple internal links to an external host inode must still fail closed"
+            );
+            let _ = fs::remove_file(&wk_evil1);
+            let _ = fs::remove_file(&wk_evil2);
+
+            // Cross-surface hardlink (`webview/main/WebKitCache` <-> `webview/browser-win/WebKitCache`)
+            // must also be refused.
+            let other_wk = state.webview.join("browser-win/WebKitCache/Version 17/Blobs");
+            fs::create_dir_all(&other_wk).unwrap();
+            let cross = other_wk.join("cross-surface");
+            fs::hard_link(&blob_a, &cross).unwrap();
+            assert!(
+                audit_confined_tree_under(&state.root, &state.webview).is_err(),
+                "cross-surface WebKitCache hardlink must fail closed"
+            );
+            let _ = fs::remove_file(&cross);
+
+            // Hardlinks inside `webview/main/` OUTSIDE `WebKitCache/` must still be refused.
+            let c1 = state.webview.join("main/cookie-a");
+            let c2 = state.webview.join("main/cookie-b");
+            fs::write(&c1, b"c").unwrap();
+            fs::hard_link(&c1, &c2).unwrap();
+            assert!(
+                audit_confined_tree_under(&state.root, &state.webview).is_err(),
+                "hardlinks outside WebKitCache must still fail closed"
+            );
+            let _ = fs::remove_file(&c1);
+            let _ = fs::remove_file(&c2);
+            let _ = fs::remove_dir_all(state.webview.join("main/WebKitCache"));
+            let _ = fs::remove_dir_all(state.webview.join("browser-win/WebKitCache"));
 
             // Standard-mode `write_atomic_confined` preserves existing 0o600 mode on Unix!
             let std_cfg = tmp.join("std-config.json");
