@@ -11,17 +11,22 @@ use std::io::Write;
 use std::path::Path;
 
 use serde_json::json;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager};
 
 use crate::wallet::WalletState;
 
 #[cfg(target_os = "android")]
-fn check_origin(webview: &WebviewWindow) -> Result<(), String> {
+type CallerWebview = tauri::WebviewWindow;
+#[cfg(not(target_os = "android"))]
+type CallerWebview = tauri::Webview;
+
+#[cfg(target_os = "android")]
+fn check_origin(webview: &CallerWebview) -> Result<(), String> {
     crate::require_local(webview)
 }
 
 #[cfg(not(target_os = "android"))]
-fn check_origin(webview: &WebviewWindow) -> Result<(), String> {
+fn check_origin(webview: &CallerWebview) -> Result<(), String> {
     if matches!(webview.label(), "main" | "ros") {
         Ok(())
     } else {
@@ -223,7 +228,7 @@ fn purge_macos_auxiliary_datastores(app: &AppHandle) {
 #[tauri::command]
 pub async fn duress_wipe_all(
     app: AppHandle,
-    webview: WebviewWindow,
+    webview: CallerWebview,
     include_vaults: Option<bool>,
 ) -> Result<(), String> {
     check_origin(&webview)?;
@@ -260,7 +265,7 @@ pub async fn duress_wipe_all(
     {
         let _ = crate::commands::system::browser_embed_close(app.clone());
         let _ = crate::commands::xapp::xapp_close(app.clone());
-        for (label, win) in app.webview_windows() {
+        for (label, win) in app.windows() {
             if label.starts_with("ros-browser") {
                 let _ = win.destroy();
             }

@@ -2678,18 +2678,20 @@ pub async fn capture_window_png(
         return Err("capture rect must have a positive size".into());
     }
 
-    // The main window is labelled "main" or "ros" depending on ui_mode, so the caller is not asked
-    // to know: an empty label means "whichever window is focused", falling back to the only one.
+    // The main webview is labelled "main" or "ros" depending on ui_mode, so the caller is not asked
+    // to know: an empty label prefers the primary ROS/main webview (using `get_webview`, NOT
+    // `get_webview_window`, so capturing keeps working after child embeds `ros-embed` / `xapp` attach).
     let win = if label.is_empty() {
-        let mut wins: Vec<_> = app.webview_windows().into_iter().collect();
-        wins.sort_by_key(|(l, _)| l.clone());
-        wins.iter()
-            .find(|(_, w)| w.is_focused().unwrap_or(false))
-            .or_else(|| wins.first())
-            .map(|(_, w)| w.clone())
+        app.get_webview("ros")
+            .or_else(|| app.get_webview("main"))
+            .or_else(|| {
+                let mut wins: Vec<_> = app.webviews().into_iter().collect();
+                wins.sort_by_key(|(l, _)| l.clone());
+                wins.into_iter().map(|(_, w)| w).next()
+            })
             .ok_or_else(|| "no webview window to capture".to_string())?
     } else {
-        app.get_webview_window(&label)
+        app.get_webview(&label)
             .ok_or_else(|| format!("no webview window '{label}'"))?
     };
 

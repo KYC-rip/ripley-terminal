@@ -270,11 +270,17 @@ pub fn run() {
     // failed" even for nodes that are perfectly reachable.
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 
-    let app = tauri::Builder::default()
-        // macOS: closing the main window (red button, Cmd-W) HIDES it and the app stays in
-        // the Dock, so reopening gives back RipleyOS exactly as it was — nothing unmounts.
-        // Cmd-Q / Quit still exit. Only the main window: the vpn-control and browser-embed
-        // windows keep the default close. Other platforms keep close = quit.
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(build_macos_menu)
+        .on_menu_event(handle_macos_menu_event);
+    let app = builder
+        // macOS: closing the main window via its titlebar traffic-light button HIDES it
+        // and the app stays in the Dock, so reopening (Dock click or Window → Show Ripley Terminal)
+        // gives back RipleyOS intact even when child webviews (`ros-embed`, `xapp`) are attached.
+        // Cmd+W is routed to RipleyOS ("ros-close-active") so it closes the active in-OS window
+        // instead of hiding the native host window. Cmd+Q / Quit still exit.
         .on_window_event(|window, event| {
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -908,19 +914,15 @@ pub fn run() {
                 if !_unloaded { unsafe { libc::_exit(0) }; }
             }
         }
-        // macOS Dock click / app activation while the main window is hidden (see
-        // on_window_event above): show it again and bring it to the front.
+        // macOS Dock click / app activation while the main window is hidden or minimized:
+        // MUST use `app.get_window(label)`, NEVER `app.get_webview_window(label)` — Tauri v2's
+        // `get_webview_window` returns `None` once any child webview (`ros-embed` / `xapp`) is
+        // attached to the window (`window.is_webview_window() == false`), which left hidden
+        // windows permanently unrestorable. Also ignore `has_visible_windows` so an open
+        // auxiliary window (`vpn-control`) never blocks restoring the main window.
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
-            for label in MAIN_WINDOW_LABELS {
-                if let Some(w) = app.get_webview_window(label) {
-                    if !has_visible_windows {
-                        let _ = w.show();
-                        let _ = w.unminimize();
-                    }
-                    let _ = w.set_focus();
-                }
-            }
+        if let tauri::RunEvent::Reopen { .. } = event {
+            restore_main_window(app);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (app, event);
@@ -932,6 +934,138 @@ pub fn run() {
 /// browser embed) are not main windows.
 const MAIN_WINDOW_LABELS: [&str; 2] = ["main", "ros"];
 fn is_main_window(label: &str) -> bool { MAIN_WINDOW_LABELS.contains(&label) }
+
+#[cfg(target_os = "macos")]
+fn restore_main_window(app: &AppHandle) {
+    for label in MAIN_WINDOW_LABELS {
+        if let Some(w) = app.get_window(label) {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    }
+}
+
+/// Custom macOS application menu: preserves all standard App / Edit / View / Window items
+/// (so WKWebView Cut/Copy/Paste/Undo/Select All keep working), removes `PredefinedMenuItem::close_window`
+/// (`performClose:`) from File & Window so `Cmd+W` cannot accidentally vanish the host OS window,
+/// routes `Cmd+W` to close auxiliary native windows or the focused in-OS RipleyOS window, and
+/// adds `Window → Show Ripley Terminal` as an always-available restore entry.
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app_handle: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{
+        AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
+        WINDOW_SUBMENU_ID,
+    };
+
+    let pkg_info = app_handle.package_info();
+    let config = app_handle.config();
+    let about_metadata = AboutMetadata {
+        name: Some(pkg_info.name.clone()),
+        version: Some(pkg_info.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+
+    let app_menu = Submenu::with_items(
+        app_handle,
+        pkg_info.name.clone(),
+        true,
+        &[
+            &PredefinedMenuItem::about(app_handle, None, Some(about_metadata))?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::services(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::hide(app_handle, None)?,
+            &PredefinedMenuItem::hide_others(app_handle, None)?,
+            &PredefinedMenuItem::show_all(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::quit(app_handle, None)?,
+        ],
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app_handle,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app_handle, None)?,
+            &PredefinedMenuItem::redo(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::cut(app_handle, None)?,
+            &PredefinedMenuItem::copy(app_handle, None)?,
+            &PredefinedMenuItem::paste(app_handle, None)?,
+            &PredefinedMenuItem::select_all(app_handle, None)?,
+        ],
+    )?;
+
+    let view_menu = Submenu::with_items(
+        app_handle,
+        "View",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app_handle, None)?],
+    )?;
+
+    let show_main = MenuItem::with_id(
+        app_handle,
+        "ros-show-main",
+        "Show Ripley Terminal",
+        true,
+        None::<&str>,
+    )?;
+    let close_active = MenuItem::with_id(
+        app_handle,
+        "ros-close-active",
+        "Close Window",
+        true,
+        Some("CmdOrCtrl+W"),
+    )?;
+
+    let window_menu = Submenu::with_id_and_items(
+        app_handle,
+        WINDOW_SUBMENU_ID,
+        "Window",
+        true,
+        &[
+            &show_main,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::minimize(app_handle, None)?,
+            &PredefinedMenuItem::maximize(app_handle, None)?,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &close_active,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::bring_all_to_front(app_handle, None)?,
+        ],
+    )?;
+
+    let help_menu = Submenu::with_id_and_items(app_handle, HELP_SUBMENU_ID, "Help", true, &[])?;
+
+    Menu::with_items(
+        app_handle,
+        &[&app_menu, &edit_menu, &view_menu, &window_menu, &help_menu],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
+    match event.id().as_ref() {
+        "ros-show-main" => restore_main_window(app),
+        "ros-close-active" => {
+            // If an auxiliary native window (`vpn-control`, external browser popup) is focused,
+            // close that auxiliary window; otherwise forward Cmd+W to RipleyOS so it closes the
+            // focused in-OS window without ever hiding or closing the main host window.
+            for (label, win) in app.windows() {
+                if !is_main_window(&label) && win.is_focused().unwrap_or(false) {
+                    let _ = win.close();
+                    return;
+                }
+            }
+            emit_log(app, "SHORTCUT", "info", "close-active");
+        }
+        _ => {}
+    }
+}
 
 #[cfg(test)]
 mod ipc_manifest_tests {

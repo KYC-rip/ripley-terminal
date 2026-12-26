@@ -11,20 +11,27 @@
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::migration::{self, LanFetchedTransfer, LanSessionInfo, MigrationPreview};
 use crate::wallet::WalletState;
 
 #[cfg(target_os = "android")]
-fn check_origin(webview: &WebviewWindow) -> Result<(), String> {
+type CallerWebview = tauri::WebviewWindow;
+#[cfg(not(target_os = "android"))]
+type CallerWebview = tauri::Webview;
+
+#[cfg(target_os = "android")]
+fn check_origin(webview: &CallerWebview) -> Result<(), String> {
     crate::require_local(webview)
 }
 
 #[cfg(not(target_os = "android"))]
-fn check_origin(webview: &WebviewWindow) -> Result<(), String> {
-    // Only main / ros windows may invoke migration — never child embeds (ros-embed / xapp).
+fn check_origin(webview: &CallerWebview) -> Result<(), String> {
+    // Only main / ros webviews may invoke migration — never child embeds (ros-embed / xapp).
+    // Uses `tauri::Webview` (not `WebviewWindow`) because attaching a child embed makes
+    // `window.is_webview_window()` false in Tauri v2, which would reject `WebviewWindow` args.
     if matches!(webview.label(), "main" | "ros") {
         Ok(())
     } else {
@@ -66,7 +73,7 @@ async fn confirm_migration_dialog(
 #[tauri::command]
 pub async fn migration_export_bundle(
     app: AppHandle,
-    webview: WebviewWindow,
+    webview: CallerWebview,
     passphrase: String,
 ) -> Result<Value, String> {
     check_origin(&webview)?;
@@ -96,7 +103,7 @@ pub async fn migration_export_bundle(
 
 #[tauri::command]
 pub async fn migration_inspect_bundle(
-    webview: WebviewWindow,
+    webview: CallerWebview,
     base64_data: String,
     passphrase: String,
 ) -> Result<MigrationPreview, String> {
@@ -115,7 +122,7 @@ pub async fn migration_inspect_bundle(
 #[tauri::command]
 pub async fn migration_import_bundle(
     app: AppHandle,
-    webview: WebviewWindow,
+    webview: CallerWebview,
     base64_data: String,
     passphrase: String,
 ) -> Result<MigrationPreview, String> {
@@ -147,7 +154,7 @@ pub async fn migration_import_bundle(
 #[tauri::command]
 pub async fn migration_lan_start(
     app: AppHandle,
-    webview: WebviewWindow,
+    webview: CallerWebview,
 ) -> Result<LanSessionInfo, String> {
     check_origin(&webview)?;
     confirm_migration_dialog(
@@ -162,7 +169,7 @@ pub async fn migration_lan_start(
 }
 
 #[tauri::command]
-pub async fn migration_lan_stop(webview: WebviewWindow) -> Result<Value, String> {
+pub async fn migration_lan_stop(webview: CallerWebview) -> Result<Value, String> {
     check_origin(&webview)?;
     migration::stop_managed_lan_sender();
     Ok(json!({ "stopped": true }))
@@ -170,7 +177,7 @@ pub async fn migration_lan_stop(webview: WebviewWindow) -> Result<Value, String>
 
 #[tauri::command]
 pub async fn migration_lan_fetch(
-    webview: WebviewWindow,
+    webview: CallerWebview,
     uri: String,
 ) -> Result<LanFetchedTransfer, String> {
     check_origin(&webview)?;
@@ -180,7 +187,7 @@ pub async fn migration_lan_fetch(
 #[tauri::command]
 pub async fn migration_lan_apply(
     app: AppHandle,
-    webview: WebviewWindow,
+    webview: CallerWebview,
     transfer_id: String,
 ) -> Result<MigrationPreview, String> {
     check_origin(&webview)?;

@@ -13,7 +13,14 @@ pub mod ota;
 pub mod protocol;
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tauri::AppHandle;
+
+/// Semver of the bundle actually loaded into RAM at launch (`CARGO_PKG_VERSION` for bundled
+/// fallback, or `state.version` if a cached OTA was loaded). Lets manual `check_ros_update`
+/// report `updated: true` ("staged for next launch") when a background check staged a newer
+/// archive during this session instead of falsely claiming the running UI is already current.
+static LAUNCHED_SEMVER: OnceLock<String> = OnceLock::new();
 
 /// The fallback ROS bundle, embedded in the signed binary at build time (so it is always
 /// present and covered by the native build provenance — the root of trust). At load its
@@ -73,6 +80,7 @@ pub fn load_bundle_at_launch(app: &AppHandle) -> Option<protocol::RosBundle> {
                     match protocol::RosBundle::from_archive(&bytes) {
                         Ok(b) => {
                             log::info!("[ota] loaded verified cache bundle v{}", state.version);
+                            let _ = LAUNCHED_SEMVER.set(state.version.clone());
                             return Some(b);
                         }
                         Err(e) => log::warn!(
@@ -99,6 +107,7 @@ pub fn load_bundle_at_launch(app: &AppHandle) -> Option<protocol::RosBundle> {
     match protocol::RosBundle::from_archive(FALLBACK_ARCHIVE) {
         Ok(b) => {
             log::info!("[ota] loaded bundled fallback ({} files)", b.len());
+            let _ = LAUNCHED_SEMVER.set(env!("CARGO_PKG_VERSION").to_string());
             Some(b)
         }
         Err(e) => {
@@ -272,8 +281,20 @@ pub async fn check_and_stage_update(app: &AppHandle) -> CheckResult {
         env!("CARGO_PKG_VERSION"),
     ) {
         Ok(m) => m,
-        // "not newer" isn't an error — we're already current.
-        Err(ota::OtaReject::Rollback { .. }) => return CheckResult::up_to_date(current),
+        // "not newer" isn't an error — we're already current on disk, UNLESS this archive was
+        // staged after launch during the current session (running RAM bundle is still older).
+        Err(ota::OtaReject::Rollback { .. }) => {
+            if let Some(launched) = LAUNCHED_SEMVER.get() {
+                if let (Some(cur_v), Some(run_v)) =
+                    (ota::parse_semver(&current), ota::parse_semver(launched))
+                {
+                    if cur_v > run_v {
+                        return CheckResult::updated(current);
+                    }
+                }
+            }
+            return CheckResult::up_to_date(current);
+        }
         Err(e) => return CheckResult::err(e.to_string()),
     };
 
