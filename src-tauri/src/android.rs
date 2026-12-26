@@ -67,6 +67,10 @@ frame-ancestors 'none'";
 
 static ANDROID_APP: OnceLock<AppHandle> = OnceLock::new();
 static ANDROID_FOREGROUND: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn is_app_foreground() -> bool {
+    ANDROID_FOREGROUND.load(Ordering::SeqCst)
+}
 static RENDERER_READY: AtomicBool = AtomicBool::new(false);
 static PENDING_SOLO_BOOT: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_DEEP_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());

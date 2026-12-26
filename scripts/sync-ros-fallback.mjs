@@ -81,8 +81,11 @@ function newestMtimeMs(dir) {
       } else {
         if (
           full.includes(`${join('linux', 'toolbox.erofs')}`) ||
+          full.includes(`${join('dist', 'monero')}`) ||
+          ent.name.startsWith('xmrlab') ||
+          ent.name.startsWith('linuxlab') ||
           (cur.endsWith(join('dist', 'm')) &&
-            (ent.name.endsWith('-512.png') || ent.name.endsWith('-maskable.png')))
+            (ent.name.endsWith('-512.png') || ent.name.endsWith('-maskable.png') || ent.name.endsWith('.svg')))
         ) {
           continue;
         }
@@ -136,6 +139,11 @@ function compressTarZst(distDir, outPath) {
         '--exclude=._*',
         '--exclude=./m/*-512.png',
         '--exclude=./m/*-maskable.png',
+        '--exclude=./m/*.svg',
+        '--exclude=./monero',
+        '--exclude=./monero/*',
+        '--exclude=./xmrlab*',
+        '--exclude=./linuxlab*',
         '--exclude=./linux/toolbox.erofs*',
         '-cf',
         tarPath,

@@ -2460,6 +2460,7 @@ async fn pool_loop<C: DaemonConnector>(
         Ok(s) => s,
         Err(_) => return,
     };
+    let mut persisted_height = cache.scan_height;
     if cache.scan_height > scan_height {
         scan_height = cache.scan_height;
     }
@@ -2492,6 +2493,10 @@ async fn pool_loop<C: DaemonConnector>(
         if cancel.load(Ordering::SeqCst) {
             return;
         }
+        if !crate::is_app_foreground() {
+            sleep(Duration::from_secs(5)).await;
+            continue;
+        }
         // The active wallet scans itself via WalletState — never double-scan it.
         if app
             .state::<WalletState>()
@@ -2522,10 +2527,11 @@ async fn pool_loop<C: DaemonConnector>(
             {
                 return;
             }
-            // Back off while the active wallet is doing a heavy catch-up, so we
-            // don't compete for the node + CPU (resumes when it's caught up).
+            // Back off while the active wallet is doing a heavy catch-up, while Android is
+            // backgrounded, or when the session data cap is exhausted.
             let cap = super::data_budget::exhausted();
-            if pool_must_wait(app.state::<crate::wallet::SyncPool>().is_active_busy(), cap) {
+            let busy = app.state::<crate::wallet::SyncPool>().is_active_busy() || !crate::is_app_foreground();
+            if pool_must_wait(busy, cap) {
                 if cap && !cap_logged {
                     cap_logged = true;
                     emit_log(&app, "Sync", "info", &format!("⏸ Background …{short}: paused by the session data limit"));
@@ -2549,8 +2555,12 @@ async fn pool_loop<C: DaemonConnector>(
                 scan_height = bg_floor;
             }
             if scan_height >= daemon_height {
-                cache.scan_height = scan_height;
-                let _ = storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache);
+                if persisted_height != scan_height {
+                    cache.scan_height = scan_height;
+                    if storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache).is_ok() {
+                        persisted_height = scan_height;
+                    }
+                }
                 if !synced_logged {
                     synced_logged = true;
                     emit_log(&app, "Sync", "info", &format!("✓ Background …{short}: caught up ({scan_height})"));
@@ -2588,9 +2598,10 @@ async fn pool_loop<C: DaemonConnector>(
                 Ok(p) => p,
                 Err(_) => return,
             };
-            // Re-check after the wait for the permit: the cap or the active wallet's
-            // catch-up may have started meanwhile.
-            if pool_must_wait(app.state::<crate::wallet::SyncPool>().is_active_busy(), super::data_budget::exhausted()) {
+            // Re-check after the wait for the permit: the cap, Android backgrounding, or
+            // the active wallet's catch-up may have started meanwhile.
+            let busy_now = app.state::<crate::wallet::SyncPool>().is_active_busy() || !crate::is_app_foreground();
+            if pool_must_wait(busy_now, super::data_budget::exhausted()) {
                 drop(permit);
                 continue;
             }
@@ -2698,7 +2709,9 @@ async fn pool_loop<C: DaemonConnector>(
             }
             scan_height = scan_height + blocks.len() as u64;
             cache.scan_height = scan_height;
-            let _ = storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache);
+            if storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache).is_ok() {
+                persisted_height = scan_height;
+            }
             log::info!(
                 "[bg {short}] {scan_height} / {daemon_height} ({} outputs)",
                 cache.outputs.len()

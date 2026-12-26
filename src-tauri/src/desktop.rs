@@ -83,6 +83,10 @@ pub fn emit_sync_status(
     }));
 }
 
+pub(crate) fn is_app_foreground() -> bool {
+    true
+}
+
 /// Work around WebKitGTK instability on Wayland sessions.
 ///
 ///  * `WEBKIT_DISABLE_DMABUF_RENDERER=1` — avoids the fragile dmabuf FD-passing

@@ -12,7 +12,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use tauri::AppHandle;
 
 const DIR_NAME: &str = "ros-kv";
@@ -24,12 +25,22 @@ const TMP_SUFFIX: &str = ".tmp";
 /// same key back-to-back (the JS facade is synchronous and never awaits the
 /// disk write). One GLOBAL lock — deliberately coarser than per-key — around
 /// every mutation makes "last call wins" hold on disk the way it holds in the
-/// JS cache; a hold is a few ms of synchronous fs work, never an await.
+/// JS cache; disk work runs inside `tokio::task::spawn_blocking` and superseded
+/// in-flight writes for the same `(dir, key)` coalesce without redundant fsyncs.
 static KV_LOCK: Mutex<()> = Mutex::new(());
+static PUT_SEQ: AtomicU64 = AtomicU64::new(1);
+static LATEST_PUT_GEN: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_kv() -> std::sync::MutexGuard<'static, ()> {
     // A panic while holding the lock must not brick every later write.
     KV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_put_gen() -> std::sync::MutexGuard<'static, HashMap<(PathBuf, String), u64>> {
+    LATEST_PUT_GEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn kv_dir_from(app_data: &Path) -> PathBuf {
@@ -98,7 +109,7 @@ pub fn decode_key(stem: &str) -> Result<String, String> {
     Ok(key)
 }
 
-pub fn put(dir: &Path, key: &str, value: &str) -> Result<(), String> {
+pub fn put_coalesced(dir: &Path, key: &str, value: &str, my_gen: Option<u64>) -> Result<(), String> {
     assert_kv_dir(dir)?;
     if value.len() > MAX_VALUE_BYTES {
         return Err("value exceeds the 32 MiB limit".into());
@@ -106,10 +117,22 @@ pub fn put(dir: &Path, key: &str, value: &str) -> Result<(), String> {
     let stem = encode_key(key)?;
     let path = dir.join(&stem);
     let _guard = lock_kv();
+    if let Some(g) = my_gen {
+        let slot_key = (dir.to_path_buf(), stem);
+        let latest = lock_put_gen().get(&slot_key).copied().unwrap_or(0);
+        if latest != g {
+            // Superseded by a newer queued write or remove/clear while waiting on KV_LOCK.
+            return Ok(());
+        }
+    }
     crate::paths::write_atomic_confined(&path, value.as_bytes(), false)?;
     #[cfg(target_os="android")]
     fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|e|format!("directory sync: {e}"))?;
     Ok(())
+}
+
+pub fn put(dir: &Path, key: &str, value: &str) -> Result<(), String> {
+    put_coalesced(dir, key, value, None)
 }
 
 pub fn load(dir: &Path) -> Result<HashMap<String, String>, String> {
@@ -137,8 +160,9 @@ pub fn load(dir: &Path) -> Result<HashMap<String, String>, String> {
 pub fn remove_key(dir: &Path, key: &str) -> Result<(), String> {
     assert_kv_dir(dir)?;
     let stem = encode_key(key)?;
-    let path = dir.join(stem);
+    let path = dir.join(&stem);
     let _guard = lock_kv();
+    lock_put_gen().remove(&(dir.to_path_buf(), stem));
     crate::paths::remove_confined_file(&path).map_err(|e| format!("remove: {e}"))?;
     Ok(())
 }
@@ -151,6 +175,7 @@ pub fn clear(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let _guard = lock_kv();
+    lock_put_gen().retain(|(d, _), _| d != dir);
     for entry in fs::read_dir(dir).map_err(|e| format!("read_dir: {e}"))? {
         let entry = entry.map_err(|e| format!("read_dir: {e}"))?;
         let name = entry.file_name();
@@ -168,22 +193,43 @@ pub fn clear(dir: &Path) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn ros_kv_load(app: AppHandle) -> Result<HashMap<String, String>, String> {
-    load(&kv_dir(&app)?)
+    let dir = kv_dir(&app)?;
+    tokio::task::spawn_blocking(move || load(&dir))
+        .await
+        .map_err(|e| format!("ros_kv_load join: {e}"))?
 }
 
 #[tauri::command]
 pub async fn ros_kv_set(app: AppHandle, key: String, value: String) -> Result<(), String> {
-    put(&kv_dir(&app)?, &key, &value)
+    if value.len() > MAX_VALUE_BYTES {
+        return Err("value exceeds the 32 MiB limit".into());
+    }
+    let dir = kv_dir(&app)?;
+    let stem = encode_key(&key)?;
+    let gen = PUT_SEQ.fetch_add(1, Ordering::SeqCst);
+    lock_put_gen().insert((dir.clone(), stem), gen);
+    tokio::task::spawn_blocking(move || put_coalesced(&dir, &key, &value, Some(gen)))
+        .await
+        .map_err(|e| format!("ros_kv_set join: {e}"))?
 }
 
 #[tauri::command]
 pub async fn ros_kv_remove(app: AppHandle, key: String) -> Result<(), String> {
-    remove_key(&kv_dir(&app)?, &key)
+    let dir = kv_dir(&app)?;
+    let stem = encode_key(&key)?;
+    let gen = PUT_SEQ.fetch_add(1, Ordering::SeqCst);
+    lock_put_gen().insert((dir.clone(), stem), gen);
+    tokio::task::spawn_blocking(move || remove_key(&dir, &key))
+        .await
+        .map_err(|e| format!("ros_kv_remove join: {e}"))?
 }
 
 #[tauri::command]
 pub async fn ros_kv_clear(app: AppHandle) -> Result<(), String> {
-    clear(&kv_dir(&app)?)
+    let dir = kv_dir(&app)?;
+    tokio::task::spawn_blocking(move || clear(&dir))
+        .await
+        .map_err(|e| format!("ros_kv_clear join: {e}"))?
 }
 
 #[cfg(test)]
@@ -344,5 +390,22 @@ mod tests {
         let too_big = "x".repeat(MAX_VALUE_BYTES + 1);
         assert!(put(&dir, "ripleyos:big", &too_big).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesced_put_skips_superseded_generations_and_preserves_latest() {
+        let dir = scratch();
+        let key = "ripleyos:vfs";
+        let stem = encode_key(key).unwrap();
+        let g1 = PUT_SEQ.fetch_add(1, Ordering::SeqCst);
+        let g2 = PUT_SEQ.fetch_add(1, Ordering::SeqCst);
+        lock_put_gen().insert((dir.clone(), stem), g2);
+        // Earlier generation g1 arrives after g2 was queued: skipped without overwriting!
+        put_coalesced(&dir, key, "stale-v1", Some(g1)).unwrap();
+        assert!(!load(&dir).unwrap().contains_key(key));
+        // Latest generation g2 commits to disk.
+        put_coalesced(&dir, key, "fresh-v2", Some(g2)).unwrap();
+        assert_eq!(load(&dir).unwrap().get(key).map(String::as_str), Some("fresh-v2"));
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }

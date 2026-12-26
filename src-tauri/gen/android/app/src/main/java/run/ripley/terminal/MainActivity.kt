@@ -1717,7 +1717,12 @@ class MainActivity : TauriActivity() {
    * pager). At the ROS root it backgrounds to Android Home with moveTaskToBack when RipleyOS is
    * not the default Home launcher, and does nothing (stays on Home) when it is.
    */
+  private var lastBackUptimeMs = 0L
+
   private fun handleRosSystemBack() {
+    val now = android.os.SystemClock.uptimeMillis()
+    if (now - lastBackUptimeMs < 60L) return
+    lastBackUptimeMs = now
     val xw = xappWeb
     if (xw != null && xw.visibility == View.VISIBLE && xw.canGoBack()) {
       xw.goBack()
