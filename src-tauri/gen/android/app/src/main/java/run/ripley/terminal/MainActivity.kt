@@ -461,12 +461,13 @@ class MainActivity : TauriActivity() {
       return
     }
     try {
+      // Tauri's app shell (`https://ros.localhost`, `https://ipc.localhost`, `https://asset.localhost`)
+      // is intercepted in-process by `shouldInterceptRequest` (and covered by `*.localhost`).
+      // NEVER bypass `127.0.0.1`, `[::1]`, or `localhost`, otherwise untrusted remote scripts
+      // inside a WebView could bypass the Tor/SOCKS5 proxy to probe local loopback ports!
       val config = ProxyConfig.Builder()
         .addProxyRule(proxyUrl)
         .addBypassRule("*.localhost")
-        .addBypassRule("localhost")
-        .addBypassRule("127.0.0.1")
-        .addBypassRule("[::1]")
         .build()
       ProxyController.getInstance().setProxyOverride(config, executor) { onDone(true) }
     } catch (_: Exception) {
@@ -479,7 +480,7 @@ class MainActivity : TauriActivity() {
     val scheme = u.scheme?.lowercase() ?: return false
     if (scheme != "https" && scheme != "http") return false
     if (u.userInfo != null) return false
-    val host = u.host?.lowercase()?.trim('[', ']') ?: return false
+    val host = u.host?.lowercase()?.trim('[', ']')?.trimEnd('.') ?: return false
     if (host.isEmpty()) return false
     if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
         host.endsWith(".internal") || host.endsWith(".lan")) return false
@@ -780,6 +781,7 @@ class MainActivity : TauriActivity() {
             }
             override fun doUpdateVisitedHistory(view: WebView?, u: String?, isReload: Boolean) {
               super.doUpdateVisitedHistory(view, u, isReload)
+              if (!u.isNullOrBlank()) nativeBrowserEvent("BROWSER_LOAD", "end|$u")
               scheduleThemeSample(view, "BROWSER_THEME")
             }
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -873,12 +875,30 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  fun embedHistory(action: String, onDone: (Boolean) -> Unit) {
+    runOnUiThread {
+      val child = embedWeb
+      if (child == null) {
+        onDone(false)
+        return@runOnUiThread
+      }
+      val moved = when (action) {
+        "back" -> if (child.canGoBack()) { child.goBack(); true } else false
+        "forward" -> if (child.canGoForward()) { child.goForward(); true } else false
+        "reload" -> { child.reload(); true }
+        else -> false
+      }
+      onDone(moved)
+    }
+  }
+
   fun embedClose() {
     runOnUiThread {
       pendingEmbedFileChooser?.onReceiveValue(null)
       pendingEmbedFileChooser = null
       embedWeb?.let { child ->
         child.stopLoading()
+        child.clearCache(true)
         child.webViewClient = WebViewClient()
         child.webChromeClient = null
         child.loadUrl("about:blank")

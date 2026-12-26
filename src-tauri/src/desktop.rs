@@ -4,6 +4,7 @@
 // dev builds compute shallower layouts and didn't surface this.
 
 mod agent;
+mod android_chain;
 mod boot;
 mod commands;
 #[cfg(target_os = "macos")]
@@ -442,13 +443,15 @@ pub fn run() {
             // bundle (verified empirically). Only the actually-loaded ros:// window is
             // "ros"; any fallback to the classic renderer stays "main" (it needs default).
             let mut window_label: &str = "main";
+            let boot_routing_mode = crate::wallet::scanner::read_routing_mode(app.handle());
             // Beta mode in a release build with no override: is app.ros.rip reachable right now? If not (offline
-            // first run), the verified on-device bundle boots instead of a dead window (boot.rs).
+            // first run, or Tor/Custom routing where an unproxied clearnet probe must never leak), the verified
+            // on-device bundle boots instead of a dead window (boot.rs).
             let remote_ok = !(ui_mode == "ros"
                 && ros_source != "ota"
                 && ros_override.is_none()
                 && !cfg!(debug_assertions))
-                || boot::remote_reachable(ROS_REMOTE_URL);
+                || (boot_routing_mode == "clearnet" && boot::remote_reachable(ROS_REMOTE_URL));
             if ui_mode == "ros" && ros_source != "ota" && !remote_ok {
                 println!("[UI/warn] {ROS_REMOTE_URL} unreachable at launch — booting the on-device RipleyOS bundle");
             }
@@ -513,6 +516,11 @@ pub fn run() {
             } else {
                 classic_url()
             };
+            let is_local_dev_external = matches!(
+                &window_url,
+                tauri::WebviewUrl::External(u)
+                    if matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            );
             #[allow(unused_mut)]
             let mut main_win = tauri::WebviewWindowBuilder::new(app, window_label, window_url)
                 .title("Ripley Terminal")
@@ -521,6 +529,36 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             if let Some(dir) = paths::webview_dir("main") {
                 main_win = main_win.data_directory(dir);
+            }
+            // Route main_win external traffic (WebSockets, external media/fetches) through an
+            // isolated loopback Tor SOCKS5 proxy or the user's custom proxy when startup config
+            // selects "tor" or "custom". Custom protocols (`ros://local`, `ipc://`) are handled
+            // in-process by WKURLSchemeHandler / WebKitGTK URI schemes / WebView2 WebResourceRequested
+            // before network proxying, so shell loading and Tauri IPC remain unaffected.
+            if !is_local_dev_external {
+                let main_proxy = match boot_routing_mode.as_str() {
+                    "tor" => match app
+                        .state::<tor::TorState>()
+                        .ensure_webview_proxy("main")
+                    {
+                        Ok(port) => format!("socks5://127.0.0.1:{port}").parse::<tauri::Url>().ok(),
+                        Err(e) => {
+                            log::warn!(
+                                "[tor-socks] main_win proxy bind failed ({e}); failing closed"
+                            );
+                            "socks5://127.0.0.1:1".parse::<tauri::Url>().ok()
+                        }
+                    },
+                    "custom" => {
+                        let raw_px = crate::wallet::scanner::read_proxy_address(app.handle());
+                        commands::system::normalize_webview_proxy_url(&raw_px)
+                            .or_else(|| "socks5://127.0.0.1:1".parse::<tauri::Url>().ok())
+                    }
+                    _ => None,
+                };
+                if let Some(pu) = main_proxy {
+                    main_win = main_win.proxy_url(pu);
+                }
             }
             main_win.build()?;
 
@@ -766,6 +804,7 @@ pub fn run() {
             commands::system::browser_embed_navigate,
             commands::system::browser_embed_zoom,
             commands::system::browser_embed_visible,
+            commands::system::browser_embed_history,
             commands::system::browser_embed_close,
             commands::system::browser_embed_deliver_xmr402,
             commands::xapp::xapp_open,
@@ -846,6 +885,7 @@ pub fn run() {
             commands::migration::migration_lan_stop,
             commands::migration::migration_lan_fetch,
             commands::migration::migration_lan_apply,
+            commands::duress::duress_wipe_all,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -1059,5 +1099,26 @@ mod ipc_manifest_tests {
         assert!(extra_build.is_empty(), "in build.rs ANDROID_COMMANDS but not registered in android.rs: {extra_build:?}");
         assert!(missing_perm.is_empty(), "in android.rs but missing from permissions/android-terminal.toml: {missing_perm:?}");
         assert!(extra_perm.is_empty(), "in permissions/android-terminal.toml but not registered in android.rs: {extra_perm:?}");
+    }
+
+    /// F-207 / F-204 / F-405: `migration_*` commands are strictly prohibited in `ros_remote.json`,
+    /// while `duress_wipe_all` and `browser_embed_history` are granted where needed.
+    #[test]
+    fn migration_excluded_from_remote_and_duress_plus_history_granted() {
+        let remote = include_str!("../capabilities/ros_remote.json");
+        let local = include_str!("../capabilities/ros_local.json");
+        assert!(
+            !remote.contains("allow-migration-"),
+            "ros_remote.json must NEVER grant migration_* commands"
+        );
+        assert!(
+            local.contains("\"allow-migration-export-bundle\"")
+                && local.contains("\"allow-migration-import-bundle\""),
+            "ros_local.json must retain migration_* commands"
+        );
+        for cap in [local, remote] {
+            assert!(cap.contains("\"allow-duress-wipe-all\""));
+            assert!(cap.contains("\"allow-browser-embed-history\""));
+        }
     }
 }

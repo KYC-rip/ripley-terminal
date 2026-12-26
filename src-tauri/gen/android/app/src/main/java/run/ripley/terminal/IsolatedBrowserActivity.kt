@@ -23,8 +23,35 @@ class IsolatedBrowserActivity: Activity() {
   companion object {
     var current: WeakReference<IsolatedBrowserActivity>?=null
     fun allowed(url:String):Boolean {
-      val u=Uri.parse(url);val h=u.host?.lowercase() ?: return false
-      return u.scheme=="https" && u.userInfo==null && (u.port==-1 || u.port==443) && h!="localhost" && !h.endsWith(".localhost") && !h.endsWith(".onion") && !h.endsWith(".local") && !h.matches(Regex("[0-9.:]+"))
+      val u = try { Uri.parse(url) } catch (_: Exception) { return false }
+      if (u.scheme?.lowercase() != "https" || u.userInfo != null || (u.port != -1 && u.port != 443)) {
+        return false
+      }
+      val rawHost = u.host ?: return false
+      // Block all IPv6 literals (`[::1]`, `[fc00::1]`, `[fe80::1]`, `[::ffff:127.0.0.1]`)
+      if (rawHost.contains(':') || rawHost.contains('[') || rawHost.contains(']')) {
+        return false
+      }
+      val h = rawHost.lowercase().trimEnd('.')
+      if (h.isEmpty() || !h.contains('.')) return false
+      if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".onion") ||
+          h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".lan") ||
+          h.endsWith(".home.arpa")) {
+        return false
+      }
+      if (!h.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '.' }) {
+        return false
+      }
+      val labels = h.split('.')
+      if (labels.any { it.isEmpty() || it.startsWith('-') || it.endsWith('-') }) {
+        return false
+      }
+      // Block dotted/hex/octal IPv4 literals (ICANN TLDs are never all-digits or hex literals).
+      val tld = labels.last()
+      if (tld.all { it.isDigit() } || labels.all { it.all { c -> c.isDigit() } || it.startsWith("0x") }) {
+        return false
+      }
+      return true
     }
   }
   private lateinit var web:WebView

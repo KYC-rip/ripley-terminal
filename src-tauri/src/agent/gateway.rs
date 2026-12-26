@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -17,8 +17,14 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
 
 use crate::wallet::WalletState;
+
+/// Hard cap on JSON request bodies accepted by the loopback gateway (64 KiB).
+const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+/// Bound on how long `stop()` waits for the accept loop to exit before aborting it.
+const STOP_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Persisted gateway config (stored under `agent_config` in config.json). camelCase to
 /// round-trip cleanly with the renderer's `platform.agent` bridge.
@@ -60,6 +66,8 @@ struct Runtime {
     running: bool,
     /// Set to `true` to signal the accept loop to stop; taken on stop.
     shutdown: Option<watch::Sender<bool>>,
+    /// Handle to the spawned accept loop so `stop()` can deterministically await exit.
+    accept_task: Option<JoinHandle<()>>,
 }
 
 /// Tauri-managed runtime state for the gateway.
@@ -74,6 +82,7 @@ impl AgentGatewayState {
                 config,
                 running: false,
                 shutdown: None,
+                accept_task: None,
             }),
         }
     }
@@ -88,6 +97,32 @@ impl AgentGatewayState {
 
     pub async fn set_config(&self, cfg: AgentConfig) {
         self.inner.lock().await.config = cfg;
+    }
+
+    /// Signal the accept loop and join its `JoinHandle` (with a bounded timeout + abort
+    /// fallback) so `is_running()` is deterministically `false` and the listener socket
+    /// is released before returning.
+    pub async fn stop_and_join(&self) {
+        let (tx, handle) = {
+            let mut rt = self.inner.lock().await;
+            (rt.shutdown.take(), rt.accept_task.take())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(STOP_JOIN_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let mut rt = self.inner.lock().await;
+        rt.running = false;
+        rt.shutdown = None;
+        rt.accept_task = None;
     }
 }
 
@@ -193,36 +228,29 @@ pub fn persist_config(app: &AppHandle, cfg: &AgentConfig) -> Result<(), String> 
 /// Start the loopback server if it isn't already running. Idempotent.
 pub async fn start(app: AppHandle) -> Result<(), String> {
     let gw = app.state::<AgentGatewayState>();
-    let (port, mut rx) = {
-        let mut rt = gw.inner.lock().await;
-        if rt.running {
-            return Ok(());
-        }
-        let (tx, rx) = watch::channel(false);
-        rt.shutdown = Some(tx);
-        (rt.config.port, rx)
-    };
+    let mut rt = gw.inner.lock().await;
+    if rt.running {
+        return Ok(());
+    }
+    let port = rt.config.port;
+    if !(1024..=65535).contains(&port) {
+        return Err(format!(
+            "Invalid gateway port {port}: must be in 1024..=65535"
+        ));
+    }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = match TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            let mut rt = gw.inner.lock().await;
-            rt.shutdown = None;
-            return Err(format!("Failed to bind 127.0.0.1:{port}: {e}"));
-        }
-    };
-    gw.inner.lock().await.running = true;
-    crate::emit_log(
-        &app,
-        "Agent",
-        "info",
-        &format!("🤖 Agent gateway listening on 127.0.0.1:{port}"),
-    );
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("Failed to bind 127.0.0.1:{port}: {e}"))?;
 
+    let (tx, mut rx) = watch::channel(false);
     let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
+    let handle = tokio::spawn(async move {
         loop {
+            if *rx.borrow() {
+                break;
+            }
             tokio::select! {
                 res = rx.changed() => {
                     // Sender dropped (Err) or a stop was signalled (value true) → exit.
@@ -233,7 +261,7 @@ pub async fn start(app: AppHandle) -> Result<(), String> {
                         Ok((stream, _)) => {
                             let io = TokioIo::new(stream);
                             let app3 = app2.clone();
-                            tauri::async_runtime::spawn(async move {
+                            tokio::spawn(async move {
                                 let service = service_fn(move |req| handle(req, app3.clone()));
                                 let _ = http1::Builder::new().serve_connection(io, service).await;
                             });
@@ -243,22 +271,34 @@ pub async fn start(app: AppHandle) -> Result<(), String> {
                 }
             }
         }
+        drop(listener);
         let gw = app2.state::<AgentGatewayState>();
         let mut rt = gw.inner.lock().await;
         rt.running = false;
         rt.shutdown = None;
+        rt.accept_task = None;
+        drop(rt);
         crate::emit_log(&app2, "Agent", "info", "🤖 Agent gateway stopped");
     });
+
+    rt.running = true;
+    rt.shutdown = Some(tx);
+    rt.accept_task = Some(handle);
+    drop(rt);
+
+    crate::emit_log(
+        &app,
+        "Agent",
+        "info",
+        &format!("🤖 Agent gateway listening on 127.0.0.1:{port}"),
+    );
     Ok(())
 }
 
-/// Signal the running server to stop (non-blocking; the accept loop unwinds shortly after).
+/// Stop the running server and deterministically join its accept loop before returning.
 pub async fn stop(app: &AppHandle) {
     let gw = app.state::<AgentGatewayState>();
-    let tx = { gw.inner.lock().await.shutdown.take() };
-    if let Some(tx) = tx {
-        let _ = tx.send(true);
-    }
+    gw.stop_and_join().await;
 }
 
 async fn handle(
@@ -381,14 +421,8 @@ async fn route(
                 .and_then(|v| v.as_str())
                 .ok_or((StatusCode::BAD_REQUEST, "missing 'address'".to_string()))?
                 .to_string();
-            let amount = body
-                .get("amount")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .or_else(|| v.as_f64().map(|f| format!("{f}")))
-                })
-                .ok_or((StatusCode::BAD_REQUEST, "missing 'amount'".to_string()))?;
+            let amount = parse_transfer_amount(&body)?;
+            let target_account = resolve_transfer_account(cfg.account_index, &body)?;
 
             let to_short = to.chars().take(8).collect::<String>();
             match crate::commands::transfer_grant::relay_transfer_grant(
@@ -397,6 +431,7 @@ async fn route(
                 grant_id,
                 to.clone(),
                 amount.clone(),
+                Some(target_account),
             )
             .await
             {
@@ -424,11 +459,27 @@ async fn route(
 }
 
 async fn read_json(req: Request<Incoming>) -> Result<serde_json::Value, (StatusCode, String)> {
-    let bytes = req
-        .into_body()
+    read_json_body(req.into_body()).await
+}
+
+async fn read_json_body<B>(body: B) -> Result<serde_json::Value, (StatusCode, String)>
+where
+    B: hyper::body::Body<Data = Bytes> + Send,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let bytes = Limited::new(body, MAX_JSON_BODY_BYTES)
         .collect()
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("body read error: {e}")))?
+        .map_err(|e| {
+            if e.downcast_ref::<LengthLimitError>().is_some() {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds {MAX_JSON_BODY_BYTES} byte limit"),
+                )
+            } else {
+                (StatusCode::BAD_REQUEST, format!("body read error: {e}"))
+            }
+        })?
         .to_bytes();
     if bytes.is_empty() {
         return Ok(json!({}));
@@ -442,7 +493,214 @@ fn json_resp(code: StatusCode, body: serde_json::Value) -> Response<Full<Bytes>>
     Response::builder()
         .status(code)
         .header("content-type", "application/json")
-        .header("access-control-allow-origin", "*")
         .body(Full::new(Bytes::from(data)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"{}"))))
+}
+
+/// Extract a lossless XMR amount string from `/transfer` JSON: accepts a decimal string
+/// (e.g. `"0.25"`, `"0.000000000001"`) or an exact unsigned integer (`1`), and rejects
+/// floating-point JSON numbers (`0.25`, `1.0`) so IEEE-754 rounding never touches money.
+fn parse_transfer_amount(body: &serde_json::Value) -> Result<String, (StatusCode, String)> {
+    let raw = match body.get("amount") {
+        None | Some(serde_json::Value::Null) => {
+            return Err((StatusCode::BAD_REQUEST, "missing 'amount'".to_string()));
+        }
+        Some(v) => v,
+    };
+    let s = if let Some(str_val) = raw.as_str() {
+        str_val.trim().to_string()
+    } else if let Some(int_val) = raw.as_u64() {
+        int_val.to_string()
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid 'amount': pass a decimal string (e.g. \"0.25\") or exact integer; floating-point JSON numbers are not allowed".to_string(),
+        ));
+    };
+    let atomic = crate::wallet::transfer_ledger::parse_xmr(&s)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid 'amount': {e}")))?;
+    if atomic == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid 'amount': amount must be greater than zero".to_string(),
+        ));
+    }
+    Ok(s)
+}
+
+/// Validate optional `accountIndex` / `account_index` in an Agent Gateway `/transfer`
+/// request body against the gateway's configured `account_index`. The returned account
+/// is then checked atomically against the bound grant's `account_index` in
+/// `relay_transfer_grant`.
+fn resolve_transfer_account(
+    gateway_account: u32,
+    body: &serde_json::Value,
+) -> Result<u32, (StatusCode, String)> {
+    let raw = match (body.get("accountIndex"), body.get("account_index")) {
+        (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a != b => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "conflicting 'accountIndex' and 'account_index' fields".to_string(),
+            ));
+        }
+        (Some(v), _) if !v.is_null() => Some(v),
+        (_, Some(v)) if !v.is_null() => Some(v),
+        _ => None,
+    };
+    if let Some(v) = raw {
+        let req_acct = v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid 'accountIndex' (must be a non-negative u32)".to_string(),
+                )
+            })?;
+        if req_acct != gateway_account {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "requested account #{req_acct} does not match gateway account #{gateway_account}"
+                ),
+            ));
+        }
+    }
+    Ok(gateway_account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_transfer_account_enforces_gateway_account_scoping() {
+        assert_eq!(resolve_transfer_account(2, &json!({})).unwrap(), 2);
+        assert_eq!(
+            resolve_transfer_account(2, &json!({ "accountIndex": 2 })).unwrap(),
+            2
+        );
+        assert_eq!(
+            resolve_transfer_account(2, &json!({ "account_index": 2 })).unwrap(),
+            2
+        );
+
+        let (code, msg) = resolve_transfer_account(2, &json!({ "accountIndex": 0 })).unwrap_err();
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(msg.contains("does not match"), "{msg}");
+
+        let (code2, _) = resolve_transfer_account(2, &json!({ "accountIndex": -1 })).unwrap_err();
+        assert_eq!(code2, StatusCode::BAD_REQUEST);
+
+        let (code3, _) =
+            resolve_transfer_account(2, &json!({ "accountIndex": 2, "account_index": 0 }))
+                .unwrap_err();
+        assert_eq!(code3, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn parse_transfer_amount_requires_lossless_string_or_integer() {
+        assert_eq!(
+            parse_transfer_amount(&json!({ "amount": "0.25" })).unwrap(),
+            "0.25"
+        );
+        assert_eq!(
+            parse_transfer_amount(&json!({ "amount": "0.000000000001" })).unwrap(),
+            "0.000000000001"
+        );
+        assert_eq!(parse_transfer_amount(&json!({ "amount": 2 })).unwrap(), "2");
+
+        // Floating-point JSON numbers must be rejected rather than converted via f64.
+        for bad in [
+            json!({}),
+            json!({ "amount": null }),
+            json!({ "amount": 0.25 }),
+            json!({ "amount": 1.0 }),
+            json!({ "amount": -1 }),
+            json!({ "amount": 0 }),
+            json!({ "amount": "0" }),
+            json!({ "amount": "0.1234567890123" }),
+            json!({ "amount": "not-a-number" }),
+        ] {
+            let (code, _) = parse_transfer_amount(&bad).unwrap_err();
+            assert_eq!(code, StatusCode::BAD_REQUEST, "expected rejection for {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_json_body_enforces_64kib_cap_and_json_resp_omits_wildcard_cors() {
+        let empty = read_json_body(Full::new(Bytes::new())).await.unwrap();
+        assert_eq!(empty, json!({}));
+
+        let ok = read_json_body(Full::new(Bytes::from_static(br#"{"label":"INV"}"#)))
+            .await
+            .unwrap();
+        assert_eq!(ok["label"], "INV");
+
+        // Over 64 KiB body must fail closed with PAYLOAD_TOO_LARGE before JSON parsing.
+        let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_JSON_BODY_BYTES + 1));
+        let (code, msg) = read_json_body(Full::new(Bytes::from(oversized)))
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(msg.contains("byte limit"), "{msg}");
+
+        // Responses must NOT expose wildcard CORS to arbitrary browser tabs.
+        let resp = json_resp(StatusCode::OK, json!({ "ok": true }));
+        assert!(
+            resp.headers().get("access-control-allow-origin").is_none(),
+            "wildcard Access-Control-Allow-Origin header must not be present"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_and_join_deterministically_unwinds_accept_loop_and_clears_running() {
+        let state = std::sync::Arc::new(AgentGatewayState::new(AgentConfig::fresh()));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let bound_addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+
+        let state_bg = state.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() || *rx.borrow() { break; }
+                    }
+                    accepted = listener.accept() => {
+                        if accepted.is_err() { break; }
+                    }
+                }
+            }
+            drop(listener);
+            let mut rt = state_bg.inner.lock().await;
+            rt.running = false;
+            rt.shutdown = None;
+            rt.accept_task = None;
+        });
+
+        {
+            let mut rt = state.inner.lock().await;
+            rt.running = true;
+            rt.shutdown = Some(tx);
+            rt.accept_task = Some(handle);
+        }
+        assert!(state.is_running().await);
+
+        // Immediately stop: must deterministically join the accept loop and free the port.
+        state.stop_and_join().await;
+        assert!(!state.is_running().await);
+
+        // Port must already be released (re-bindable immediately with zero sleep).
+        let rebound = TcpListener::bind(bound_addr).await;
+        assert!(
+            rebound.is_ok(),
+            "port {bound_addr} should be immediately re-bindable after stop_and_join"
+        );
+    }
 }

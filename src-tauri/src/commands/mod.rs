@@ -1,5 +1,6 @@
 pub mod agent_gateway;
 pub mod config;
+pub mod duress;
 pub mod identity;
 pub mod kvstore;
 pub mod linux_net;

@@ -679,11 +679,20 @@ fn persist_config_locked(
 
 #[tauri::command]
 pub async fn save_config(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
+    let next_routing_mode = config
+        .get("routingMode")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     {
         let _guard = crate::paths::config_lock()
             .lock()
             .map_err(|_| "config lock poisoned".to_string())?;
         persist_config_locked(&app, config, true)?;
+    }
+    if let Some(ref mode) = next_routing_mode {
+        if mode != "tor" {
+            crate::tor::stop_all_socks_listeners(false);
+        }
     }
     #[cfg(target_os = "android")]
     {

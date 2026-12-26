@@ -108,6 +108,19 @@ function verifyFallbackPin() {
   return actual;
 }
 
+function detectTarOwnerFlags() {
+  try {
+    const ver = execFileSync('tar', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    if (/bsdtar/i.test(ver)) {
+      return ['--no-xattrs', '--no-mac-metadata', '--uid', '0', '--gid', '0', '--uname', '', '--gname', ''];
+    }
+    if (/GNU tar/i.test(ver)) {
+      return ['--no-xattrs', '--owner=0', '--group=0', '--numeric-owner'];
+    }
+  } catch { /* minimal tar */ }
+  return [];
+}
+
 function compressTarZst(distDir, outPath) {
   mkdirSync(dirname(outPath), { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), 'ros-fallback-'));
@@ -118,7 +131,9 @@ function compressTarZst(distDir, outPath) {
       [
         '-C',
         distDir,
+        ...detectTarOwnerFlags(),
         '--exclude=.DS_Store',
+        '--exclude=._*',
         '--exclude=./m/*-512.png',
         '--exclude=./m/*-maskable.png',
         '--exclude=./linux/toolbox.erofs*',
@@ -126,7 +141,7 @@ function compressTarZst(distDir, outPath) {
         tarPath,
         '.',
       ],
-      { stdio: 'inherit' }
+      { stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } }
     );
     try {
       execFileSync('zstd', ['-q', '-f', '-19', tarPath, '-o', outPath], { stdio: 'inherit' });

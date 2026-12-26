@@ -15,11 +15,11 @@
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
-use super::system::{embed_pin_zoom, parse_rgb, resolve_browser_proxy};
+use super::system::{embed_pin_zoom, parse_rgb, resolve_scoped_browser_proxy};
 
 pub const XAPP_LABEL: &str = "xapp";
 /// The X app's own WKWebsiteDataStore (macOS 14+). Fixed, so the login survives restarts.
-const XAPP_STORE_ID: [u8; 16] = *b"ripley-xapp-v1\0\0";
+pub(crate) const XAPP_STORE_ID: [u8; 16] = *b"ripley-xapp-v1\0\0";
 
 /// The route the view was created on: mode + the Tor port / the custom proxy (its proxy is fixed at
 /// creation, so a different port or proxy is as stale as a different mode).
@@ -56,7 +56,7 @@ fn normalize_proxy(raw: &str) -> String {
 /// "mode", "tor|<port>" or "custom|<host:port>".
 fn route_fingerprint(mode: &str, proxy: &str) -> String {
     match mode {
-        "tor" => format!("tor|{}", crate::tor::socks_port()),
+        "tor" => format!("tor|{}", crate::tor::webview_socks_port(XAPP_LABEL)),
         "custom" => format!("custom|{}", normalize_proxy(proxy)),
         m => m.to_string(),
     }
@@ -275,7 +275,17 @@ pub async fn xapp_open(
         // unknown version is refused too (fail closed).
         return Err("The X app needs macOS 14 or later (for its own separate login).".into());
     }
-    let proxy_url = resolve_browser_proxy(&parsed, &mode, &proxy)?;
+    let effective_mode =
+        Some(mode.unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app)));
+    let effective_proxy =
+        proxy.or_else(|| Some(crate::wallet::scanner::read_proxy_address(&app)));
+    let proxy_url = resolve_scoped_browser_proxy(
+        &app,
+        &parsed,
+        &effective_mode,
+        &effective_proxy,
+        XAPP_LABEL,
+    )?;
     // Only OUR label: the Browser's view (ros-embed) is never touched here.
     if let Some(wv) = app.get_webview(XAPP_LABEL) {
         let _ = wv.close();
@@ -427,10 +437,14 @@ pub async fn xapp_open(
     }
     win.add_child(b, tauri::LogicalPosition::new(x, y), tauri::LogicalSize::new(w, h))
         .map_err(|e| e.to_string())?;
-    let created_mode = mode.unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app));
+    let created_mode = effective_mode
+        .unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app));
     crate::emit_log(&app, "XAPP", "info", &format!("open · mode={created_mode}"));
     if let Ok(mut g) = XAPP_MODE.lock() {
-        *g = Some(route_fingerprint(&created_mode, proxy.as_deref().unwrap_or("")));
+        *g = Some(route_fingerprint(
+            &created_mode,
+            effective_proxy.as_deref().unwrap_or(""),
+        ));
     }
     if let Ok(mut g) = XAPP_NONCE.lock() {
         *g = Some(nonce);
@@ -497,6 +511,7 @@ pub fn xapp_close(app: AppHandle) -> Result<(), String> {
     if let Some(wv) = app.get_webview(XAPP_LABEL) {
         let _ = wv.close();
     }
+    crate::tor::stop_webview_listener(XAPP_LABEL);
     if let Ok(mut g) = XAPP_MODE.lock() {
         *g = None;
     }

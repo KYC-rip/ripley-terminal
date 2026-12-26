@@ -561,11 +561,95 @@ async fn dist_cache_path(app: &AppHandle) -> Result<std::path::PathBuf, String> 
 /// serves it wins AND becomes the persisted daemon (bias future ops toward a
 /// proven-good node). We do NOT probe the distribution during the sync race —
 /// that would download ~30MB per node and cripple sync.
+/// True iff `output` belongs to `account_index` (outputs received at the legacy
+/// primary address have `subaddress() == None`, which is account 0).
+pub(crate) fn output_belongs_to_account(
+    output: &monero_wallet::WalletOutput,
+    account_index: u32,
+) -> bool {
+    output.subaddress().map(|s| s.account()).unwrap_or(0) == account_index
+}
+
+/// Filter candidate spendable outputs strictly to `account_index`.
+pub(crate) fn filter_outputs_for_account(
+    outputs: Vec<monero_wallet::WalletOutput>,
+    account_index: u32,
+) -> Vec<monero_wallet::WalletOutput> {
+    outputs
+        .into_iter()
+        .filter(|o| output_belongs_to_account(o, account_index))
+        .collect()
+}
+
+/// Filter candidate sweep outputs strictly to `account_index`, and optionally to
+/// specific minor subaddress indices within `account_index`.
+pub(crate) fn filter_sweep_outputs(
+    outputs: Vec<monero_wallet::WalletOutput>,
+    account_index: u32,
+    subaddr_indices: Option<&[u32]>,
+) -> Vec<monero_wallet::WalletOutput> {
+    outputs
+        .into_iter()
+        .filter(|o| {
+            let (acct, minor) = o
+                .subaddress()
+                .map(|s| (s.account(), s.address()))
+                .unwrap_or((0, 0));
+            acct == account_index
+                && subaddr_indices
+                    .map(|idxs| idxs.contains(&minor))
+                    .unwrap_or(true)
+        })
+        .collect()
+}
+
+/// Fast liveness/height probe timeout + bounded per-node decoy-selection ceiling.
+/// Dead nodes fail fast at the `connect + latest_block_number()` probe (12s clearnet,
+/// 20s Tor/custom) instead of stalling 180s across 3×60s transport retries, while
+/// live nodes get a bounded ceiling (45s clearnet, 60s Tor/custom) to serve the
+/// cached/delta RingCT distribution and `get_outs.bin`.
+pub(crate) fn failover_timeouts(mode: &str) -> (std::time::Duration, std::time::Duration) {
+    if mode == "clearnet" {
+        (
+            std::time::Duration::from_secs(12),
+            std::time::Duration::from_secs(45),
+        )
+    } else {
+        (
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(60),
+        )
+    }
+}
+
+async fn probe_daemon_height<D>(
+    probe_timeout: std::time::Duration,
+    connect_fut: impl std::future::Future<Output = Result<D, String>>,
+) -> Result<D, String>
+where
+    D: ProvidesBlockchainMeta,
+{
+    tokio::time::timeout(probe_timeout, async {
+        let daemon = connect_fut.await?;
+        let height = daemon
+            .latest_block_number()
+            .await
+            .map_err(|e| format!("height probe failed: {e:?}"))?;
+        if height == 0 {
+            return Err("node reported block height 0".to_string());
+        }
+        Ok(daemon)
+    })
+    .await
+    .map_err(|_| format!("liveness/height probe timed out after {}s", probe_timeout.as_secs()))?
+}
+
 async fn prepare_with_failover(
     app: &AppHandle,
     view_pair: &monero_wallet::ViewPair,
     outputs: &[monero_wallet::WalletOutput],
     payments: &[(MoneroAddress, u64)],
+    account_index: u32,
     fee_priority: FeePriority,
     primary_url: String,
 ) -> Result<transact::PreparedTransaction, String> {
@@ -596,13 +680,8 @@ async fn prepare_with_failover(
         }
     }
 
-    // A warm/willing node serves the distribution + get_outs in a few seconds; a
-    // stalling node never responds. 25s cleanly abandons stallers while allowing
-    // a node that must compute a cold distribution a fair chance.
-    // Tor/custom bandwidth makes the ~20MB distribution + circuit build far slower
-    // than clearnet, so give them a much larger per-node budget; clearnet stays tight
-    // so a dead node is abandoned fast.
-    let per_node_secs: u64 = if mode == "clearnet" { 180 } else { 180 };
+    let (probe_timeout, per_node_timeout) = failover_timeouts(&mode);
+    let per_node_secs = per_node_timeout.as_secs();
     // Tor's .onion pool has many dead hidden services to skip, so try more nodes
     // to reach a healthy one; clearnet nodes are mostly up, so 4 is plenty.
     let max_nodes: usize = if mode == "clearnet" { 4 } else { 10 };
@@ -627,23 +706,31 @@ async fn prepare_with_failover(
         let pays = payments.to_vec();
         let build_url = url.clone();
         let cache_path = cache_path.clone();
-        let attempt = tokio::time::timeout(std::time::Duration::from_secs(per_node_secs), async {
-            // Wrap every transport in the distribution cache: decoy selection fetches
-            // the ~20MB RingCT distribution once (chunked, Tor-safe) and only the
-            // new-block delta thereafter — the difference between Tor sends working
-            // and dying on the 20MB pull.
+        let attempt = tokio::time::timeout(per_node_timeout, async {
+            // Fast liveness + height probe first so dead nodes fail over in 12s/20s
+            // rather than stalling for the full distribution budget.
             use crate::wallet::decoy_cache::CachingDecoys;
             match mode.as_str() {
                 "tor" => {
                     let tor = crate::wallet::scanner::ensure_tor(app).await.ok_or(
                         "Tor is not available — cannot select decoys without leaking your IP",
                     )?;
-                    let daemon = crate::tor::ArtiTransport::connect(tor, build_url)
-                        .await
-                        .map_err(|e| format!("connect over Tor failed: {:?}", e))?;
+                    let daemon = probe_daemon_height(probe_timeout, async move {
+                        crate::tor::ArtiTransport::connect(tor, build_url)
+                            .await
+                            .map_err(|e| format!("connect over Tor failed: {:?}", e))
+                    })
+                    .await?;
                     let daemon = CachingDecoys::new(daemon, cache_path);
-                    transact::prepare_transaction(&daemon, view_pair, outs, pays, fee_priority)
-                        .await
+                    transact::prepare_transaction(
+                        &daemon,
+                        view_pair,
+                        outs,
+                        pays,
+                        account_index,
+                        fee_priority,
+                    )
+                    .await
                 }
                 "custom" => {
                     let proxy = crate::wallet::scanner::read_proxy_address(app);
@@ -652,24 +739,38 @@ async fn prepare_with_failover(
                             "Custom routing selected but no proxy address is set".to_string()
                         );
                     }
-                    let daemon = crate::tor::SocksTransport::connect(proxy, build_url)
-                        .await
-                        .map_err(|e| format!("connect via proxy failed: {:?}", e))?;
-                    let daemon = CachingDecoys::new(daemon, cache_path);
-                    transact::prepare_transaction(&daemon, view_pair, outs, pays, fee_priority)
-                        .await
-                }
-                _ => {
-                    // Clearnet: reqwest transport (reads the large distribution body
-                    // reliably, unlike simple-request). Timeout bounds the whole call.
-                    let daemon = ReqwestTransport::connect(
-                        build_url,
-                        std::time::Duration::from_secs(per_node_secs),
-                    )
+                    let daemon = probe_daemon_height(probe_timeout, async move {
+                        crate::tor::SocksTransport::connect(proxy, build_url)
+                            .await
+                            .map_err(|e| format!("connect via proxy failed: {:?}", e))
+                    })
                     .await?;
                     let daemon = CachingDecoys::new(daemon, cache_path);
-                    transact::prepare_transaction(&daemon, view_pair, outs, pays, fee_priority)
-                        .await
+                    transact::prepare_transaction(
+                        &daemon,
+                        view_pair,
+                        outs,
+                        pays,
+                        account_index,
+                        fee_priority,
+                    )
+                    .await
+                }
+                _ => {
+                    let daemon = probe_daemon_height(probe_timeout, async move {
+                        ReqwestTransport::connect(build_url, per_node_timeout).await
+                    })
+                    .await?;
+                    let daemon = CachingDecoys::new(daemon, cache_path);
+                    transact::prepare_transaction(
+                        &daemon,
+                        view_pair,
+                        outs,
+                        pays,
+                        account_index,
+                        fee_priority,
+                    )
+                    .await
                 }
             }
         })
@@ -731,7 +832,7 @@ pub async fn prepare_transfer(
     app: AppHandle,
     state: State<'_, WalletState>,
     destinations: Vec<TxDestination>,
-    _account_index: u32,
+    account_index: u32,
     priority: Option<u8>,
     selected_output_ids: Option<Vec<String>>,
 ) -> Result<PreparedTx, String> {
@@ -741,6 +842,7 @@ pub async fn prepare_transfer(
         &app,
         &state,
         destinations.clone(),
+        account_index,
         priority,
         selected_output_ids,
     )
@@ -759,17 +861,19 @@ pub async fn prepare_transfer(
                 amount: amt.to_string(),
             })
             .collect(),
+        account_index,
     })
 }
 
 /// Shared body of `prepare_transfer` and `export_unsigned_transfer`: connect to
-/// the daemon, select coins (honoring coin control), prepare the transaction via
-/// node failover, and stage the spend. Returns (serialized signable metadata,
-/// its meta key, the full prepared record).
+/// the daemon, select coins strictly within `account_index` (honoring coin control),
+/// prepare the transaction via node failover, and stage the spend. Returns
+/// `(serialized signable metadata, its meta key, the full prepared record)`.
 async fn prepare_and_stage(
     app: &AppHandle,
     state: &WalletState,
     destinations: Vec<TxDestination>,
+    account_index: u32,
     priority: Option<u8>,
     selected_output_ids: Option<Vec<String>>,
 ) -> Result<(Vec<u8>, String, transact::PreparedTransaction), String> {
@@ -781,60 +885,7 @@ async fn prepare_and_stage(
 
     let view_pair = state.get_view_pair().await.ok_or("Wallet is locked")?;
 
-    let tip = state.tip_height().await;
-    let mut outputs = state.get_spendable_outputs(tip).await;
-    if outputs.is_empty() {
-        return Err(
-            "No spendable (unlocked) outputs yet — recent change may still be maturing.".into(),
-        );
-    }
-
-    // Coin control: if the caller pinned specific outputs, restrict the input set to
-    // exactly those (matched by the synthetic output_id the UI exposes for coins).
-    let coin_control = selected_output_ids
-        .as_ref()
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    if coin_control {
-        let want: std::collections::HashSet<&str> = selected_output_ids
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|s| s.as_str())
-            .collect();
-        outputs.retain(|o| want.contains(crate::wallet::state::output_id(o).as_str()));
-        if outputs.is_empty() {
-            return Err("None of the selected coins are spendable.".into());
-        }
-        // Surface any pinned coins that silently dropped out (spent/frozen/immature since
-        // the UI listed them) so the user isn't left guessing why the input set shrank.
-        let matched: std::collections::HashSet<String> = outputs
-            .iter()
-            .map(crate::wallet::state::output_id)
-            .collect();
-        let dropped = want.iter().filter(|id| !matched.contains(**id)).count();
-        if dropped > 0 {
-            emit_log(
-                app,
-                "Tx",
-                "warn",
-                &format!(
-                    "⚠ Coin control: {} pinned coin(s) no longer spendable — using {} input(s)",
-                    dropped,
-                    outputs.len()
-                ),
-            );
-        } else {
-            emit_log(
-                app,
-                "Tx",
-                "info",
-                &format!("🎯 Coin control: {} pinned input(s)", outputs.len()),
-            );
-        }
-    }
-
-    // Parse destination addresses
+    // Parse destination addresses up-front before reserving any UTXOs.
     let network = state.get_network().await;
     let payments: Vec<(MoneroAddress, u64)> = destinations
         .iter()
@@ -861,41 +912,109 @@ async fn prepare_and_stage(
         ),
     );
 
-    // Coin selection: spend a MINIMAL set of outputs (largest-first) covering the
-    // amount + a fee headroom. Previously ALL spendable outputs were passed as
-    // inputs, producing a huge many-input transaction with an absurd fee (~0.005
-    // XMR for a 0.01 send). Largest-first keeps the input count — and thus the
-    // fee — small. (Leaves smaller outputs unspent; churn/sweep to consolidate.)
-    // With coin control the user pinned the exact inputs — use ALL of them; otherwise
-    // auto-select a minimal largest-first set covering the amount + a fee headroom.
-    let (selected, selected_sum) = if coin_control {
-        let sum = outputs
-            .iter()
-            .map(|o| o.commitment().amount)
-            .fold(0u64, u64::saturating_add);
-        (outputs, sum)
-    } else {
-        outputs.sort_by(|a, b| b.commitment().amount.cmp(&a.commitment().amount));
-        const FEE_HEADROOM: u64 = 2_000_000_000; // 0.002 XMR — generous fee buffer
-        let target = total_amount.saturating_add(FEE_HEADROOM);
-        let mut selected = Vec::new();
-        let mut selected_sum = 0u64;
-        for o in outputs.drain(..) {
-            selected_sum = selected_sum.saturating_add(o.commitment().amount);
-            selected.push(o);
-            if selected_sum >= target {
-                break;
+    let coin_control = selected_output_ids
+        .as_ref()
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
+    // Select inputs and atomically reserve them in-flight so concurrent `prepare_transfer`
+    // calls (e.g. overlapping UI + autonomous grant/agent prepares) cannot double-select
+    // the same UTXOs while `prepare_with_failover` is fetching decoys over the network.
+    let tip = state.tip_height().await;
+    let (outputs, selected_sum, reservation_id) = {
+        let mut attempt = 0u8;
+        loop {
+            let mut candidates =
+                filter_outputs_for_account(state.get_spendable_outputs(tip).await, account_index);
+            if candidates.is_empty() {
+                return Err(
+                    "No spendable (unlocked) outputs yet — recent change or another pending send may still be active."
+                        .into(),
+                );
+            }
+
+            if coin_control {
+                let want: std::collections::HashSet<&str> = selected_output_ids
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                candidates.retain(|o| want.contains(crate::wallet::state::output_id(o).as_str()));
+                if candidates.is_empty() {
+                    return Err("None of the selected coins are spendable.".into());
+                }
+                if attempt == 0 {
+                    let matched: std::collections::HashSet<String> = candidates
+                        .iter()
+                        .map(crate::wallet::state::output_id)
+                        .collect();
+                    let dropped = want.iter().filter(|id| !matched.contains(**id)).count();
+                    if dropped > 0 {
+                        emit_log(
+                            app,
+                            "Tx",
+                            "warn",
+                            &format!(
+                                "⚠ Coin control: {} pinned coin(s) no longer spendable — using {} input(s)",
+                                dropped,
+                                candidates.len()
+                            ),
+                        );
+                    } else {
+                        emit_log(
+                            app,
+                            "Tx",
+                            "info",
+                            &format!("🎯 Coin control: {} pinned input(s)", candidates.len()),
+                        );
+                    }
+                }
+            }
+
+            let (selected, selected_sum) = if coin_control {
+                let sum = candidates
+                    .iter()
+                    .map(|o| o.commitment().amount)
+                    .fold(0u64, u64::saturating_add);
+                (candidates, sum)
+            } else {
+                candidates.sort_by(|a, b| b.commitment().amount.cmp(&a.commitment().amount));
+                const FEE_HEADROOM: u64 = 2_000_000_000; // 0.002 XMR — generous fee buffer
+                let target = total_amount.saturating_add(FEE_HEADROOM);
+                let mut selected = Vec::new();
+                let mut selected_sum = 0u64;
+                for o in candidates.drain(..) {
+                    selected_sum = selected_sum.saturating_add(o.commitment().amount);
+                    selected.push(o);
+                    if selected_sum >= target {
+                        break;
+                    }
+                }
+                (selected, selected_sum)
+            };
+            if selected_sum < total_amount {
+                return Err(format!(
+                    "Insufficient balance: selected {} piconero, need {} + fee",
+                    selected_sum, total_amount
+                ));
+            }
+            let selected_ids: Vec<String> = selected
+                .iter()
+                .map(crate::wallet::state::output_id)
+                .collect();
+            if let Some(res_id) = state.try_reserve_inflight_outputs(&selected_ids).await {
+                break (selected, selected_sum, res_id);
+            }
+            attempt = attempt.saturating_add(1);
+            if attempt >= 4 {
+                return Err(
+                    "Concurrent transaction preparation contended on available outputs — please retry."
+                        .into(),
+                );
             }
         }
-        (selected, selected_sum)
     };
-    if selected_sum < total_amount {
-        return Err(format!(
-            "Insufficient balance: selected {} piconero, need {} + fee",
-            selected_sum, total_amount
-        ));
-    }
-    let outputs = selected;
     emit_log(
         app,
         "Tx",
@@ -916,28 +1035,29 @@ async fn prepare_and_stage(
         p => FeePriority::Custom { priority: p as u32 },
     };
 
-    // Prepare the transaction (decoy selection + fee computation) with NODE
-    // FAILOVER. Decoy selection needs get_output_distribution.bin; many public
-    // nodes serve get_blocks.bin (sync) fine but stall/refuse the heavy
-    // distribution RPC, so a send that landed on such a node used to hang for
-    // 30s then fail ("timeout reached: Elapsed"). We now try the connected node,
-    // then rotate through the pool, abandoning any node that stalls, until one
-    // actually serves it. prepare_transaction is generic over the transport.
     emit_log(
         app,
         "Tx",
         "info",
         "🎲 Selecting decoys and computing fee...",
     );
-    let prepared = prepare_with_failover(
+    let prepared = match prepare_with_failover(
         app,
         &view_pair,
         &outputs,
         &payments,
+        account_index,
         fee_priority,
         daemon_url,
     )
-    .await?;
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            state.release_inflight_outputs(reservation_id).await;
+            return Err(e);
+        }
+    };
 
     let fee_formatted = WalletState::format_xmr(prepared.fee);
     let amount_formatted = WalletState::format_xmr(prepared.amount);
@@ -954,8 +1074,8 @@ async fn prepare_and_stage(
     // Serialize the SignableTransaction for the relay step
     let tx_metadata = prepared.signable.serialize();
 
-    // Stage the spend keyed by the tx metadata; relay commits it on a successful
-    // broadcast so spent inputs leave the balance/coin-control immediately.
+    // Atomically promote the in-flight UTXO reservation into `pending_spends` keyed
+    // by `tx_metadata`; relay commits it on a successful broadcast.
     let meta_key = crate::wallet::state::tx_meta_key(&tx_metadata);
     let staged_sent = crate::wallet::storage::SentTx {
         tx_hash: String::new(),
@@ -965,12 +1085,15 @@ async fn prepare_and_stage(
         height: 0,
         timestamp: 0,
         tx_key: prepared.tx_key_hex.clone(),
-        // Input selection isn't account-scoped yet (see _account_index above), so a send
-        // spends from the pooled/primary balance — record it under account 0.
-        account: 0,
+        account: account_index,
     };
     state
-        .stage_pending_spend(meta_key.clone(), prepared.spent_ids.clone(), staged_sent)
+        .promote_inflight_to_pending_spend(
+            reservation_id,
+            meta_key.clone(),
+            prepared.spent_ids.clone(),
+            staged_sent,
+        )
         .await;
 
     Ok((tx_metadata, meta_key, prepared))
@@ -1057,7 +1180,15 @@ pub async fn relay_transfer(
         }
     }
 
-    sign_and_broadcast(&app, &state, tx_metadata).await
+    match sign_and_broadcast(&app, &state, tx_metadata).await {
+        Ok(txid) => Ok(txid),
+        Err(e) => {
+            // Release the staged reservation on hot relay failure so the user can
+            // immediately re-prepare a fresh transaction without waiting for TTL.
+            state.discard_pending_spend(&meta_key).await;
+            Err(e)
+        }
+    }
 }
 
 /// Sign + broadcast a prepared transaction's metadata over the configured routing
@@ -1073,11 +1204,18 @@ pub(crate) async fn sign_and_broadcast(
 ) -> Result<String, String> {
     emit_log(app, "Tx", "info", "🔐 Signing transaction...");
 
+    let meta_key = crate::wallet::state::tx_meta_key(&tx_metadata);
     let spend_key = state.get_spend_key().await.ok_or("Wallet is locked")?;
 
     // Deserialize the prepared transaction
-    let signable = monero_wallet::send::SignableTransaction::read(&mut tx_metadata.as_slice())
-        .map_err(|e| format!("Invalid transaction data: {:?}", e))?;
+    let signable = match monero_wallet::send::SignableTransaction::read(&mut tx_metadata.as_slice())
+    {
+        Ok(s) => s,
+        Err(e) => {
+            state.discard_pending_spend(&meta_key).await;
+            return Err(format!("Invalid transaction data: {:?}", e));
+        }
+    };
 
     // Sign it
     let prepared = transact::PreparedTransaction {
@@ -1088,16 +1226,23 @@ pub(crate) async fn sign_and_broadcast(
         spent_ids: vec![],
         tx_key_hex: String::new(),
     };
-    let signed_tx = transact::sign_transaction(prepared, &spend_key)?;
+    let signed_tx = match transact::sign_transaction(prepared, &spend_key) {
+        Ok(tx) => tx,
+        Err(e) => {
+            state.discard_pending_spend(&meta_key).await;
+            return Err(e);
+        }
+    };
 
-    let meta_key = crate::wallet::state::tx_meta_key(&tx_metadata);
     broadcast_and_commit(app, state, signed_tx, meta_key).await
 }
 
 /// Broadcast an already-signed transaction over the configured routing mode and
 /// commit its staged spend. Shared by `relay_transfer` (signs locally) and
 /// `import_signed_transfer` (broadcasts an externally-signed envelope) so both
-/// take the identical IP-hiding relay + commit path.
+/// take the identical IP-hiding relay + commit path. If the daemon permanently
+/// rejects the transaction (`PublishTransactionError::TransactionRejected`), the
+/// staged UTXO reservation is released immediately.
 async fn broadcast_and_commit(
     app: &AppHandle,
     state: &WalletState,
@@ -1107,11 +1252,12 @@ async fn broadcast_and_commit(
     emit_log(app, "Tx", "info", "📡 Broadcasting to network...");
 
     let daemon_url = state.get_daemon_url().await.ok_or("No daemon connected")?;
+    let mut rejected_permanently = false;
 
     // Broadcast over the configured routing mode so the originating IP for the
-    // transaction is never exposed. broadcast_transaction is generic.
-    tx_deadline(app, "Broadcast", async {
-        match crate::wallet::scanner::read_routing_mode(app).as_str() {
+    // transaction is never exposed.
+    let broadcast_res = tx_deadline(app, "Broadcast", async {
+        let res = match crate::wallet::scanner::read_routing_mode(app).as_str() {
             "tor" => {
                 let tor = crate::wallet::scanner::ensure_tor(app)
                     .await
@@ -1119,7 +1265,7 @@ async fn broadcast_and_commit(
                 let daemon = crate::tor::ArtiTransport::connect(tor, daemon_url)
                     .await
                     .map_err(|e| format!("Failed to connect to daemon over Tor: {:?}", e))?;
-                transact::broadcast_transaction(&daemon, &signed_tx).await?;
+                transact::broadcast_transaction_classified(&daemon, &signed_tx).await
             }
             "custom" => {
                 let proxy = crate::wallet::scanner::read_proxy_address(app);
@@ -1129,18 +1275,31 @@ async fn broadcast_and_commit(
                 let daemon = crate::tor::SocksTransport::connect(proxy, daemon_url)
                     .await
                     .map_err(|e| format!("Failed to connect to daemon via proxy: {:?}", e))?;
-                transact::broadcast_transaction(&daemon, &signed_tx).await?;
+                transact::broadcast_transaction_classified(&daemon, &signed_tx).await
             }
             _ => {
                 let daemon =
                     ReqwestTransport::connect(daemon_url, std::time::Duration::from_secs(60))
                         .await?;
-                transact::broadcast_transaction(&daemon, &signed_tx).await?;
+                transact::broadcast_transaction_classified(&daemon, &signed_tx).await
+            }
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(fail) => {
+                rejected_permanently = fail.is_permanent();
+                Err(fail.into_message())
             }
         }
-        Ok::<(), String>(())
     })
-    .await?;
+    .await;
+
+    if let Err(e) = broadcast_res {
+        if rejected_permanently {
+            state.discard_pending_spend(&meta_key).await;
+        }
+        return Err(e);
+    }
 
     let tx_hash = hex::encode(signed_tx.hash());
 
@@ -1256,10 +1415,8 @@ async fn sweep_with_failover(
         }
     }
 
-    // Tor/custom bandwidth makes the ~20MB distribution + circuit build far slower
-    // than clearnet, so give them a much larger per-node budget; clearnet stays tight
-    // so a dead node is abandoned fast.
-    let per_node_secs: u64 = if mode == "clearnet" { 180 } else { 180 };
+    let (probe_timeout, per_node_timeout) = failover_timeouts(&mode);
+    let per_node_secs = per_node_timeout.as_secs();
     // Tor's .onion pool has many dead hidden services to skip, so try more nodes
     // to reach a healthy one; clearnet nodes are mostly up, so 4 is plenty.
     let max_nodes: usize = if mode == "clearnet" { 4 } else { 10 };
@@ -1282,16 +1439,19 @@ async fn sweep_with_failover(
         let dest_c = dest.clone();
         let build_url = url.clone();
         let cache_path = cache_path.clone();
-        let attempt = tokio::time::timeout(std::time::Duration::from_secs(per_node_secs), async {
+        let attempt = tokio::time::timeout(per_node_timeout, async {
             use crate::wallet::decoy_cache::CachingDecoys;
             match mode.as_str() {
                 "tor" => {
                     let tor = crate::wallet::scanner::ensure_tor(app)
                         .await
                         .ok_or("Tor is not available — refusing to sweep over clearnet")?;
-                    let daemon = crate::tor::ArtiTransport::connect(tor, build_url)
-                        .await
-                        .map_err(|e| format!("connect over Tor failed: {:?}", e))?;
+                    let daemon = probe_daemon_height(probe_timeout, async move {
+                        crate::tor::ArtiTransport::connect(tor, build_url)
+                            .await
+                            .map_err(|e| format!("connect over Tor failed: {:?}", e))
+                    })
+                    .await?;
                     let daemon = CachingDecoys::new(daemon, cache_path);
                     sweep_via_daemon(&daemon, view_pair, batch_c, dest_c, fee_priority, spend_key)
                         .await
@@ -1303,18 +1463,20 @@ async fn sweep_with_failover(
                             "Custom routing selected but no proxy address is set".to_string()
                         );
                     }
-                    let daemon = crate::tor::SocksTransport::connect(proxy, build_url)
-                        .await
-                        .map_err(|e| format!("connect via proxy failed: {:?}", e))?;
+                    let daemon = probe_daemon_height(probe_timeout, async move {
+                        crate::tor::SocksTransport::connect(proxy, build_url)
+                            .await
+                            .map_err(|e| format!("connect via proxy failed: {:?}", e))
+                    })
+                    .await?;
                     let daemon = CachingDecoys::new(daemon, cache_path);
                     sweep_via_daemon(&daemon, view_pair, batch_c, dest_c, fee_priority, spend_key)
                         .await
                 }
                 _ => {
-                    let daemon = ReqwestTransport::connect(
-                        build_url,
-                        std::time::Duration::from_secs(per_node_secs),
-                    )
+                    let daemon = probe_daemon_height(probe_timeout, async move {
+                        ReqwestTransport::connect(build_url, per_node_timeout).await
+                    })
                     .await?;
                     let daemon = CachingDecoys::new(daemon, cache_path);
                     sweep_via_daemon(&daemon, view_pair, batch_c, dest_c, fee_priority, spend_key)
@@ -1373,7 +1535,8 @@ pub async fn sweep_all(
     account_index: u32,
     priority: Option<u8>,
     // When Some, sweep only outputs belonging to these subaddress (minor) indices of
-    // `account_index` ("vanish subaddress"). When None, sweep the whole wallet.
+    // `account_index` ("vanish subaddress"). When None, sweep all spendable outputs
+    // belonging to `account_index` (never touching other accounts).
     subaddr_indices: Option<Vec<u32>>,
 ) -> Result<Vec<String>, String> {
     // FUND SAFETY: a sweep moves funds — require an OS-level confirmation the renderer
@@ -1381,8 +1544,8 @@ pub async fn sweep_all(
     {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
         let scope = match &subaddr_indices {
-            Some(idxs) => format!("subaddress(es) {:?}", idxs),
-            None => "ALL funds".to_string(),
+            Some(idxs) => format!("account #{account_index} subaddress(es) {:?}", idxs),
+            None => format!("ALL funds in account #{account_index}"),
         };
         let ok = app
             .dialog()
@@ -1406,22 +1569,25 @@ pub async fn sweep_all(
         .map_err(|e| format!("Invalid address {}: {:?}", address, e))?;
 
     let sweep_tip = state.tip_height().await;
-    let mut inputs = state.get_spendable_outputs(sweep_tip).await;
-    if let Some(idxs) = &subaddr_indices {
-        inputs.retain(|o| {
-            o.subaddress()
-                .map(|s| {
-                    s.account() as u32 == account_index && idxs.contains(&(s.address() as u32))
-                })
-                .unwrap_or(false)
-        });
-    }
+    let inputs = filter_sweep_outputs(
+        state.get_spendable_outputs(sweep_tip).await,
+        account_index,
+        subaddr_indices.as_deref(),
+    );
     if inputs.is_empty() {
         return Err("No spendable outputs to sweep".into());
     }
 
     run_sweep(
-        &app, &*state, view_pair, spend_key, daemon_url, dest, inputs, priority,
+        &app,
+        &*state,
+        view_pair,
+        spend_key,
+        daemon_url,
+        dest,
+        inputs,
+        account_index,
+        priority,
     )
     .await
 }
@@ -1469,9 +1635,18 @@ pub async fn sweep_single(
             "Output not found among spendable outputs (already spent or still immature)".into(),
         );
     }
+    let account_index = inputs[0].subaddress().map(|s| s.account()).unwrap_or(0);
 
     run_sweep(
-        &app, &*state, view_pair, spend_key, daemon_url, dest, inputs, priority,
+        &app,
+        &*state,
+        view_pair,
+        spend_key,
+        daemon_url,
+        dest,
+        inputs,
+        account_index,
+        priority,
     )
     .await
 }
@@ -1480,6 +1655,7 @@ pub async fn sweep_single(
 /// sign + broadcast `inputs` to `dest` over the configured route, mark the swept
 /// outputs spent, record the ledger entry, and log. `inputs` is already the exact
 /// set to sweep (the callers do the selection/filtering).
+#[allow(clippy::too_many_arguments)]
 async fn run_sweep(
     app: &AppHandle,
     state: &WalletState,
@@ -1488,6 +1664,7 @@ async fn run_sweep(
     daemon_url: String,
     dest: MoneroAddress,
     inputs: Vec<monero_wallet::WalletOutput>,
+    account_index: u32,
     priority: Option<u8>,
 ) -> Result<Vec<String>, String> {
     // Large input sets can't fit one tx — the node throttles the concurrent decoy
@@ -1570,7 +1747,7 @@ async fn run_sweep(
                     height: tip,
                     timestamp: now,
                     tx_key,
-                    account: 0, // sweeps/churn aren't account-scoped either — record under account 0
+                    account: account_index,
                 },
                 dest_is_self,
             )
@@ -1680,7 +1857,7 @@ pub async fn get_transactions(
     let mut pending_txs = Vec::new();
     for sent in state.get_sent().await {
         if sent.account != account_index {
-            continue; // sends are recorded under account 0 (input selection isn't account-scoped)
+            continue;
         }
         let pending = sent.height == 0 || tip < sent.height;
         let confirmations = if sent.height > 0 && tip >= sent.height {
@@ -1696,7 +1873,7 @@ pub async fn get_transactions(
             "confirmations": confirmations,
             "fee": sent.fee,
             "address": sent.destinations.first().map(|(a, _)| a.clone()).unwrap_or_default(),
-            "subaddr_index": { "major": 0, "minor": 0 },
+            "subaddr_index": { "major": sent.account, "minor": 0 },
             "destinations": sent.destinations.iter().map(|(a, amt)| json!({ "address": a, "amount": amt })).collect::<Vec<_>>(),
         });
         if pending {
@@ -1719,24 +1896,23 @@ fn shown_sent_time(sent: &crate::wallet::storage::SentTx, change_ts: Option<u64>
     }
 }
 
-/// Returns unspent outputs in the Monero-RPC `incoming_transfers` shape:
-/// `{ transfers: [...] }`, amounts ATOMIC. `key_image` is a stable synthetic id
-/// (a real key image needs unavailable output private-key derivation).
-#[tauri::command]
-pub async fn get_outputs(
-    state: State<'_, WalletState>,
-    _account_index: u32,
-) -> Result<serde_json::Value, String> {
+/// Pure account-scoped formatter for `get_outputs` (testable without `State`).
+pub(crate) fn format_outputs_for_account(
+    owned_list: Vec<(crate::wallet::state::OwnedOutput, bool, bool)>,
+    account_index: u32,
+    tip: u64,
+    now: u64,
+) -> Vec<serde_json::Value> {
     use serde_json::json;
-    let tip = state.tip_height().await;
-    let now = chrono::Utc::now().timestamp().max(0) as u64;
-
     let mut transfers = Vec::new();
-    for (owned, spent, frozen) in state.list_owned().await {
+    for (owned, spent, frozen) in owned_list {
         if spent {
             continue; // coin control lists unspent outputs only
         }
         let o = &owned.output;
+        if !output_belongs_to_account(o, account_index) {
+            continue;
+        }
         // Mature after the standard 10-block lock, and any explicit timelock met.
         let mature = tip >= owned.height.saturating_add(10);
         let timelock_ok = match o.additional_timelock() {
@@ -1760,6 +1936,21 @@ pub async fn get_outputs(
             "txid": hex::encode(o.transaction()),
         }));
     }
+    transfers
+}
+
+/// Returns unspent outputs for `account_index` in the Monero-RPC `incoming_transfers`
+/// shape: `{ transfers: [...] }`, amounts ATOMIC. `key_image` is a stable synthetic id
+/// (a real key image needs unavailable output private-key derivation).
+#[tauri::command]
+pub async fn get_outputs(
+    state: State<'_, WalletState>,
+    account_index: u32,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let tip = state.tip_height().await;
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let transfers = format_outputs_for_account(state.list_owned().await, account_index, tip, now);
     Ok(json!({ "transfers": transfers }))
 }
 
@@ -2618,13 +2809,20 @@ pub async fn export_unsigned_transfer(
     app: AppHandle,
     state: State<'_, WalletState>,
     destinations: Vec<TxDestination>,
-    _account_index: u32,
+    account_index: u32,
     priority: Option<u8>,
     selected_output_ids: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     emit_log(&app, "Tx", "info", "📤 Preparing offline transaction...");
-    let (tx_metadata, meta_key, prepared) =
-        prepare_and_stage(&app, &state, destinations, priority, selected_output_ids).await?;
+    let (tx_metadata, meta_key, prepared) = prepare_and_stage(
+        &app,
+        &state,
+        destinations,
+        account_index,
+        priority,
+        selected_output_ids,
+    )
+    .await?;
 
     let has_change = prepared
         .signable
@@ -2632,7 +2830,7 @@ pub async fn export_unsigned_transfer(
         .iter()
         .any(|p| matches!(p, monero_wallet::send::InternalPayment::Change(_)));
     let staged = crate::wallet::offline::StagedTransferMeta {
-        account: 0,
+        account: account_index,
         payment_count: prepared.destinations.len(),
         input_count: prepared.signable.real_inputs().len(),
         has_change,
@@ -2650,7 +2848,7 @@ pub async fn export_unsigned_transfer(
             .collect(),
         amount: WalletState::format_xmr(prepared.amount),
         fee: WalletState::format_xmr(prepared.fee),
-        account: 0,
+        account: account_index,
         // Join key: the hot side re-links the signed envelope to its staged
         // spend through this (keccak of the unsigned signable). Embedded here —
         // NOT renderer-supplied at import — so the link cannot be redirected.
@@ -2704,8 +2902,8 @@ pub async fn sign_offline_transfer(
         .map_err(|e| format!("Invalid transaction data: {:?}", e))?;
 
     let view_pair = state.get_view_pair().await.ok_or("Wallet is locked")?;
-    let summary =
-        crate::wallet::offline::verify_before_sign(&signable, &view_pair.spend().compress())?;
+    let network = state.get_network().await;
+    let summary = crate::wallet::offline::verify_before_sign(&signable, &view_pair, network)?;
 
     let spend_key = state
         .get_spend_key()
@@ -2824,9 +3022,10 @@ pub async fn import_signed_transfer(
         }
     }
 
-    let result = broadcast_and_commit(&app, &state, signed, join_key.clone()).await;
-    state.clear_offline_meta(&join_key).await;
-    result
+    // `commit_spend` (on Ok) and `discard_pending_spend` (on permanent daemon rejection)
+    // clear `offline_staged`; transient transport errors preserve `offline_staged` until
+    // retry, superseding spend, or the 10-minute TTL.
+    broadcast_and_commit(&app, &state, signed, join_key).await
 }
 
 // ── Wallet-session failure marker ──
@@ -3006,5 +3205,228 @@ mod sent_time_tests {
         // Sent from this app: the broadcast time stays.
         let ours = SentTx { tx_key: "k".into(), ..chain.clone() };
         assert_eq!(shown_sent_time(&ours, Some(5_000)), 100);
+    }
+}
+
+#[cfg(test)]
+mod account_isolation_tests {
+    use super::{
+        filter_outputs_for_account, filter_sweep_outputs, format_outputs_for_account,
+        output_belongs_to_account,
+    };
+    use crate::wallet::state::{output_id, OwnedOutput};
+    use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+    use monero_oxide::ed25519::{Commitment, Point, Scalar};
+
+    fn make_output(
+        tx_byte: u8,
+        amount: u64,
+        subaddress: Option<(u32, u32)>,
+    ) -> monero_wallet::WalletOutput {
+        let key = Point::from(
+            &curve25519_dalek::Scalar::from(u64::from(tx_byte) + 10) * ED25519_BASEPOINT_POINT,
+        );
+        let offset = Scalar::from(curve25519_dalek::Scalar::from(1u64));
+        let commitment = Commitment::new(offset, amount);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[tx_byte; 32]);
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&u64::from(tx_byte).to_le_bytes());
+        buf.extend_from_slice(&key.compress().to_bytes());
+        offset.write(&mut buf).unwrap();
+        commitment.write(&mut buf).unwrap();
+        buf.push(0); // Timelock::None
+        match subaddress {
+            Some((acct, minor)) => {
+                buf.push(1);
+                buf.extend_from_slice(&acct.to_le_bytes());
+                buf.extend_from_slice(&minor.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.push(0);
+        buf.push(0);
+        monero_wallet::WalletOutput::read(&mut buf.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn utxo_selection_never_crosses_account_boundaries() {
+        let primary = make_output(1, 100, None); // account 0, minor 0 (legacy)
+        let sub0_1 = make_output(2, 200, Some((0, 1))); // account 0, minor 1
+        let sub1_0 = make_output(3, 300, Some((1, 0))); // account 1, minor 0
+        let sub2_5 = make_output(4, 400, Some((2, 5))); // account 2, minor 5
+        let pool = vec![primary.clone(), sub0_1.clone(), sub1_0.clone(), sub2_5.clone()];
+
+        assert!(output_belongs_to_account(&primary, 0));
+        assert!(!output_belongs_to_account(&primary, 1));
+        assert!(output_belongs_to_account(&sub2_5, 2));
+
+        let acct0 = filter_outputs_for_account(pool.clone(), 0);
+        assert_eq!(acct0, vec![primary.clone(), sub0_1.clone()]);
+
+        let acct1 = filter_outputs_for_account(pool.clone(), 1);
+        assert_eq!(acct1, vec![sub1_0.clone()]);
+
+        let acct2 = filter_outputs_for_account(pool.clone(), 2);
+        assert_eq!(acct2, vec![sub2_5.clone()]);
+
+        let acct9 = filter_outputs_for_account(pool.clone(), 9);
+        assert!(acct9.is_empty());
+
+        // Coin control applied AFTER account filtering cannot spend another account's UTXO.
+        let cross_account_id = output_id(&sub0_1);
+        let mut acct2_candidates = filter_outputs_for_account(pool, 2);
+        acct2_candidates.retain(|o| output_id(o) == cross_account_id);
+        assert!(acct2_candidates.is_empty());
+    }
+
+    #[test]
+    fn sweep_all_scopes_to_account_with_or_without_subaddr_indices() {
+        let primary = make_output(1, 100, None);
+        let sub0_1 = make_output(2, 200, Some((0, 1)));
+        let sub2_0 = make_output(3, 300, Some((2, 0)));
+        let sub2_3 = make_output(4, 400, Some((2, 3)));
+        let pool = vec![
+            primary.clone(),
+            sub0_1.clone(),
+            sub2_0.clone(),
+            sub2_3.clone(),
+        ];
+
+        // subaddr_indices == None MUST still restrict strictly to account_index!
+        assert_eq!(
+            filter_sweep_outputs(pool.clone(), 2, None),
+            vec![sub2_0.clone(), sub2_3.clone()]
+        );
+        assert_eq!(
+            filter_sweep_outputs(pool.clone(), 0, None),
+            vec![primary.clone(), sub0_1.clone()]
+        );
+
+        // subaddr_indices == Some(&[3]) restricts within account 2 to minor 3 only.
+        assert_eq!(
+            filter_sweep_outputs(pool.clone(), 2, Some(&[3])),
+            vec![sub2_3]
+        );
+        // Primary address (None -> (0, 0)) is selectable when sweeping account 0 minor 0.
+        assert_eq!(
+            filter_sweep_outputs(pool, 0, Some(&[0])),
+            vec![primary]
+        );
+    }
+
+    #[test]
+    fn get_outputs_filters_unspent_outputs_by_account_index() {
+        let owned = vec![
+            (
+                OwnedOutput {
+                    output: make_output(1, 111, None),
+                    height: 100,
+                    timestamp: 1_700_000_000,
+                },
+                false,
+                false,
+            ),
+            (
+                OwnedOutput {
+                    output: make_output(2, 222, Some((2, 0))),
+                    height: 100,
+                    timestamp: 1_700_000_000,
+                },
+                false,
+                false,
+            ),
+            (
+                OwnedOutput {
+                    output: make_output(3, 333, Some((2, 1))),
+                    height: 100,
+                    timestamp: 1_700_000_000,
+                },
+                true, // spent — excluded
+                false,
+            ),
+        ];
+
+        let out0 = format_outputs_for_account(owned.clone(), 0, 200, 1_700_010_000);
+        assert_eq!(out0.len(), 1);
+        assert_eq!(out0[0]["amount"], 111);
+        assert_eq!(out0[0]["subaddr_index"]["major"], 0);
+
+        let out2 = format_outputs_for_account(owned, 2, 200, 1_700_010_000);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0]["amount"], 222);
+        assert_eq!(out2[0]["subaddr_index"]["major"], 2);
+    }
+}
+
+#[cfg(test)]
+mod failover_probe_tests {
+    use super::{failover_timeouts, probe_daemon_height};
+    use monero_daemon_rpc::prelude::{InterfaceError, ProvidesBlockchainMeta};
+    use std::time::Duration;
+
+    struct StubMetaDaemon {
+        height: usize,
+        delay: Duration,
+    }
+
+    impl ProvidesBlockchainMeta for StubMetaDaemon {
+        fn latest_block_number(
+            &self,
+        ) -> impl Send + std::future::Future<Output = Result<usize, InterfaceError>> {
+            let h = self.height;
+            let d = self.delay;
+            async move {
+                if !d.is_zero() {
+                    tokio::time::sleep(d).await;
+                }
+                Ok(h)
+            }
+        }
+    }
+
+    #[test]
+    fn failover_timeouts_bound_probe_and_per_node_ceilings() {
+        let (clear_probe, clear_ceiling) = failover_timeouts("clearnet");
+        assert_eq!(clear_probe, Duration::from_secs(12));
+        assert_eq!(clear_ceiling, Duration::from_secs(45));
+
+        let (tor_probe, tor_ceiling) = failover_timeouts("tor");
+        assert_eq!(tor_probe, Duration::from_secs(20));
+        assert_eq!(tor_ceiling, Duration::from_secs(60));
+
+        let (custom_probe, custom_ceiling) = failover_timeouts("custom");
+        assert_eq!(custom_probe, Duration::from_secs(20));
+        assert_eq!(custom_ceiling, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn probe_daemon_height_fails_fast_on_stalled_or_zero_height_node() {
+        let ok = probe_daemon_height(Duration::from_millis(50), async {
+            Ok(StubMetaDaemon {
+                height: 3_800_000,
+                delay: Duration::ZERO,
+            })
+        })
+        .await;
+        assert!(ok.is_ok());
+
+        let zero = probe_daemon_height(Duration::from_millis(50), async {
+            Ok(StubMetaDaemon {
+                height: 0,
+                delay: Duration::ZERO,
+            })
+        })
+        .await;
+        assert!(zero.is_err());
+
+        let stalled = probe_daemon_height(Duration::from_millis(20), async {
+            Ok(StubMetaDaemon {
+                height: 3_800_000,
+                delay: Duration::from_millis(200),
+            })
+        })
+        .await;
+        assert!(stalled.is_err());
     }
 }

@@ -1,12 +1,19 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use arti_client::{TorClient, TorClientConfig};
+use rand::RngCore;
 use tauri::AppHandle;
 use tor_rtcompat::PreferredRuntime;
+use zeroize::Zeroizing;
 
 mod socks;
-pub use socks::socks_port;
+#[allow(unused_imports)]
+pub use socks::{
+    auth_socks_port, is_tor_ready, set_browser_win_domain, set_embed_domain, socks_port,
+    stop_all_listeners as stop_all_socks_listeners, stop_webview_listener, webview_socks_port,
+};
 mod transport;
 pub use transport::{
     reset_socks_batch_stats, take_socks_batch_summary, ArtiTransport, SocksTransport,
@@ -16,8 +23,11 @@ pub use transport::{
 #[allow(unused_imports)]
 pub use transport::{
     parse_url, socks_get, socks_get_capped, socks_get_with_headers, tor_get, tor_get_capped,
-    tor_get_with_headers, tor_http, tor_request_with_headers,
+    tor_get_with_headers, tor_http, tor_request_full, tor_request_with_headers,
 };
+
+/// Maximum number of domain/scope-isolated `TorClient` handles cached in the LRU pool.
+const MAX_ISOLATED_SCOPES: usize = 32;
 
 /// Surface Tor bootstrap status to the renderer's status chip. Piggybacks on
 /// core-log with source="TOR_STATUS" because Tauri v2 custom events don't reach
@@ -41,11 +51,41 @@ fn emit_tor_status(app: &AppHandle, status: &str, percent: Option<u8>, message: 
 /// Replaces the bundled Tor binary entirely — no subprocess, no 61MB binary.
 pub struct TorState {
     inner: Arc<RwLock<TorInner>>,
+    launch_token: Zeroizing<String>,
 }
 
-struct TorInner {
-    status: TorStatus,
-    client: Option<TorClient<PreferredRuntime>>,
+pub(crate) struct TorInner {
+    pub(crate) status: TorStatus,
+    /// Primary `TorClient` reserved for Monero daemon RPCs (`ArtiTransport`) and `tor_circuit`.
+    pub(crate) client: Option<TorClient<PreferredRuntime>>,
+    /// Dedicated `isolated_client()` for `ros_native_fetch` / `proxied_get` / `openalias`
+    /// so general web/API traffic NEVER shares circuits with Monero wallet RPCs or WebViews.
+    pub(crate) fetch_client: Option<TorClient<PreferredRuntime>>,
+    /// Bounded LRU of per-scope `isolated_client()` instances (`main`, `xapp`, `browser:<domain>`, …).
+    pub(crate) scoped_clients: VecDeque<(String, TorClient<PreferredRuntime>)>,
+    /// Per-launch 128-bit secret token (32 lowercase hex chars) required by RFC 1929 SOCKS5 auth.
+    pub(crate) launch_token: Zeroizing<String>,
+}
+
+impl TorInner {
+    pub(crate) fn get_or_create_scoped_client(
+        &mut self,
+        scope: &str,
+    ) -> Option<TorClient<PreferredRuntime>> {
+        let base = self.client.as_ref()?.clone();
+        if let Some(pos) = self.scoped_clients.iter().position(|(k, _)| k == scope) {
+            let entry = self.scoped_clients.remove(pos)?;
+            let client = entry.1.clone();
+            self.scoped_clients.push_back(entry);
+            return Some(client);
+        }
+        let iso = base.isolated_client();
+        if self.scoped_clients.len() >= MAX_ISOLATED_SCOPES {
+            self.scoped_clients.pop_front();
+        }
+        self.scoped_clients.push_back((scope.to_string(), iso.clone()));
+        Some(iso)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -56,14 +96,42 @@ pub enum TorStatus {
     Error { message: String },
 }
 
+fn generate_launch_token() -> Zeroizing<String> {
+    let mut raw = Zeroizing::new([0u8; 16]);
+    rand::rngs::OsRng.fill_bytes(&mut *raw);
+    Zeroizing::new(hex::encode(*raw))
+}
+
 impl TorState {
     pub fn new() -> Self {
+        let token = generate_launch_token();
         Self {
             inner: Arc::new(RwLock::new(TorInner {
                 status: TorStatus::Disconnected,
                 client: None,
+                fetch_client: None,
+                scoped_clients: VecDeque::with_capacity(MAX_ISOLATED_SCOPES),
+                launch_token: token.clone(),
             })),
+            launch_token: token,
         }
+    }
+
+    /// Return an RFC 1929 authenticated loopback SOCKS5 URL (`socks5://<scope>:<token>@127.0.0.1:<port>`)
+    /// backed by a per-scope `TorClient::isolated_client()`.
+    #[allow(dead_code)]
+    pub fn authenticated_socks_url(&self, scope: &str) -> Result<String, String> {
+        let port = socks::ensure_auth_listener(self.inner.clone())?;
+        Ok(format!(
+            "socks5://{scope}:{}@127.0.0.1:{port}",
+            self.launch_token.as_str()
+        ))
+    }
+
+    /// Bind (or reuse) an isolated ephemeral loopback SOCKS5 listener for a WebView surface
+    /// (`"main"`, `"xapp"`, `"browser-embed"`, `"browser-win"`, `"android-webview"`).
+    pub fn ensure_webview_proxy(&self, scope: &str) -> Result<u16, String> {
+        socks::ensure_webview_listener(self.inner.clone(), scope)
     }
 
     pub async fn get_status(&self) -> TorStatus {
@@ -211,15 +279,24 @@ impl TorState {
 
             match result {
                 Ok(Ok(())) => {
+                    let fetch_iso = client.isolated_client();
                     let mut inner = self.inner.write().await;
+                    inner.fetch_client = Some(fetch_iso);
+                    inner.scoped_clients.clear();
                     inner.client = Some(client);
                     inner.status = TorStatus::Connected;
                     drop(inner);
-                    // Bring up the loopback SOCKS proxy (once) so the native ROS
-                    // browser can route over these same Tor circuits when the user
-                    // picks "tor" routing. Best-effort — never blocks connect().
-                    if let Err(e) = socks::ensure(self.inner.clone()).await {
-                        log::warn!("[tor-socks] proxy start failed: {e}");
+                    socks::set_tor_ready(true);
+                    // Bring up the RFC 1929 authenticated loopback SOCKS5 listener (and on
+                    // Android, the dedicated WebView listener) once Tor is traffic-ready.
+                    if let Err(e) = socks::ensure_auth_listener(self.inner.clone()) {
+                        log::warn!("[tor-socks] auth proxy start failed: {e}");
+                    }
+                    #[cfg(target_os = "android")]
+                    if let Err(e) =
+                        socks::ensure_webview_listener(self.inner.clone(), "android-webview")
+                    {
+                        log::warn!("[tor-socks] android webview proxy start failed: {e}");
                     }
                     #[cfg(target_os = "android")]
                     crate::android_sync_proxy(app);
@@ -250,6 +327,7 @@ impl TorState {
             }
         }
 
+        socks::set_tor_ready(false);
         let msg = if let Some(perm) = permanent_err {
             perm
         } else {
@@ -257,6 +335,9 @@ impl TorState {
         };
         {
             let mut inner = self.inner.write().await;
+            inner.client = None;
+            inner.fetch_client = None;
+            inner.scoped_clients.clear();
             inner.status = TorStatus::Error {
                 message: msg.clone(),
             };
@@ -266,15 +347,39 @@ impl TorState {
         Err(msg)
     }
 
-    /// Get the arti TorClient for making connections.
-    /// Used by the daemon RPC transport to route requests through Tor.
+    /// Get the primary arti `TorClient` for Monero daemon RPCs (`ArtiTransport`) and `tor_circuit`.
     pub async fn get_client(&self) -> Option<TorClient<PreferredRuntime>> {
         self.inner.read().await.client.clone()
     }
 
+    /// Get the isolated `TorClient` dedicated to `ros_native_fetch` / web / API requests
+    /// (separate circuits from Monero wallet RPCs, `XApp`, and `Browser`).
+    pub async fn get_fetch_client(&self) -> Option<TorClient<PreferredRuntime>> {
+        let existing = self.inner.read().await.fetch_client.clone();
+        if existing.is_some() {
+            return existing;
+        }
+        let mut inner = self.inner.write().await;
+        if inner.fetch_client.is_none() {
+            if let Some(base) = inner.client.as_ref() {
+                inner.fetch_client = Some(base.isolated_client());
+            }
+        }
+        inner.fetch_client.clone()
+    }
+
+    /// Get or derive a scope-isolated `TorClient` from the bounded LRU pool.
+    #[allow(dead_code)]
+    pub async fn get_scoped_client(&self, scope: &str) -> Option<TorClient<PreferredRuntime>> {
+        self.inner.write().await.get_or_create_scoped_client(scope)
+    }
+
     pub async fn disconnect(&self) {
+        socks::stop_all_listeners(true);
         let mut inner = self.inner.write().await;
         inner.client = None;
+        inner.fetch_client = None;
+        inner.scoped_clients.clear();
         inner.status = TorStatus::Disconnected;
         log::info!("Tor disconnected");
     }

@@ -43,6 +43,7 @@ use crate::wallet::Identity;
 
 const MAGIC: &[u8; 8] = b"RPLYMIG1";
 const CACHE_SEAL_MAGIC: &[u8; 5] = b"RIPC1";
+const RIPA2_CACHE_MAGIC: &[u8; 5] = b"RIPA2";
 const CACHE_KEY_FILE: &str = "device.key";
 const CACHE_HKDF_INFO: &[u8] = b"ripley/cache-v1";
 const MODE_PASSPHRASE: u8 = 0x01;
@@ -55,6 +56,19 @@ const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 const LAN_TTL_SECS: u64 = 300;
 const MAX_LAN_SERVES: usize = 6;
 
+/// Parse a `.cache` filename stem (`<id>`, `<id>.stagenet`, or `<id>.testnet`) and validate
+/// the underlying `<id>` via `valid_identity_id`, preventing path traversal while preserving
+/// network-scoped stagenet/testnet caches across device migrations.
+pub fn parse_cache_stem(stem: &str) -> Option<(&str, Option<&'static str>)> {
+    if let Some(base) = stem.strip_suffix(".stagenet") {
+        valid_identity_id(base).then_some((base, Some("stagenet")))
+    } else if let Some(base) = stem.strip_suffix(".testnet") {
+        valid_identity_id(base).then_some((base, Some("testnet")))
+    } else {
+        valid_identity_id(stem).then_some((stem, None))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultEntry {
     pub id: String,
@@ -64,9 +78,13 @@ pub struct VaultEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheEntry {
     pub id: String,
-    /// Unsealed OutputCache JSON bytes (zstd-compressed + ChaCha20-Poly1305 encrypted inside RPLYMIG1,
-    /// then re-sealed under the target device's own `device.key` on import so zero rescan is needed).
+    /// Unsealed OutputCache JSON bytes (when source cache was Desktop `RIPC1` or legacy JSON).
+    #[serde(default)]
     pub json: String,
+    /// Base64-encoded Android `RIPA2` password-sealed cache bytes (encrypted under the wallet's
+    /// own `.vault` password — unlocks directly on Android or re-seals into `RIPC1` on Desktop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ripa2_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,12 +312,13 @@ pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !valid_identity_id(stem) {
-                continue;
-            }
             match path.extension().and_then(|s| s.to_str()) {
-                Some("vault") => vault_entries.push((stem.to_string(), path)),
-                Some("cache") => cache_entries.push((stem.to_string(), path)),
+                Some("vault") if valid_identity_id(stem) => {
+                    vault_entries.push((stem.to_string(), path))
+                }
+                Some("cache") if parse_cache_stem(stem).is_some() => {
+                    cache_entries.push((stem.to_string(), path))
+                }
                 _ => {}
             }
         }
@@ -318,8 +337,18 @@ pub fn pack_bundle(app_data_dir: &Path) -> Result<SovereignBundle, String> {
         cache_entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (id, path) in cache_entries {
             if let Ok(bytes) = crate::paths::read_confined_bytes(&path) {
-                if let Some(json) = unseal_cache_bytes(&bytes, src_cache_key.as_deref()) {
-                    caches.push(CacheEntry { id, json });
+                if bytes.starts_with(RIPA2_CACHE_MAGIC) && bytes.len() >= 49 {
+                    caches.push(CacheEntry {
+                        id,
+                        json: String::new(),
+                        ripa2_b64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                    });
+                } else if let Some(json) = unseal_cache_bytes(&bytes, src_cache_key.as_deref()) {
+                    caches.push(CacheEntry {
+                        id,
+                        json,
+                        ripa2_b64: None,
+                    });
                 }
             }
         }
@@ -560,22 +589,39 @@ pub fn apply_bundle(app_data_dir: &Path, bundle: &SovereignBundle) -> Result<Mig
         atomic_write_file(&path, raw)?;
     }
     if !bundle.caches.is_empty() {
-        let dst_cache_key = load_or_create_cache_key(app_data_dir);
-        if crate::paths::is_portable() && dst_cache_key.is_none() {
-            return Err(
-                "Portable device key unavailable — refusing to write plaintext wallet cache".into(),
-            );
-        }
+        let needs_ripc1 = bundle.caches.iter().any(|c| c.ripa2_b64.is_none() && !c.json.is_empty());
+        let dst_cache_key = if needs_ripc1 {
+            let k = load_or_create_cache_key(app_data_dir);
+            if crate::paths::is_portable() && k.is_none() {
+                return Err(
+                    "Portable device key unavailable — refusing to write plaintext wallet cache"
+                        .into(),
+                );
+            }
+            k
+        } else {
+            None
+        };
         for c in &bundle.caches {
-            if !valid_identity_id(&c.id) {
+            if parse_cache_stem(&c.id).is_none() {
                 continue;
             }
-            if serde_json::from_str::<serde_json::Value>(&c.json)
-                .map(|v| v.is_object())
-                .unwrap_or(false)
+            let path = wallets_dir.join(format!("{}.cache", c.id));
+            if let Some(ref b64) = c.ripa2_b64 {
+                if let Ok(raw_ripa2) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                {
+                    if raw_ripa2.starts_with(RIPA2_CACHE_MAGIC) && raw_ripa2.len() >= 49 {
+                        atomic_write_file(&path, &raw_ripa2)?;
+                        continue;
+                    }
+                }
+            }
+            if !c.json.is_empty()
+                && serde_json::from_str::<serde_json::Value>(&c.json)
+                    .map(|v| v.is_object())
+                    .unwrap_or(false)
             {
                 let sealed = seal_cache_bytes(c.json.as_bytes(), dst_cache_key.as_deref());
-                let path = wallets_dir.join(format!("{}.cache", c.id));
                 atomic_write_file(&path, &sealed)?;
             }
         }
@@ -967,6 +1013,12 @@ pub fn stop_managed_lan_sender() {
     }
 }
 
+pub fn clear_staged_lan() {
+    if let Ok(mut slot) = STAGED_TRANSFER.lock() {
+        *slot = None;
+    }
+}
+
 pub async fn fetch_and_stage_lan(uri: &str) -> Result<LanFetchedTransfer, String> {
     let (bundle, sas, len) = fetch_lan_bundle(uri).await?;
     let preview = preview_bundle(&bundle, len);
@@ -1138,5 +1190,146 @@ mod tests {
         srv.stop();
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn android_ripa2_and_stagenet_testnet_caches_roundtrip_across_android_and_desktop() {
+        use crate::wallet::storage::{
+            android_load_cache_for_network, android_save_cache_for_network,
+            load_output_cache_for_network_with_password, AndroidChain, OutputCache, SentTx,
+        };
+
+        let android_src = temp_dir("android-src");
+        let android_dst = temp_dir("android-dst");
+        let mac_dst = temp_dir("mac-dst");
+        fs::create_dir_all(android_src.join("wallets")).unwrap();
+        fs::write(android_src.join("wallets/xmr_a.vault"), vec![0xCC; 128]).unwrap();
+
+        let main_cache = OutputCache {
+            android_chain: Some(AndroidChain {
+                version: 2,
+                floor: 3_700_000,
+                retained_from: Some(3_700_000),
+                anchors: vec![],
+                spent_at: Default::default(),
+                spends_verified_to: Some(3_700_000),
+            }),
+            scan_height: 3_700_000,
+            outputs: vec![],
+            spent: vec![],
+            frozen: vec!["utxo_f:1".into()],
+            sent: vec![SentTx {
+                tx_hash: "tx_main".into(),
+                amount: 1000,
+                fee: 5,
+                destinations: vec![],
+                height: 3_700_000,
+                timestamp: 1_750_000_000,
+                tx_key: "main_tx_key_proof".into(),
+                account: 0,
+            }],
+            spends_checked_height: Some(3_700_000),
+        };
+        let stage_cache = OutputCache {
+            android_chain: Some(AndroidChain {
+                version: 2,
+                floor: 2_100_000,
+                retained_from: Some(2_100_000),
+                anchors: vec![],
+                spent_at: Default::default(),
+                spends_verified_to: Some(2_100_000),
+            }),
+            scan_height: 2_100_000,
+            outputs: vec![],
+            spent: vec![],
+            frozen: vec![],
+            sent: vec![SentTx {
+                tx_hash: "tx_stage".into(),
+                amount: 2000,
+                fee: 8,
+                destinations: vec![],
+                height: 2_100_000,
+                timestamp: 1_750_000_100,
+                tx_key: "stagenet_tx_key_proof".into(),
+                account: 0,
+            }],
+            spends_checked_height: Some(2_100_000),
+        };
+
+        // Write both Mainnet `<id>.cache` and Stagenet `<id>.stagenet.cache` in Android RIPA2 format!
+        android_save_cache_for_network(
+            &android_src,
+            "xmr_a",
+            monero_address::Network::Mainnet,
+            &main_cache,
+            "vault-pass-1",
+        )
+        .unwrap();
+        android_save_cache_for_network(
+            &android_src,
+            "xmr_a",
+            monero_address::Network::Stagenet,
+            &stage_cache,
+            "vault-pass-1",
+        )
+        .unwrap();
+
+        // Pack bundle on Android: BOTH RIPA2 caches (`xmr_a` and `xmr_a.stagenet`) must be included!
+        let bundle = pack_bundle(&android_src).unwrap();
+        assert_eq!(bundle.caches.len(), 2);
+        assert!(bundle.caches.iter().any(|c| c.id == "xmr_a" && c.ripa2_b64.is_some()));
+        assert!(bundle
+            .caches
+            .iter()
+            .any(|c| c.id == "xmr_a.stagenet" && c.ripa2_b64.is_some()));
+
+        // 1. Apply onto Android target: RIPA2 bytes written directly and unlock natively!
+        apply_bundle(&android_dst, &bundle).unwrap();
+        let got_android_stage = android_load_cache_for_network(
+            &android_dst,
+            "xmr_a",
+            monero_address::Network::Stagenet,
+            "vault-pass-1",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got_android_stage.scan_height, 2_100_000);
+        assert_eq!(got_android_stage.sent[0].tx_key, "stagenet_tx_key_proof");
+
+        // 2. Apply onto Desktop target (with a local device.key): unlocking decrypts RIPA2 and re-seals as RIPC1!
+        let _mac_key = load_or_create_cache_key(&mac_dst).unwrap();
+        apply_bundle(&mac_dst, &bundle).unwrap();
+        let got_mac_main = load_output_cache_for_network_with_password(
+            &mac_dst,
+            "xmr_a",
+            monero_address::Network::Mainnet,
+            Some("vault-pass-1"),
+        );
+        assert_eq!(got_mac_main.scan_height, 3_700_000);
+        assert_eq!(got_mac_main.sent[0].tx_key, "main_tx_key_proof");
+        assert!(fs::read(mac_dst.join("wallets/xmr_a.cache"))
+            .unwrap()
+            .starts_with(CACHE_SEAL_MAGIC));
+
+        let got_mac_stage = load_output_cache_for_network_with_password(
+            &mac_dst,
+            "xmr_a",
+            monero_address::Network::Stagenet,
+            Some("vault-pass-1"),
+        );
+        assert_eq!(got_mac_stage.scan_height, 2_100_000);
+        assert_eq!(got_mac_stage.sent[0].tx_key, "stagenet_tx_key_proof");
+        assert!(fs::read(mac_dst.join("wallets/xmr_a.stagenet.cache"))
+            .unwrap()
+            .starts_with(CACHE_SEAL_MAGIC));
+
+        // Traversal/invalid suffixes stay rejected.
+        assert!(parse_cache_stem("../evil.stagenet").is_none());
+        assert!(parse_cache_stem("xmr_a.customnet").is_none());
+        assert_eq!(parse_cache_stem("xmr_a.testnet"), Some(("xmr_a", Some("testnet"))));
+
+        let _ = fs::remove_dir_all(&android_src);
+        let _ = fs::remove_dir_all(&android_dst);
+        let _ = fs::remove_dir_all(&mac_dst);
     }
 }

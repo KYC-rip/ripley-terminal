@@ -658,54 +658,29 @@ pub async fn tor_request_with_headers(
     extra_headers: &[(String, String)],
     limit: Option<usize>,
 ) -> Result<(u16, Vec<u8>), String> {
+    let (status, _headers, bytes) =
+        tor_request_full(tor, method, url, body, extra_headers, limit).await?;
+    Ok((status, bytes))
+}
+
+/// Full HTTP/HTTPS request over Arti Tor supporting any HTTP method, binary request bodies,
+/// request headers, response size cap, and normalized lowercase response headers.
+/// Never touches `build_monerod_request` / `tor_http` (`Connection: keep-alive` on `monerod`).
+pub async fn tor_request_full(
+    tor: &TorClient<PreferredRuntime>,
+    method: Method,
+    url: &str,
+    body: Vec<u8>,
+    extra_headers: &[(String, String)],
+    limit: Option<usize>,
+) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
     let (https, host, port, path) = parse_url(url)?;
+    let request = build_tor_web_request(method, &host, &path, body, extra_headers)?;
     let exchange = async {
         let stream = tor
             .connect((host.as_str(), port))
             .await
             .map_err(|e| format!("Tor connect to {host}:{port} failed: {e}"))?;
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(&path)
-            .header(hyper::header::HOST, &host)
-            .header(
-                hyper::header::USER_AGENT,
-                concat!("ripley-terminal/", env!("CARGO_PKG_VERSION")),
-            )
-            .header(hyper::header::CONNECTION, "close");
-        let mut has_ct = false;
-        for (k, v) in extra_headers {
-            if [
-                "host",
-                "content-length",
-                "connection",
-                "transfer-encoding",
-                "upgrade",
-            ]
-            .iter()
-            .any(|b| k.eq_ignore_ascii_case(b))
-            {
-                continue;
-            }
-            if k.eq_ignore_ascii_case("content-type") {
-                has_ct = true;
-            }
-            if let (Ok(name), Ok(val)) = (
-                hyper::header::HeaderName::from_bytes(k.as_bytes()),
-                hyper::header::HeaderValue::from_str(v),
-            ) {
-                builder = builder.header(name, val);
-            }
-        }
-        if !body.is_empty() && !has_ct {
-            let trimmed = body.iter().copied().find(|b| !b.is_ascii_whitespace());
-            if matches!(trimmed, Some(b'{') | Some(b'[')) {
-                builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
-            }
-        }
-        let request = builder
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|e| format!("Failed to build request: {e}"))?;
         if https {
             let server_name = ServerName::try_from(host.clone())
                 .map_err(|_| format!("invalid TLS server name: {host}"))?;
@@ -713,9 +688,9 @@ pub async fn tor_request_with_headers(
                 .connect(server_name, stream)
                 .await
                 .map_err(|e| format!("TLS handshake with {host} failed: {e}"))?;
-            http_over_stream_status(tls_stream, request, limit).await
+            http_over_stream_full(tls_stream, request, limit).await
         } else {
-            http_over_stream_status(stream, request, limit).await
+            http_over_stream_full(stream, request, limit).await
         }
     };
     tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
@@ -723,13 +698,70 @@ pub async fn tor_request_with_headers(
         .map_err(|_| format!("Tor request to {host} timed out"))?
 }
 
-/// Drive a single HTTP/1.1 request over any byte stream and return `(status_code, bytes)`
-/// without failing on non-2xx HTTP responses (so `ros_native_fetch` preserves exact status).
-async fn http_over_stream_status<S>(
+fn build_tor_web_request(
+    method: Method,
+    host: &str,
+    path: &str,
+    body: Vec<u8>,
+    extra_headers: &[(String, String)],
+) -> Result<Request<Full<Bytes>>, String> {
+    let needs_len =
+        !body.is_empty() || matches!(method, Method::POST | Method::PUT | Method::PATCH);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(hyper::header::HOST, host)
+        .header(
+            hyper::header::USER_AGENT,
+            concat!("ripley-terminal/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(hyper::header::CONNECTION, "close");
+    if needs_len {
+        builder = builder.header(hyper::header::CONTENT_LENGTH, body.len());
+    }
+    let mut has_ct = false;
+    for (k, v) in extra_headers {
+        if [
+            "host",
+            "content-length",
+            "connection",
+            "transfer-encoding",
+            "upgrade",
+        ]
+        .iter()
+        .any(|b| k.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+        }
+        if let (Ok(name), Ok(val)) = (
+            hyper::header::HeaderName::from_bytes(k.as_bytes()),
+            hyper::header::HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(name, val);
+        }
+    }
+    if !body.is_empty() && !has_ct && std::str::from_utf8(&body).is_ok() {
+        let trimmed = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+        if matches!(trimmed, Some(b'{') | Some(b'[')) {
+            builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
+        }
+    }
+    builder
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|e| format!("Failed to build request: {e}"))
+}
+
+/// Drive a single HTTP/1.1 request over any byte stream and return
+/// `(status_code, lowercase_headers, bytes)` without failing on non-2xx HTTP responses
+/// (so `ros_native_fetch` preserves exact 4xx/5xx status codes, error bodies, and headers).
+async fn http_over_stream_full<S>(
     stream: S,
     request: Request<Full<Bytes>>,
     size_limit: Option<usize>,
-) -> Result<(u16, Vec<u8>), String>
+) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -745,6 +777,19 @@ where
         .await
         .map_err(|e| format!("Request failed: {e}"))?;
     let status = response.status().as_u16();
+    let mut headers = std::collections::HashMap::new();
+    for (name, val) in response.headers() {
+        if let Ok(v) = val.to_str() {
+            let key = name.as_str().to_ascii_lowercase();
+            headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(v);
+                })
+                .or_insert_with(|| v.to_string());
+        }
+    }
     let incoming = response.into_body();
     let result = match size_limit {
         Some(limit) => Limited::new(incoming, limit)
@@ -757,7 +802,7 @@ where
             .map_err(|e| format!("Response body error: {e}")),
     };
     drop(conn_task);
-    Ok((status, result?.to_bytes().to_vec()))
+    Ok((status, headers, result?.to_bytes().to_vec()))
 }
 
 /// Like `tor_get` but attaches caller-supplied request headers (e.g. a DoH
@@ -1252,6 +1297,57 @@ mod tests {
             .unwrap_or("");
         assert_ne!(conn.to_ascii_lowercase(), "close");
         assert_eq!(conn, "keep-alive");
+    }
+
+    #[tokio::test]
+    async fn http_over_stream_full_preserves_4xx_status_headers_and_binary_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let extra = vec![
+            ("X-Order-Secret".to_string(), "sec-123".to_string()),
+            ("Content-Type".to_string(), "multipart/form-data; boundary=xyz".to_string()),
+        ];
+        let raw_binary = vec![0x89, b'P', b'N', b'G', 0x00, 0xff, 0x7b];
+        let req = build_tor_web_request(
+            Method::POST,
+            "api.example.onion",
+            "/v2/upload",
+            raw_binary.clone(),
+            &extra,
+        )
+        .unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let n = server.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]);
+            assert!(head.contains("POST /v2/upload HTTP/1.1"));
+            assert!(head.to_ascii_lowercase().contains("x-order-secret: sec-123"));
+            assert!(head
+                .to_ascii_lowercase()
+                .contains("content-type: multipart/form-data; boundary=xyz"));
+            assert!(head.to_ascii_lowercase().contains("content-length: 7"));
+            let body_json = br#"{"error":"rate_limited"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 17\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n",
+                body_json.len()
+            );
+            server.write_all(resp.as_bytes()).await.unwrap();
+            server.write_all(body_json).await.unwrap();
+        });
+
+        let (status, headers, body) = http_over_stream_full(client, req, Some(1024))
+            .await
+            .unwrap();
+        srv.await.unwrap();
+        assert_eq!(status, 429);
+        assert_eq!(headers.get("retry-after").map(String::as_str), Some("17"));
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(headers.get("etag").map(String::as_str), Some("\"v1\""));
+        assert_eq!(body, br#"{"error":"rate_limited"}"#);
     }
 
     /// Live smoke test against a known monero .onion node. Ignored by default

@@ -324,10 +324,48 @@ fn note_scanner_started(generation: &AtomicU64, fenced: &AtomicBool) -> u64 {
     generation.fetch_add(1, Ordering::SeqCst)
 }
 
+/// Staged `pending_spends` / `offline_staged` / in-flight prepare reservations
+/// expire after 10 minutes (`600_000` ms) so abandoned prepared transactions
+/// automatically release their UTXOs back to `get_spendable_outputs`.
+pub const PENDING_SPEND_TTL: std::time::Duration = std::time::Duration::from_millis(600_000);
+
+#[derive(Clone)]
+pub(crate) struct StagedPendingSpend {
+    pub ids: Vec<String>,
+    pub sent: storage::SentTx,
+    pub staged_at: std::time::Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct StagedOfflineEntry {
+    pub meta: offline::StagedTransferMeta,
+    /// Compressed one-time public keys (`o.key()`) of the unsigned tx's real inputs,
+    /// extracted on stage so `get_spendable_outputs` excludes offline-staged UTXOs
+    /// even if `offline_staged` is populated independently of `pending_spends`.
+    pub input_otks: Vec<[u8; 32]>,
+    pub staged_at: std::time::Instant,
+}
+
+fn extract_signable_input_otks(unsigned_tx_hex: &str) -> Vec<[u8; 32]> {
+    let Ok(raw) = hex::decode(unsigned_tx_hex) else {
+        return Vec::new();
+    };
+    let Ok(signable) = monero_wallet::send::SignableTransaction::read(&mut raw.as_slice()) else {
+        return Vec::new();
+    };
+    signable
+        .real_inputs()
+        .iter()
+        .map(|inp| inp.key().compress().to_bytes())
+        .collect()
+}
+
 /// Core wallet state — holds keys, scanned outputs, accounts, sync progress.
 pub struct WalletState {
     app: AppHandle,
     inner: Arc<RwLock<WalletInner>>,
+    /// Monotonic id generator for in-flight prepare UTXO reservations.
+    next_reservation_id: AtomicU64,
     /// Incremented each time a new scanner is started. Old scanners check this
     /// and stop if it doesn't match their generation.
     pub scanner_generation: AtomicU64,
@@ -450,18 +488,24 @@ struct WalletInner {
     /// First block not yet scanned WITH the spend key (see OutputCache). Moved only by
     /// unlock, `detect_and_record_spends` and `reset_scan_in_memory`; saves just read it.
     spends_checked: Option<u64>,
-    /// Spend staged at prepare time (spent ids + partial sent-log entry), keyed
-    /// by a hash of the tx metadata; committed only after the broadcast succeeds.
-    pending_spends: HashMap<String, (Vec<String>, storage::SentTx)>,
-    /// Offline-flow shape of the staged spend (input/output counts, change flag),
+    /// Spend staged at prepare time (spent ids + partial sent-log entry + stage timestamp),
+    /// keyed by a hash of the tx metadata; committed only after the broadcast succeeds,
+    /// and auto-pruned after `PENDING_SPEND_TTL` (10 min) or when superseded.
+    pending_spends: HashMap<String, StagedPendingSpend>,
+    /// Offline-flow shape of the staged spend (input/output counts, change flag + stage timestamp),
     /// keyed by the same tx-metadata hash. Kept separate so the hot relay path
     /// stays untouched; the signed envelope is verified against this.
-    offline_staged: HashMap<String, offline::StagedTransferMeta>,
-    /// Optimistic change credit per outgoing txid (atomic). After a send, the
-    /// change returns to us but isn't scanned until the tx is mined, so we credit
-    /// it here (counted in the TOTAL, as locked) until the real output is scanned —
-    /// at which point add_outputs prunes the entry. In-memory only (not persisted).
-    pending_change: HashMap<String, u64>,
+    offline_staged: HashMap<String, StagedOfflineEntry>,
+    /// Short-lived UTXO reservations held while `prepare_with_failover` is fetching
+    /// decoys over the network (before `tx_meta_key` exists), preventing two truly
+    /// simultaneous `prepare_transfer` calls from selecting the same UTXOs.
+    inflight_spends: HashMap<u64, (Vec<String>, std::time::Instant)>,
+    /// Optimistic change credit per outgoing txid `(source_account, atomic_amount)`.
+    /// After a send, the change returns to `source_account` but isn't scanned until the
+    /// tx is mined, so we credit it here (counted in that account's TOTAL, as locked)
+    /// until the real output is scanned — at which point add_outputs prunes the entry.
+    /// In-memory only (not persisted).
+    pending_change: HashMap<String, (u32, u64)>,
     scan_height: u64,
 
     // Active daemon URL (set by scanner after connecting)
@@ -506,6 +550,7 @@ impl WalletInner {
             pending_spends: HashMap::new(),
             pending_change: HashMap::new(),
             offline_staged: HashMap::new(),
+            inflight_spends: HashMap::new(),
             scan_height: 0,
             daemon_url: None,
             data_dir,
@@ -545,7 +590,10 @@ impl WalletInner {
             })
             .collect();
         storage::OutputCache {
-            #[cfg(target_os="android")] android_chain:self.android_chain.clone(),
+            #[cfg(target_os = "android")]
+            android_chain: self.android_chain.clone(),
+            #[cfg(not(target_os = "android"))]
+            android_chain: None,
             scan_height: self.scan_height,
             outputs: cached_outputs,
             spent: self.spent.iter().cloned().collect(),
@@ -562,6 +610,316 @@ impl WalletInner {
             self.spends_checked = Some(from);
         }
     }
+
+    /// Prune staged `pending_spends`, `offline_staged`, and `inflight_spends` entries
+    /// whose 10-minute `PENDING_SPEND_TTL` has elapsed OR whose inputs have already been
+    /// superseded by a committed/chain-detected spend in `self.spent`.
+    fn prune_staged_at(&mut self, now_inst: std::time::Instant) {
+        let spent_otks: HashSet<[u8; 32]> = self
+            .scanned_outputs
+            .iter()
+            .filter(|o| self.spent.contains(&output_id(&o.output)))
+            .map(|o| o.output.key().compress().to_bytes())
+            .collect();
+
+        self.pending_spends.retain(|_, entry| {
+            now_inst.saturating_duration_since(entry.staged_at) < PENDING_SPEND_TTL
+                && !entry.ids.iter().any(|id| self.spent.contains(id))
+        });
+        self.offline_staged.retain(|_, entry| {
+            now_inst.saturating_duration_since(entry.staged_at) < PENDING_SPEND_TTL
+                && !entry.input_otks.iter().any(|k| spent_otks.contains(k))
+        });
+        self.inflight_spends.retain(|_, (ids, staged_at)| {
+            now_inst.saturating_duration_since(*staged_at) < PENDING_SPEND_TTL
+                && !ids.iter().any(|id| self.spent.contains(id))
+        });
+    }
+
+    /// True if any staged/in-flight reservation has expired or been superseded and
+    /// needs write-lock pruning.
+    fn has_stale_staged(&self, now_inst: std::time::Instant) -> bool {
+        if self.pending_spends.values().any(|e| {
+            now_inst.saturating_duration_since(e.staged_at) >= PENDING_SPEND_TTL
+                || e.ids.iter().any(|id| self.spent.contains(id))
+        }) {
+            return true;
+        }
+        if self.inflight_spends.values().any(|(ids, ts)| {
+            now_inst.saturating_duration_since(*ts) >= PENDING_SPEND_TTL
+                || ids.iter().any(|id| self.spent.contains(id))
+        }) {
+            return true;
+        }
+        if !self.offline_staged.is_empty() {
+            let spent_otks: HashSet<[u8; 32]> = self
+                .scanned_outputs
+                .iter()
+                .filter(|o| self.spent.contains(&output_id(&o.output)))
+                .map(|o| o.output.key().compress().to_bytes())
+                .collect();
+            if self.offline_staged.values().any(|e| {
+                now_inst.saturating_duration_since(e.staged_at) >= PENDING_SPEND_TTL
+                    || e.input_otks.iter().any(|k| spent_otks.contains(k))
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect all active (non-expired, non-superseded) UTXO reservations across
+    /// `pending_spends`, `offline_staged`, and `inflight_spends` as:
+    /// `(reserved_outpoint_ids, reserved_one_time_keys, reserved_key_images)`.
+    fn active_reserved_sets(
+        &self,
+        now_inst: std::time::Instant,
+    ) -> (HashSet<String>, HashSet<[u8; 32]>, HashSet<[u8; 32]>) {
+        let mut ids = HashSet::new();
+        let mut otks = HashSet::new();
+        let mut kis = HashSet::new();
+
+        for entry in self.pending_spends.values() {
+            if now_inst.saturating_duration_since(entry.staged_at) < PENDING_SPEND_TTL
+                && !entry.ids.iter().any(|id| self.spent.contains(id))
+            {
+                ids.extend(entry.ids.iter().cloned());
+            }
+        }
+        for (res_ids, ts) in self.inflight_spends.values() {
+            if now_inst.saturating_duration_since(*ts) < PENDING_SPEND_TTL
+                && !res_ids.iter().any(|id| self.spent.contains(id))
+            {
+                ids.extend(res_ids.iter().cloned());
+            }
+        }
+        for entry in self.offline_staged.values() {
+            if now_inst.saturating_duration_since(entry.staged_at) < PENDING_SPEND_TTL {
+                otks.extend(entry.input_otks.iter().copied());
+            }
+        }
+        if !ids.is_empty() || !otks.is_empty() {
+            for o in &self.scanned_outputs {
+                let id = output_id(&o.output);
+                let otk = o.output.key().compress().to_bytes();
+                if ids.contains(&id) || otks.contains(&otk) {
+                    ids.insert(id);
+                    otks.insert(otk);
+                    if let Some(sk) = self.spend_key.as_ref() {
+                        kis.insert(output_key_image(sk, &o.output));
+                    }
+                }
+            }
+        }
+        (ids, otks, kis)
+    }
+
+    /// Filter spendable outputs at `(tip, now_unix, now_inst)`, auto-pruning expired
+    /// or superseded staged reservations and excluding any UTXO currently reserved by
+    /// outpoint (`output_id`), one-time public key, or derived key image.
+    fn spendable_outputs_at(
+        &mut self,
+        tip: u64,
+        now_unix: u64,
+        now_inst: std::time::Instant,
+    ) -> Vec<WalletOutput> {
+        self.prune_staged_at(now_inst);
+        let (reserved_ids, reserved_otks, reserved_kis) = self.active_reserved_sets(now_inst);
+        self.scanned_outputs
+            .iter()
+            .filter(|o| {
+                let id = output_id(&o.output);
+                if self.spent.contains(&id)
+                    || self.frozen.contains(&id)
+                    || reserved_ids.contains(&id)
+                {
+                    return false;
+                }
+                if reserved_otks.contains(&o.output.key().compress().to_bytes()) {
+                    return false;
+                }
+                if !reserved_kis.is_empty() {
+                    if let Some(sk) = self.spend_key.as_ref() {
+                        if reserved_kis.contains(&output_key_image(sk, &o.output)) {
+                            return false;
+                        }
+                    }
+                }
+                let mature = tip >= o.height.saturating_add(10);
+                let timelock_ok = match o.output.additional_timelock() {
+                    monero_oxide::transaction::Timelock::None => true,
+                    monero_oxide::transaction::Timelock::Block(b) => (tip as usize) >= b,
+                    monero_oxide::transaction::Timelock::Time(t) => now_unix >= t,
+                };
+                mature && timelock_ok
+            })
+            .map(|o| o.output.clone())
+            .collect()
+    }
+
+    /// Commit a staged spend in memory: mark its inputs spent, clear any paired
+    /// `offline_staged` record, prune any superseded overlapping reservations, credit
+    /// optimistic pending change to `sent.account`, and append the finalized `SentTx`.
+    fn commit_pending_spend(
+        &mut self,
+        meta_key: &str,
+        tx_hash: String,
+        height: u64,
+        timestamp: u64,
+    ) {
+        self.offline_staged.remove(meta_key);
+        if let Some(StagedPendingSpend {
+            ids,
+            mut sent,
+            staged_at: _,
+        }) = self.pending_spends.remove(meta_key)
+        {
+            let id_set: HashSet<String> = ids.iter().cloned().collect();
+            let spent_sum: u64 = self
+                .scanned_outputs
+                .iter()
+                .filter(|o| id_set.contains(&output_id(&o.output)))
+                .map(|o| o.output.commitment().amount)
+                .sum();
+            let already_scanned = self
+                .scanned_outputs
+                .iter()
+                .any(|o| hex::encode(o.output.transaction()) == tx_hash);
+            let change = spent_sum
+                .saturating_sub(sent.amount)
+                .saturating_sub(sent.fee);
+
+            let own = own_address_strings(self);
+            let self_dest_total: u64 = sent
+                .destinations
+                .iter()
+                .filter(|(addr, _)| own.contains(addr))
+                .map(|(_, amt)| *amt)
+                .sum();
+            let credit = change.saturating_add(self_dest_total);
+
+            for id in ids {
+                self.spent.insert(id);
+            }
+            if credit > 0 && !already_scanned {
+                self.pending_change
+                    .insert(tx_hash.clone(), (sent.account, credit));
+            }
+            sent.tx_hash = tx_hash;
+            sent.height = height;
+            sent.timestamp = timestamp;
+            self.sent.push(sent);
+            self.prune_staged_at(std::time::Instant::now());
+        }
+    }
+
+    /// Mark explicit output ids spent in memory, optionally crediting self-swept
+    /// funds to `sent.account`, and append `sent`.
+    fn mark_outputs_spent(&mut self, ids: Vec<String>, sent: storage::SentTx, credit_self: bool) {
+        for id in ids {
+            self.spent.insert(id);
+        }
+        if credit_self && sent.amount > 0 {
+            let already_scanned = self
+                .scanned_outputs
+                .iter()
+                .any(|o| hex::encode(o.output.transaction()) == sent.tx_hash);
+            if !already_scanned {
+                self.pending_change
+                    .insert(sent.tx_hash.clone(), (sent.account, sent.amount));
+            }
+        }
+        self.sent.push(sent);
+        self.prune_staged_at(std::time::Instant::now());
+    }
+
+    /// `(total, unlocked)` atomic balances for `account_index` at `(tip, now)`.
+    fn balances_for_account_at(&self, account_index: u32, tip: u64, now: u64) -> (u64, u64) {
+        let mut total = 0u64;
+        let mut unlocked = 0u64;
+        for o in &self.scanned_outputs {
+            let acct = o
+                .output
+                .subaddress()
+                .map(|s| s.account() as u32)
+                .unwrap_or(0);
+            if acct != account_index {
+                continue;
+            }
+            let id = output_id(&o.output);
+            if self.spent.contains(&id) {
+                continue;
+            }
+            let amt = o.output.commitment().amount;
+            total = total.saturating_add(amt);
+            if self.frozen.contains(&id) {
+                continue;
+            }
+            let mature = tip >= o.height.saturating_add(10);
+            let timelock_ok = match o.output.additional_timelock() {
+                monero_oxide::transaction::Timelock::None => true,
+                monero_oxide::transaction::Timelock::Block(b) => (tip as usize) >= b,
+                monero_oxide::transaction::Timelock::Time(t) => now >= t,
+            };
+            if mature && timelock_ok {
+                unlocked = unlocked.saturating_add(amt);
+            }
+        }
+        let pending: u64 = self
+            .pending_change
+            .values()
+            .filter(|(acct, _)| *acct == account_index)
+            .map(|(_, amt)| *amt)
+            .sum();
+        (total.saturating_add(pending), unlocked)
+    }
+}
+
+/// Upgrade a Desktop-imported `OutputCache` (`android_chain == None`) for Android's
+/// checkpointed scanner WITHOUT blocking unlock (`CHECKPOINT_UPGRADE_RESCAN_REQUIRED`).
+/// Clears unverified desktop `outputs` and `spent`, resets `scan_height` to a safe restore
+/// floor (`min(vault_scan_height, earliest_output_or_sent_height)` or `0`), **preserves
+/// `sent` (`tx_key` payment proofs!) and `frozen`**, and initializes a fresh v2 `AndroidChain`.
+pub(crate) fn upgrade_desktop_cache_for_android(
+    cache: &mut storage::OutputCache,
+    vault_scan_height: u64,
+) -> bool {
+    if cache.android_chain.is_some() {
+        return false;
+    }
+    let mut floor = if vault_scan_height == u64::MAX {
+        0
+    } else {
+        vault_scan_height
+    };
+    if let Some(min_out) = cache.outputs.iter().map(|o| o.height).min() {
+        floor = floor.min(min_out);
+    }
+    if let Some(min_sent) = cache
+        .sent
+        .iter()
+        .filter(|s| s.height > 0)
+        .map(|s| s.height)
+        .min()
+    {
+        floor = floor.min(min_sent);
+    }
+    if cache.outputs.is_empty() && !cache.spent.is_empty() {
+        floor = 0;
+    }
+    cache.outputs.clear();
+    cache.spent.clear();
+    cache.scan_height = floor;
+    cache.spends_checked_height = Some(floor);
+    cache.android_chain = Some(storage::AndroidChain {
+        version: 2,
+        floor,
+        retained_from: Some(floor),
+        anchors: vec![],
+        spent_at: Default::default(),
+        spends_verified_to: Some(floor),
+    });
+    true
 }
 
 impl WalletState {
@@ -572,9 +930,24 @@ impl WalletState {
       if self.current_scanner_generation()!=generation||w.is_locked{return Err("Wallet locked/stale checkpoint preparation".into())}
       w.android_chain_verified=false;
       if w.android_chain.is_none(){
-        if !w.scanned_outputs.is_empty()||!w.spent.is_empty(){return Err("CHECKPOINT_UPGRADE_RESCAN_REQUIRED: nonempty legacy cache is unverified".into())}
-        w.android_chain=Some(storage::AndroidChain{version:2,floor:start,retained_from:Some(start),anchors:vec![],spent_at:Default::default(),spends_verified_to:Some(start)});
-        w.scan_height=start;
+        let floor = if !w.scanned_outputs.is_empty() || !w.spent.is_empty() {
+            let min_out = w.scanned_outputs.iter().map(|o| o.height).min();
+            min_out.map(|h| h.min(start)).unwrap_or(0)
+        } else {
+            start
+        };
+        w.scanned_outputs.clear();
+        w.spent.clear();
+        w.pending_spends.clear();
+        w.offline_staged.clear();
+        w.inflight_spends.clear();
+        w.pending_change.clear();
+        w.android_chain=Some(storage::AndroidChain{version:2,floor,retained_from:Some(floor),anchors:vec![],spent_at:Default::default(),spends_verified_to:Some(floor)});
+        w.scan_height=floor;
+        if let (Some(id), Some(pw)) = (w.active_identity.clone(), w.password.clone()) {
+            let snap = w.cache_snapshot();
+            let _ = storage::android_save_cache_for_network(&w.data_dir, &id, w.network, &snap, &pw);
+        }
       }
       let cursor=w.scan_height;
       let chain=w.android_chain.as_mut().unwrap();
@@ -604,14 +977,15 @@ impl WalletState {
       chain.spends_verified_to=chain.spends_verified_to.map(|h|h.min(from));
       cache.outputs.retain(|o|o.height<from);
       cache.spent=chain.spent_at.keys().cloned().collect();
-      cache.sent.retain(|s|s.height<from);
+      // Preserve irrecoverable outgoing `tx_key` payment proofs across rollbacks/rescans!
+      cache.sent.retain(|s|s.height<from || !s.tx_key.is_empty());
       cache.scan_height=from;
       crate::android_chain::validate_retained(from,chain.floor,chain.retained_from.ok_or("Missing retained floor")?,&chain.anchors)?;
       storage::android_save_cache_for_network(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,w.password.as_deref().ok_or("Locked")?)?;
       // Disk first, under exclusive lock: no saver can commit an older snapshot.
       w.scanned_outputs.retain(|o|o.height<from);w.spent=cache.spent.into_iter().collect();w.sent=cache.sent;
       w.android_chain=cache.android_chain;w.scan_height=from;w.android_chain_verified=true;
-      w.pending_spends.clear();w.pending_change.clear();w.offline_staged.clear();
+      w.pending_spends.clear();w.pending_change.clear();w.offline_staged.clear();w.inflight_spends.clear();
       if from<old{self.scanner_generation.fetch_add(1,Ordering::SeqCst);}
       Ok(self.current_scanner_generation())
     }
@@ -625,21 +999,24 @@ impl WalletState {
       if let Some((_,last))=chain.anchors.last(){if last!=&previous{return Err("CHAIN_CHANGED: previous hash mismatch".into())}}
       let mut ids:HashSet<String>=w.scanned_outputs.iter().map(|o|output_id(&o.output)).collect();
       let fresh:Vec<_>=outputs.into_iter().filter(|o|ids.insert(output_id(o))).collect();
-      let mut newly_spent=Vec::new();let mut outgoing:HashMap<String,(u64,u64,u64)>=HashMap::new();
+      let mut newly_spent=Vec::new();let mut outgoing:HashMap<String,(u64,u64,u64,Option<u32>)>=HashMap::new();
       chain.spends_verified_to=crate::android_chain::advance_spend_verification(chain.spends_verified_to,height,height+1,w.spend_key.is_some());
       if let Some(sk)=w.spend_key.as_ref(){
        for (o,_) in w.scanned_outputs.iter().map(|o|(&o.output,o.height)).chain(fresh.iter().map(|o|(o,height))){
         if let Some((txid,h,t))=inputs.get(&output_key_image(sk,o)){
          let id=output_id(o);chain.spent_at.insert(id.clone(),*h);newly_spent.push(id);
-         let e=outgoing.entry(hex::encode(txid)).or_insert((0,*h,*t));e.0=e.0.saturating_add(o.commitment().amount);
+         let acct=o.subaddress().map(|s|s.account()).unwrap_or(0);
+         let e=outgoing.entry(hex::encode(txid)).or_insert((0,*h,*t,Some(acct)));
+         e.0=e.0.saturating_add(o.commitment().amount);
+         if e.3!=Some(acct){e.3=None;}
         }
        }
       }
       for o in &fresh{cache.outputs.push(storage::CachedOutput{data:o.serialize(),amount:o.commitment().amount,tx_hash:hex::encode(o.transaction()),tx_index:o.index_in_transaction(),subaddress:o.subaddress().map(|s|s.address()),height,timestamp});}
-      for (txid,(gross,h,t)) in outgoing{
+      for (txid,(gross,h,t,acct_opt)) in outgoing{
        if !cache.sent.iter().any(|s|s.tx_hash==txid){
         let change:u64=cache.outputs.iter().filter(|o|o.tx_hash==txid).map(|o|o.amount).sum();
-        cache.sent.push(storage::SentTx{tx_hash:txid,amount:gross.saturating_sub(change),fee:0,destinations:vec![],height:h,timestamp:t,tx_key:String::new(),account:0});
+        cache.sent.push(storage::SentTx{tx_hash:txid,amount:gross.saturating_sub(change),fee:0,destinations:vec![],height:h,timestamp:t,tx_key:String::new(),account:acct_opt.unwrap_or(0)});
        }
       }
       cache.spent=chain.spent_at.keys().cloned().collect();
@@ -663,6 +1040,7 @@ impl WalletState {
 
         Ok(Self {
             app,
+            next_reservation_id: AtomicU64::new(1),
             scanner_generation: AtomicU64::new(0),
             scan_fenced: AtomicBool::new(false),
             vigil_hot: AtomicBool::new(false),
@@ -676,7 +1054,7 @@ impl WalletState {
     pub fn new_android_debug_test(app: AppHandle, data_dir: PathBuf) -> Self {
         let mut inner=WalletInner::empty(data_dir.clone());
         inner.network=if cfg!(any(android_mainnet_readonly,android_offline_regtest)){Network::Mainnet}else{Network::Stagenet};
-        Self {app,scanner_generation:AtomicU64::new(0),scan_fenced:AtomicBool::new(false),vigil_hot:AtomicBool::new(false),
+        Self {app,next_reservation_id:AtomicU64::new(1),scanner_generation:AtomicU64::new(0),scan_fenced:AtomicBool::new(false),vigil_hot:AtomicBool::new(false),
             transfer_grants:tokio::sync::Mutex::new(super::transfer_ledger::GrantLedger::load(data_dir.join("transfer_grants.json"))),
             inner:Arc::new(RwLock::new(inner))}
     }
@@ -750,7 +1128,19 @@ impl WalletState {
         // Load and decrypt wallet file
         let wallet_data = storage::load_wallet(&inner.data_dir, identity_id, password)?;
         #[cfg(target_os = "android")]
-        let android_cache = storage::android_load_cache_for_network(&inner.data_dir, identity_id, inner.network, password)?;
+        let mut android_cache = storage::android_load_cache_for_network(&inner.data_dir, identity_id, inner.network, password)?;
+        #[cfg(target_os = "android")]
+        if let Some(cache) = android_cache.as_mut() {
+            if upgrade_desktop_cache_for_android(cache, wallet_data.scan_height) {
+                storage::android_save_cache_for_network(
+                    &inner.data_dir,
+                    identity_id,
+                    inner.network,
+                    cache,
+                    password,
+                )?;
+            }
+        }
         #[cfg(target_os="android")]
         if let Some(cache)=android_cache.as_ref(){
          if let Some(chain)=&cache.android_chain{
@@ -910,11 +1300,17 @@ impl WalletState {
         inner.sent.clear();
         inner.pending_spends.clear();
         inner.offline_staged.clear();
+        inner.inflight_spends.clear();
         inner.pending_change.clear();
 
         // Load cached outputs (network-scoped so mainnet & stagenet never collide)
         #[cfg(not(target_os = "android"))]
-        let cache = storage::load_output_cache_for_network(&inner.data_dir, identity_id, inner.network);
+        let cache = storage::load_output_cache_for_network_with_password(
+            &inner.data_dir,
+            identity_id,
+            inner.network,
+            Some(password),
+        );
         #[cfg(target_os = "android")]
         let cache_present = android_cache.is_some();
         #[cfg(target_os = "android")]
@@ -1208,6 +1604,53 @@ impl WalletState {
         log::info!("Wallet soft-locked — spend key zeroed; view-only background sync continues");
     }
 
+    /// Emergency duress zeroization: immediately fences any running scanner, clears
+    /// `vigil_hot` and all `transfer_grants`, and unconditionally zeroes/drops ALL
+    /// resident spend & view keys, passwords, mnemonics, outputs, and history in RAM
+    /// WITHOUT flushing caches or vault metadata back to disk.
+    pub async fn duress_zeroize(&self) {
+        use zeroize::Zeroize;
+        self.vigil_hot.store(false, Ordering::SeqCst);
+        self.scanner_generation.fetch_add(1, Ordering::SeqCst);
+        self.scan_fenced.store(true, Ordering::SeqCst);
+        {
+            let mut grants = self.transfer_grants.lock().await;
+            grants.wipe_all();
+        }
+        let mut inner = self.inner.write().await;
+        inner.is_locked = true;
+        inner.view_only = false;
+        inner.spend_key = None;
+        inner.view_key = None;
+        inner.view_pair = None;
+        inner.scanner = None;
+        if let Some(mut pw) = inner.password.take() {
+            pw.zeroize();
+        }
+        if let Some(mut mn) = inner.mnemonic.take() {
+            mn.zeroize();
+        }
+        inner.active_identity = None;
+        inner.scan_height = 0;
+        inner.spends_checked = None;
+        inner.scanned_outputs.clear();
+        inner.spent.clear();
+        inner.frozen.clear();
+        inner.sent.clear();
+        inner.accounts.clear();
+        inner.subaddress_next.clear();
+        inner.subaddress_labels.clear();
+        inner.pending_spends.clear();
+        inner.pending_change.clear();
+        inner.offline_staged.clear();
+        inner.inflight_spends.clear();
+        #[cfg(target_os = "android")]
+        {
+            inner.android_chain = None;
+            inner.android_chain_verified = false;
+        }
+    }
+
     pub async fn get_accounts(&self) -> Vec<MoneroAccount> {
         self.inner.read().await.accounts.clone()
     }
@@ -1371,34 +1814,102 @@ impl WalletState {
         self.inner.read().await.daemon_url.clone()
     }
 
-    /// Outputs available to spend: unspent and not frozen. (Locked-by-timelock
-    /// outputs are left in; tx construction will reject any that aren't mature.)
     /// Outputs that can be used as transaction inputs RIGHT NOW: unspent, unfrozen,
-    /// AND unlocked (past the 10-block coinbase/standard lock + any explicit
-    /// timelock). `tip` is the current chain height. Excluding immature outputs is
-    /// essential — spending one (e.g. freshly-returned change) yields a tx the
-    /// daemon rejects.
+    /// NOT currently reserved in active non-expired `pending_spends` / `offline_staged`
+    /// / `inflight_spends` (10-minute TTL), AND unlocked (past the 10-block
+    /// coinbase/standard lock + any explicit timelock). `tip` is the current chain
+    /// height. Auto-prunes expired or superseded staged entries when present.
     pub async fn get_spendable_outputs(&self, tip: u64) -> Vec<WalletOutput> {
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
+        let now_inst = std::time::Instant::now();
+        if self.inner.read().await.has_stale_staged(now_inst) {
+            return self
+                .inner
+                .write()
+                .await
+                .spendable_outputs_at(tip, now_unix, now_inst);
+        }
         let inner = self.inner.read().await;
+        let (reserved_ids, reserved_otks, reserved_kis) = inner.active_reserved_sets(now_inst);
         inner
             .scanned_outputs
             .iter()
             .filter(|o| {
                 let id = output_id(&o.output);
-                if inner.spent.contains(&id) || inner.frozen.contains(&id) {
+                if inner.spent.contains(&id)
+                    || inner.frozen.contains(&id)
+                    || reserved_ids.contains(&id)
+                {
                     return false;
+                }
+                if reserved_otks.contains(&o.output.key().compress().to_bytes()) {
+                    return false;
+                }
+                if !reserved_kis.is_empty() {
+                    if let Some(sk) = inner.spend_key.as_ref() {
+                        if reserved_kis.contains(&output_key_image(sk, &o.output)) {
+                            return false;
+                        }
+                    }
                 }
                 let mature = tip >= o.height.saturating_add(10);
                 let timelock_ok = match o.output.additional_timelock() {
                     monero_oxide::transaction::Timelock::None => true,
                     monero_oxide::transaction::Timelock::Block(b) => (tip as usize) >= b,
-                    monero_oxide::transaction::Timelock::Time(t) => now >= t,
+                    monero_oxide::transaction::Timelock::Time(t) => now_unix >= t,
                 };
                 mature && timelock_ok
             })
             .map(|o| o.output.clone())
             .collect()
+    }
+
+    /// Atomically reserve `ids` before an async `prepare_with_failover` call so two
+    /// concurrent prepares cannot select overlapping inputs while decoy selection is in
+    /// flight. Returns `Some(reservation_id)` if all `ids` were still unspent,
+    /// unfrozen, and unreserved, or `None` if a concurrent prepare claimed one first.
+    pub async fn try_reserve_inflight_outputs(&self, ids: &[String]) -> Option<u64> {
+        let now_inst = std::time::Instant::now();
+        let mut inner = self.inner.write().await;
+        inner.prune_staged_at(now_inst);
+        let (reserved_ids, _, _) = inner.active_reserved_sets(now_inst);
+        if ids
+            .iter()
+            .any(|id| inner.spent.contains(id) || inner.frozen.contains(id) || reserved_ids.contains(id))
+        {
+            return None;
+        }
+        let res_id = self.next_reservation_id.fetch_add(1, Ordering::SeqCst);
+        inner.inflight_spends.insert(res_id, (ids.to_vec(), now_inst));
+        Some(res_id)
+    }
+
+    /// Release an in-flight UTXO reservation when `prepare_with_failover` fails.
+    pub async fn release_inflight_outputs(&self, reservation_id: u64) {
+        self.inner.write().await.inflight_spends.remove(&reservation_id);
+    }
+
+    /// Atomically promote an in-flight UTXO reservation into `pending_spends` under a
+    /// single write lock so there is zero unreserved gap between prepare and stage.
+    pub async fn promote_inflight_to_pending_spend(
+        &self,
+        reservation_id: u64,
+        meta_key: String,
+        ids: Vec<String>,
+        sent: storage::SentTx,
+    ) {
+        let now_inst = std::time::Instant::now();
+        let mut inner = self.inner.write().await;
+        inner.inflight_spends.remove(&reservation_id);
+        inner.prune_staged_at(now_inst);
+        inner.pending_spends.insert(
+            meta_key,
+            StagedPendingSpend {
+                ids,
+                sent,
+                staged_at: now_inst,
+            },
+        );
     }
 
     /// All owned outputs with their height and spent/frozen flags — for the
@@ -1442,41 +1953,56 @@ impl WalletState {
 
     /// Stage the spend a prepared tx will perform, keyed by a hash of its tx
     /// metadata. `sent` carries amount/fee/destinations; tx_hash/height/timestamp
-    /// are filled at commit. Applied to the spent set only once broadcast succeeds.
+    /// are filled at commit. Applied to the spent set only once broadcast succeeds;
+    /// auto-expires after `PENDING_SPEND_TTL` (10 min).
     pub async fn stage_pending_spend(
         &self,
         meta_key: String,
         ids: Vec<String>,
         sent: storage::SentTx,
     ) {
-        self.inner
-            .write()
-            .await
-            .pending_spends
-            .insert(meta_key, (ids, sent));
+        let now_inst = std::time::Instant::now();
+        let mut inner = self.inner.write().await;
+        inner.prune_staged_at(now_inst);
+        inner.pending_spends.insert(
+            meta_key,
+            StagedPendingSpend {
+                ids,
+                sent,
+                staged_at: now_inst,
+            },
+        );
     }
 
     /// Drop a staged spend WITHOUT committing — e.g. the user cancelled at the native
-    /// confirmation. Its inputs (never broadcast) return to the spendable balance
-    /// immediately instead of reading as spent until the next lock/rescan.
+    /// confirmation, or broadcast failed permanently. Its inputs (never broadcast)
+    /// return to the spendable balance immediately. Also clears any paired offline record.
     pub async fn discard_pending_spend(&self, meta_key: &str) {
-        self.inner.write().await.pending_spends.remove(meta_key);
+        let mut inner = self.inner.write().await;
+        inner.pending_spends.remove(meta_key);
+        inner.offline_staged.remove(meta_key);
     }
 
     /// Read-only peek at a staged spend's BACKEND-authoritative (destinations, amount, fee),
     /// keyed by the tx-metadata hash. Used to build the native spend-confirm dialog from the
     /// record `prepare_transfer` staged — NEVER from renderer-supplied text — so a hostile
     /// renderer can't display address A while the prepared tx (tx_metadata) actually pays B.
-    /// Amounts are atomic units.
+    /// Amounts are atomic units. Expired entries (> `PENDING_SPEND_TTL`) return `None`.
     pub async fn peek_pending_spend(
         &self,
         meta_key: &str,
     ) -> Option<(Vec<(String, u64)>, u64, u64)> {
+        let now_inst = std::time::Instant::now();
         let inner = self.inner.read().await;
-        inner
-            .pending_spends
-            .get(meta_key)
-            .map(|(_ids, sent)| (sent.destinations.clone(), sent.amount, sent.fee))
+        inner.pending_spends.get(meta_key).and_then(|entry| {
+            (now_inst.saturating_duration_since(entry.staged_at) < PENDING_SPEND_TTL).then(|| {
+                (
+                    entry.sent.destinations.clone(),
+                    entry.sent.amount,
+                    entry.sent.fee,
+                )
+            })
+        })
     }
 
     /// Commit a staged spend after a successful broadcast: mark its inputs spent,
@@ -1485,52 +2011,7 @@ impl WalletState {
     pub async fn commit_spend(&self, meta_key: &str, tx_hash: String, height: u64, timestamp: u64) {
         {
             let mut inner = self.inner.write().await;
-            if let Some((ids, mut sent)) = inner.pending_spends.remove(meta_key) {
-                // Derive the change = (sum of spent inputs) − sent − fee, BEFORE
-                // marking the inputs spent (they're still resident). Credit it
-                // optimistically as locked balance so the total doesn't visibly dip
-                // by the full input until the change output is mined + scanned.
-                let id_set: HashSet<String> = ids.iter().cloned().collect();
-                let spent_sum: u64 = inner
-                    .scanned_outputs
-                    .iter()
-                    .filter(|o| id_set.contains(&output_id(&o.output)))
-                    .map(|o| o.output.commitment().amount)
-                    .sum();
-                // Guard against the (rare) race where the change output is already
-                // scanned — don't double-credit; add_outputs would have pruned it.
-                let already_scanned = inner
-                    .scanned_outputs
-                    .iter()
-                    .any(|o| hex::encode(o.output.transaction()) == tx_hash);
-                let change = spent_sum
-                    .saturating_sub(sent.amount)
-                    .saturating_sub(sent.fee);
-
-                // Destinations that are OUR OWN addresses (splinter shatters the
-                // balance into fragments on our own subaddresses; also a send-to-self)
-                // return to us too — credit them optimistically, not just the change,
-                // so the balance doesn't read ~0 between broadcast and the next scan.
-                let own = own_address_strings(&inner);
-                let self_dest_total: u64 = sent
-                    .destinations
-                    .iter()
-                    .filter(|(addr, _)| own.contains(addr))
-                    .map(|(_, amt)| *amt)
-                    .sum();
-                let credit = change.saturating_add(self_dest_total);
-
-                for id in ids {
-                    inner.spent.insert(id);
-                }
-                if credit > 0 && !already_scanned {
-                    inner.pending_change.insert(tx_hash.clone(), credit);
-                }
-                sent.tx_hash = tx_hash;
-                sent.height = height;
-                sent.timestamp = timestamp;
-                inner.sent.push(sent);
-            }
+            inner.commit_pending_spend(meta_key, tx_hash, height, timestamp);
         }
         self.save_output_cache().await;
     }
@@ -1544,16 +2025,28 @@ impl WalletState {
         meta_key: &str,
         meta: offline::StagedTransferMeta,
     ) {
-        self.inner
-            .write()
-            .await
-            .offline_staged
-            .insert(meta_key.to_string(), meta);
+        let now_inst = std::time::Instant::now();
+        let input_otks = extract_signable_input_otks(&meta.unsigned_tx_hex);
+        let mut inner = self.inner.write().await;
+        inner.prune_staged_at(now_inst);
+        inner.offline_staged.insert(
+            meta_key.to_string(),
+            StagedOfflineEntry {
+                meta,
+                input_otks,
+                staged_at: now_inst,
+            },
+        );
     }
 
-    /// Read-only peek at the staged offline-flow shape.
+    /// Read-only peek at the staged offline-flow shape (returns `None` once expired).
     pub async fn peek_offline_meta(&self, meta_key: &str) -> Option<offline::StagedTransferMeta> {
-        self.inner.read().await.offline_staged.get(meta_key).cloned()
+        let now_inst = std::time::Instant::now();
+        let inner = self.inner.read().await;
+        inner.offline_staged.get(meta_key).and_then(|entry| {
+            (now_inst.saturating_duration_since(entry.staged_at) < PENDING_SPEND_TTL)
+                .then(|| entry.meta.clone())
+        })
     }
 
     /// Drop the offline-flow shape when its staged spend is discarded/committed.
@@ -1571,23 +2064,7 @@ impl WalletState {
     pub async fn mark_spent(&self, ids: Vec<String>, sent: storage::SentTx, credit_self: bool) {
         {
             let mut inner = self.inner.write().await;
-            for id in ids {
-                inner.spent.insert(id);
-            }
-            if credit_self && sent.amount > 0 {
-                // Guard the (rare) race where the swept output is already scanned —
-                // don't double-credit; add_outputs would have pruned it.
-                let already_scanned = inner
-                    .scanned_outputs
-                    .iter()
-                    .any(|o| hex::encode(o.output.transaction()) == sent.tx_hash);
-                if !already_scanned {
-                    inner
-                        .pending_change
-                        .insert(sent.tx_hash.clone(), sent.amount);
-                }
-            }
-            inner.sent.push(sent);
+            inner.mark_outputs_spent(ids, sent, credit_self);
         }
         self.save_output_cache().await;
     }
@@ -1706,13 +2183,20 @@ impl WalletState {
         // (it only learns spent/unspent, not the txid). So a spend made in ANOTHER
         // client would drop the balance but never show as DISPATCHED. Recording here
         // regardless (deduped by txid via `existing`) closes that gap.
-        let mut by_tx: HashMap<[u8; 32], (u64, Vec<String>, u64, u64)> = HashMap::new();
+        let mut by_tx: HashMap<[u8; 32], (u64, Vec<String>, u64, u64, Option<u32>)> =
+            HashMap::new();
         for o in &inner.scanned_outputs {
             let id = output_id(&o.output);
             if let Some((txid, height, block_ts)) = ki_to_tx.get(&output_key_image(&sk, &o.output)) {
-                let e = by_tx.entry(*txid).or_insert((0, Vec::new(), *height, *block_ts));
+                let acct = o.output.subaddress().map(|s| s.account()).unwrap_or(0);
+                let e = by_tx
+                    .entry(*txid)
+                    .or_insert((0, Vec::new(), *height, *block_ts, Some(acct)));
                 e.0 = e.0.saturating_add(o.output.commitment().amount);
                 e.1.push(id);
+                if e.4 != Some(acct) {
+                    e.4 = None;
+                }
             }
         }
         if by_tx.is_empty() {
@@ -1729,7 +2213,7 @@ impl WalletState {
         let existing: HashSet<String> = inner.sent.iter().map(|s| s.tx_hash.clone()).collect();
         let mut to_mark: Vec<String> = Vec::new();
         let mut to_record: Vec<storage::SentTx> = Vec::new();
-        for (txid, (gross, ids, height, block_ts)) in by_tx {
+        for (txid, (gross, ids, height, block_ts, acct_opt)) in by_tx {
             let txid_hex = hex::encode(txid);
             let change = received_by_tx.get(&txid_hex).copied().unwrap_or(0);
             let net = gross.saturating_sub(change);
@@ -1746,7 +2230,7 @@ impl WalletState {
                     height,
                     timestamp,
                     tx_key: String::new(),
-                    account: 0, // reconciled from chain — source account unknown, default 0
+                    account: acct_opt.unwrap_or(0),
                 });
             }
         }
@@ -1874,6 +2358,7 @@ impl WalletState {
         inner.pending_spends.clear();
         inner.pending_change.clear();
         inner.offline_staged.clear();
+        inner.inflight_spends.clear();
         inner.scan_height = 0;
         inner.sync_status.status = "LOCKED".to_string();
         Some((prev, next))
@@ -1997,6 +2482,7 @@ impl WalletState {
         inner.spent.clear();
         inner.pending_spends.clear();
         inner.offline_staged.clear();
+        inner.inflight_spends.clear();
         inner.pending_change.clear();
         inner.sync_status.status = "SYNCING".to_string();
         inner.sync_status.height = from_height;
@@ -2313,53 +2799,19 @@ impl WalletState {
         }
         // Add optimistically-credited change (from sends whose change output isn't
         // scanned yet). It's locked, so it counts toward TOTAL but not unlocked.
-        let pending: u64 = inner.pending_change.values().sum();
+        let pending: u64 = inner.pending_change.values().map(|(_, amt)| *amt).sum();
         (total.saturating_add(pending), unlocked)
     }
 
     /// (total, unlocked) atomic balances for a SINGLE account — same rules as `balances`,
     /// restricted to outputs whose subaddress major index is `account_index` (outputs
     /// with no subaddress attribute to account 0). Optimistic pending change is credited
-    /// to account 0, where sends / churn / splinter operate. The sum over all accounts
-    /// equals the wallet-wide `balances`, so no funds are lost or double-counted.
+    /// to the spending account (`sent.account`). The sum over all accounts equals the
+    /// wallet-wide `balances`, so no funds are lost or double-counted.
     pub async fn balances_for_account(&self, account_index: u32, tip: u64) -> (u64, u64) {
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let inner = self.inner.read().await;
-        let mut total = 0u64;
-        let mut unlocked = 0u64;
-        for o in &inner.scanned_outputs {
-            let acct = o
-                .output
-                .subaddress()
-                .map(|s| s.account() as u32)
-                .unwrap_or(0);
-            if acct != account_index {
-                continue;
-            }
-            let id = output_id(&o.output);
-            if inner.spent.contains(&id) {
-                continue;
-            }
-            let amt = o.output.commitment().amount;
-            total = total.saturating_add(amt);
-            if inner.frozen.contains(&id) {
-                continue;
-            }
-            let mature = tip >= o.height.saturating_add(10);
-            let timelock_ok = match o.output.additional_timelock() {
-                monero_oxide::transaction::Timelock::None => true,
-                monero_oxide::transaction::Timelock::Block(b) => (tip as usize) >= b,
-                monero_oxide::transaction::Timelock::Time(t) => now >= t,
-            };
-            if mature && timelock_ok {
-                unlocked = unlocked.saturating_add(amt);
-            }
-        }
-        if account_index == 0 {
-            let pending: u64 = inner.pending_change.values().sum();
-            total = total.saturating_add(pending);
-        }
-        (total, unlocked)
+        inner.balances_for_account_at(account_index, tip, now)
     }
 
     /// Format piconero to XMR string.
@@ -2675,5 +3127,259 @@ mod spend_marker_tests {
         let c = storage::OutputCache { scan_height: 9, spends_checked_height: Some(H), ..Default::default() };
         let back: storage::OutputCache = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(back.spends_checked_height, Some(H));
+    }
+
+    #[test]
+    fn commit_and_sweep_record_sent_account_and_scope_pending_change() {
+        use monero_oxide::ed25519::Commitment;
+
+        fn make_owned(tx_byte: u8, amount: u64, subaddress: Option<(u32, u32)>) -> OwnedOutput {
+            let key = Point::from(
+                &curve25519_dalek::Scalar::from(u64::from(tx_byte) + 10) * ED25519_BASEPOINT_POINT,
+            );
+            let offset = Scalar::from(curve25519_dalek::Scalar::from(1u64));
+            let commitment = Commitment::new(offset, amount);
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&[tx_byte; 32]);
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&100u64.to_le_bytes());
+            buf.extend_from_slice(&key.compress().to_bytes());
+            offset.write(&mut buf).unwrap();
+            commitment.write(&mut buf).unwrap();
+            buf.push(0); // Timelock::None
+            match subaddress {
+                Some((acct, minor)) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&acct.to_le_bytes());
+                    buf.extend_from_slice(&minor.to_le_bytes());
+                }
+                None => buf.push(0),
+            }
+            buf.push(0);
+            buf.push(0);
+            let output = WalletOutput::read(&mut buf.as_slice()).unwrap();
+            OwnedOutput {
+                output,
+                height: 100,
+                timestamp: 1_700_000_000,
+            }
+        }
+
+        let mut w = WalletInner::empty(PathBuf::from("."));
+        let out_acct0 = make_owned(1, 5_000_000_000_000, None);
+        let out_acct2 = make_owned(2, 3_000_000_000_000, Some((2, 1)));
+        let out_acct2_sweep = make_owned(3, 1_000_000_000_000, Some((2, 2)));
+        let id2 = output_id(&out_acct2.output);
+        let id2_sweep = output_id(&out_acct2_sweep.output);
+        w.scanned_outputs = vec![out_acct0, out_acct2, out_acct2_sweep];
+
+        // Stage and commit a transfer from account 2 (input 3 XMR, send 1 XMR, fee 0.01 XMR -> 1.99 XMR change).
+        w.pending_spends.insert(
+            "meta-acct2".to_string(),
+            StagedPendingSpend {
+                ids: vec![id2.clone()],
+                sent: storage::SentTx {
+                    tx_hash: String::new(),
+                    amount: 1_000_000_000_000,
+                    fee: 10_000_000_000,
+                    destinations: vec![("4Dest".to_string(), 1_000_000_000_000)],
+                    height: 0,
+                    timestamp: 0,
+                    tx_key: "txkey2".to_string(),
+                    account: 2,
+                },
+                staged_at: std::time::Instant::now(),
+            },
+        );
+        w.commit_pending_spend("meta-acct2", "deadbeef".to_string(), 250, 1_700_001_000);
+
+        assert_eq!(w.sent.len(), 1);
+        assert_eq!(w.sent[0].account, 2);
+        assert_eq!(w.sent[0].tx_hash, "deadbeef");
+        assert!(w.spent.contains(&id2));
+
+        // Account 0 balance must NOT receive account 2's optimistic pending change.
+        assert_eq!(w.balances_for_account_at(0, 250, 1_700_001_000), (5_000_000_000_000, 5_000_000_000_000));
+        // Account 2 has 1 XMR unlocked remaining + 1.99 XMR optimistic pending change = 2.99 XMR total.
+        assert_eq!(w.balances_for_account_at(2, 250, 1_700_001_000), (2_990_000_000_000, 1_000_000_000_000));
+
+        // Record a sweep on account 2.
+        w.mark_outputs_spent(
+            vec![id2_sweep.clone()],
+            storage::SentTx {
+                tx_hash: "cafebabe".to_string(),
+                amount: 990_000_000_000,
+                fee: 10_000_000_000,
+                destinations: vec![("4SweepDest".to_string(), 990_000_000_000)],
+                height: 251,
+                timestamp: 1_700_001_120,
+                tx_key: "sweepkey2".to_string(),
+                account: 2,
+            },
+            false,
+        );
+        assert_eq!(w.sent.len(), 2);
+        assert_eq!(w.sent[1].account, 2);
+        assert!(w.spent.contains(&id2_sweep));
+    }
+
+    #[test]
+    fn desktop_to_android_cache_upgrade_clears_unverified_outputs_and_preserves_tx_keys_and_frozen() {
+        let mut desktop_cache = storage::OutputCache {
+            android_chain: None,
+            scan_height: 3_780_000,
+            outputs: vec![storage::CachedOutput {
+                data: vec![1, 2, 3],
+                amount: 1_000_000_000_000,
+                tx_hash: "in_tx_1".into(),
+                tx_index: 0,
+                subaddress: Some(1),
+                height: 3_720_500,
+                timestamp: 1_750_000_000,
+            }],
+            spent: vec!["in_tx_1:0".into()],
+            frozen: vec!["frozen_utxo:2".into()],
+            sent: vec![storage::SentTx {
+                tx_hash: "out_tx_1".into(),
+                amount: 500_000_000_000,
+                fee: 10_000_000,
+                destinations: vec![("44Dest".into(), 500_000_000_000)],
+                height: 3_730_000,
+                timestamp: 1_750_010_000,
+                tx_key: "preserved_payment_proof_tx_key".into(),
+                account: 0,
+            }],
+            spends_checked_height: Some(3_780_000),
+        };
+
+        // Even when desktop lock() had advanced vault_scan_height to 3_780_000, upgrade
+        // rewinds scan_height to the earliest output height (3_720_500) so rescan recovers all funds!
+        assert!(upgrade_desktop_cache_for_android(&mut desktop_cache, 3_780_000));
+        assert!(desktop_cache.outputs.is_empty());
+        assert!(desktop_cache.spent.is_empty());
+        assert_eq!(desktop_cache.scan_height, 3_720_500);
+        assert_eq!(desktop_cache.frozen, vec!["frozen_utxo:2".to_string()]);
+        assert_eq!(desktop_cache.sent.len(), 1);
+        assert_eq!(
+            desktop_cache.sent[0].tx_key,
+            "preserved_payment_proof_tx_key"
+        );
+        let chain = desktop_cache.android_chain.as_ref().expect("android_chain initialized");
+        assert_eq!(chain.version, 2);
+        assert_eq!(chain.floor, 3_720_500);
+        assert!(crate::android_chain::validate_retained(
+            desktop_cache.scan_height,
+            chain.floor,
+            chain.retained_from.unwrap(),
+            &chain.anchors
+        )
+        .is_ok());
+
+        // Idempotent once android_chain is present.
+        assert!(!upgrade_desktop_cache_for_android(&mut desktop_cache, 3_780_000));
+    }
+
+    #[test]
+    fn concurrent_prepares_select_distinct_utxos_and_expired_staged_entries_unlock_after_ttl() {
+        use monero_oxide::ed25519::Commitment;
+        use std::time::{Duration, Instant};
+
+        fn make_owned(tx_byte: u8, amount: u64) -> OwnedOutput {
+            let key = Point::from(
+                &curve25519_dalek::Scalar::from(u64::from(tx_byte) + 10) * ED25519_BASEPOINT_POINT,
+            );
+            let offset = Scalar::from(curve25519_dalek::Scalar::from(1u64));
+            let commitment = Commitment::new(offset, amount);
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&[tx_byte; 32]);
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&100u64.to_le_bytes());
+            buf.extend_from_slice(&key.compress().to_bytes());
+            offset.write(&mut buf).unwrap();
+            commitment.write(&mut buf).unwrap();
+            buf.push(0); // Timelock::None
+            buf.push(0); // primary address
+            buf.push(0);
+            buf.push(0);
+            let output = WalletOutput::read(&mut buf.as_slice()).unwrap();
+            OwnedOutput {
+                output,
+                height: 100,
+                timestamp: 1_700_000_000,
+            }
+        }
+
+        let mut w = WalletInner::empty(PathBuf::from("."));
+        w.spend_key = Some(Zeroizing::new(Scalar::from(curve25519_dalek::Scalar::from(9u64))));
+        let utxo_a = make_owned(11, 2_000_000_000_000);
+        let utxo_b = make_owned(22, 1_500_000_000_000);
+        let id_a = output_id(&utxo_a.output);
+        let id_b = output_id(&utxo_b.output);
+        let otk_b = utxo_b.output.key().compress().to_bytes();
+        w.scanned_outputs = vec![utxo_a, utxo_b];
+
+        let t0 = Instant::now();
+        let tip = 200;
+        let now_unix = 1_700_010_000;
+
+        // First prepare sees both UTXOs, picks the largest (utxo_a), and stages it.
+        let pool_1 = w.spendable_outputs_at(tip, now_unix, t0);
+        assert_eq!(pool_1.len(), 2);
+        let picked_1 = output_id(&pool_1[0]);
+        assert_eq!(picked_1, id_a);
+        w.pending_spends.insert(
+            "tx-meta-1".to_string(),
+            StagedPendingSpend {
+                ids: vec![picked_1.clone()],
+                sent: storage::SentTx::default(),
+                staged_at: t0,
+            },
+        );
+
+        // Second concurrent prepare (before tx-meta-1 broadcasts) MUST NOT re-select utxo_a!
+        let t1 = t0 + Duration::from_secs(30);
+        let pool_2 = w.spendable_outputs_at(tip, now_unix, t1);
+        assert_eq!(pool_2.len(), 1);
+        let picked_2 = output_id(&pool_2[0]);
+        assert_eq!(picked_2, id_b);
+        assert_ne!(picked_1, picked_2);
+
+        // Stage utxo_b via `offline_staged` (one-time key reservation): neither UTXO is spendable now.
+        w.offline_staged.insert(
+            "offline-meta-2".to_string(),
+            StagedOfflineEntry {
+                meta: offline::StagedTransferMeta {
+                    account: 0,
+                    payment_count: 1,
+                    input_count: 1,
+                    has_change: false,
+                    unsigned_tx_hex: String::new(),
+                    amount: "1000".into(),
+                    fee: "10".into(),
+                },
+                input_otks: vec![otk_b],
+                staged_at: t1,
+            },
+        );
+        assert!(w.spendable_outputs_at(tip, now_unix, t1).is_empty());
+
+        // Just before 10-minute TTL for tx-meta-1 (t0 + 599s): utxo_a is still reserved.
+        let before_ttl = t0 + Duration::from_secs(599);
+        assert!(w.spendable_outputs_at(tip, now_unix, before_ttl).is_empty());
+
+        // At t0 + 600s (`PENDING_SPEND_TTL`): abandoned tx-meta-1 auto-prunes and utxo_a is spendable again,
+        // while offline-meta-2 (staged at t0 + 30s) remains reserved until t0 + 630s!
+        let at_ttl_1 = t0 + PENDING_SPEND_TTL;
+        let pool_after_1 = w.spendable_outputs_at(tip, now_unix, at_ttl_1);
+        assert_eq!(pool_after_1.len(), 1);
+        assert_eq!(output_id(&pool_after_1[0]), id_a);
+        assert!(!w.pending_spends.contains_key("tx-meta-1"));
+        assert!(w.offline_staged.contains_key("offline-meta-2"));
+
+        // At t1 + 600s: offline-meta-2 also expires and both UTXOs are spendable again.
+        let at_ttl_2 = t1 + PENDING_SPEND_TTL;
+        let pool_after_2 = w.spendable_outputs_at(tip, now_unix, at_ttl_2);
+        assert_eq!(pool_after_2.len(), 2);
+        assert!(w.offline_staged.is_empty());
     }
 }

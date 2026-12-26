@@ -37,8 +37,15 @@ pub const OTA_MANIFEST_ONION: &str =
 /// touch an exit node / leak the user's IP (see `proxied_get_bytes`).
 pub const OTA_ONION_HOST: &str = "rosriprqvi346zjxaxdxfhntf7l2gdba45ou2skk24waewizo3fttdqd.onion";
 
-/// Hard size cap on the archive — rejected before download (anti-DoS).
+/// Hard size cap on the compressed archive — rejected before download (anti-DoS).
 pub const OTA_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard ceiling on total decompressed `.tar.zst` stream bytes (256 MiB).
+pub const OTA_MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard ceiling on any single decompressed tar entry's payload (64 MiB).
+pub const OTA_MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard ceiling on tar header/entry count to reject metadata/header bombs while
+/// accommodating the shipped fallback bundle (~4,988 entries including macOS `._*` headers).
+pub const OTA_MAX_ENTRIES: usize = 8192;
 /// Freshness window — a manifest older than this is rejected (anti-freeze: a hostile
 /// server can't pin you forever on a stale-but-validly-signed version).
 pub const OTA_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
@@ -48,7 +55,7 @@ pub const OTA_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 /// load: if the on-disk resource doesn't match, the binary's integrity is compromised.
 /// Regenerated together with the resource by `ripley-os/scripts/build-ota.mjs`.
 pub const FALLBACK_SHA256: &str =
-    "f70dec19e82ddb199de7c64a726c6215d05cd03c1741fac56ae8b78134cdc7cb";
+    "266e86c0fd6f8975657fdd43f2ace931b7dd3b0a59021d5df12f7093bd090db8";
 
 /// The signed manifest served at `OTA_MANIFEST_URL`. Its detached `.sig` is Ed25519
 /// over the RAW bytes of this document exactly as served — so we verify the bytes
@@ -257,14 +264,74 @@ pub fn verify_archive_hash(bytes: &[u8], expected_hex: &str) -> bool {
 /// Decompress a `.tar.zst` archive fully into memory: `path -> bytes`. Nothing touches
 /// disk. Rejects path traversal (absolute paths, `..`, drive/UNC-ish) so a hostile
 /// archive can't reference outside the virtual root. `index.html` is expected at the
-/// archive root (the build tars the `dist/` CONTENTS, not the `dist/` dir).
+/// Decompress a `.tar.zst` archive fully into memory (`path -> bytes`) under the default
+/// anti-bomb ceilings ([`OTA_MAX_DECOMPRESSED_BYTES`], [`OTA_MAX_ENTRY_BYTES`],
+/// [`OTA_MAX_ENTRIES`]). Nothing touches disk. Rejects path traversal (absolute paths,
+/// `..`, drive/UNC-ish) so a hostile archive can't reference outside the virtual root.
+/// `index.html` is expected at the archive root (the build tars the `dist/` CONTENTS,
+/// not the `dist/` dir).
 pub fn extract_tar_zst(bytes: &[u8]) -> Result<std::collections::HashMap<String, bytes::Bytes>, String> {
+    extract_tar_zst_with_limits(
+        bytes,
+        OTA_MAX_DECOMPRESSED_BYTES,
+        OTA_MAX_ENTRY_BYTES,
+        OTA_MAX_ENTRIES,
+    )
+}
+
+/// Bounded `.tar.zst` extractor enforcing:
+/// - `max_total`: total decompressed tar stream byte cap (via `Read::take(max_total + 1)`
+///   on the `zstd::stream::read::Decoder`, aborting immediately on byte `max_total + 1`),
+/// - `max_entry`: per-entry decompressed byte cap (via `entry.take(max_entry + 1)`), and
+/// - `max_entries`: maximum tar entry count (regular + non-regular headers).
+pub fn extract_tar_zst_with_limits(
+    bytes: &[u8],
+    max_total: u64,
+    max_entry: u64,
+    max_entries: usize,
+) -> Result<std::collections::HashMap<String, bytes::Bytes>, String> {
     use std::io::Read;
+
+    struct TotalCapReader<R> {
+        inner: std::io::Take<R>,
+        max_total: u64,
+        read_total: u64,
+    }
+
+    impl<R: Read> Read for TotalCapReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read_total = self.read_total.saturating_add(n as u64);
+            if self.read_total > self.max_total {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed OTA stream exceeds maximum total size ({} bytes)",
+                        self.max_total
+                    ),
+                ));
+            }
+            Ok(n)
+        }
+    }
+
     let decoder = zstd::stream::read::Decoder::new(bytes).map_err(|e| format!("zstd: {e}"))?;
-    let mut archive = tar::Archive::new(decoder);
+    let capped_decoder = TotalCapReader {
+        inner: decoder.take(max_total.saturating_add(1)),
+        max_total,
+        read_total: 0,
+    };
+    let mut archive = tar::Archive::new(capped_decoder);
     let mut out = std::collections::HashMap::new();
     let entries = archive.entries().map_err(|e| format!("tar entries: {e}"))?;
+    let mut entry_count: usize = 0;
     for entry in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > max_entries {
+            return Err(format!(
+                "archive exceeds maximum entry count ({max_entries})"
+            ));
+        }
         let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
         // Serve ONLY regular files. Symlinks/hardlinks/directories/devices carry no bytes
         // we serve (and a symlink's "path" is its link name, never followed since we
@@ -272,6 +339,12 @@ pub fn extract_tar_zst(bytes: &[u8]) -> Result<std::collections::HashMap<String,
         // than relying on read_to_end returning 0 bytes for them.
         if entry.header().entry_type() != tar::EntryType::Regular {
             continue;
+        }
+        let declared_size = entry.size();
+        if declared_size > max_entry {
+            return Err(format!(
+                "tar entry exceeds maximum entry size ({declared_size} > {max_entry} bytes)"
+            ));
         }
         let path = entry.path().map_err(|e| format!("tar path: {e}"))?;
         let rel = normalize_entry_path(&path.to_string_lossy())
@@ -281,9 +354,15 @@ pub fn extract_tar_zst(bytes: &[u8]) -> Result<std::collections::HashMap<String,
             continue;
         }
         let mut buf = Vec::new();
-        entry
+        (&mut entry)
+            .take(max_entry.saturating_add(1))
             .read_to_end(&mut buf)
             .map_err(|e| format!("tar read: {e}"))?;
+        if (buf.len() as u64) > max_entry {
+            return Err(format!(
+                "tar entry '{rel}' exceeds maximum entry size ({max_entry} bytes)"
+            ));
+        }
         out.insert(rel, bytes::Bytes::from(buf));
     }
     if out.is_empty() {
@@ -798,5 +877,73 @@ mod tests {
             "temp files left: {names:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_tar_zst_with_limits_aborts_on_decompression_bombs() {
+        fn build_zst_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut tar_buf = Vec::new();
+            {
+                let mut b = tar::Builder::new(&mut tar_buf);
+                for (name, body) in files {
+                    let mut h = tar::Header::new_gnu();
+                    h.set_size(body.len() as u64);
+                    h.set_cksum();
+                    b.append_data(&mut h, name, *body).unwrap();
+                }
+                b.finish().unwrap();
+            }
+            zstd::stream::encode_all(&tar_buf[..], 3).unwrap()
+        }
+
+        // 1. Per-entry cap: 2 MiB zero-filled entry compresses to <200 bytes, rejected by 64 KiB entry limit.
+        let zero_2mb = vec![0u8; 2 * 1024 * 1024];
+        let single_bomb = build_zst_archive(&[("index.html", &zero_2mb)]);
+        assert!(
+            single_bomb.len() < 4096,
+            "compressed bomb should be tiny, got {}",
+            single_bomb.len()
+        );
+        let err_entry =
+            extract_tar_zst_with_limits(&single_bomb, 8 * 1024 * 1024, 64 * 1024, 64).unwrap_err();
+        assert!(
+            err_entry.contains("maximum entry size"),
+            "unexpected per-entry error: {err_entry}"
+        );
+
+        // 2. Total decompressed stream cap: 4 entries × 64 KiB = 256 KiB payload (> 128 KiB total cap),
+        //    each individually within the 96 KiB per-entry cap.
+        let chunk = vec![b'A'; 64 * 1024];
+        let total_bomb = build_zst_archive(&[
+            ("index.html", &chunk),
+            ("a.js", &chunk),
+            ("b.js", &chunk),
+            ("c.js", &chunk),
+        ]);
+        let err_total =
+            extract_tar_zst_with_limits(&total_bomb, 128 * 1024, 96 * 1024, 64).unwrap_err();
+        assert!(
+            err_total.contains("exceeds maximum total size"),
+            "unexpected total-cap error: {err_total}"
+        );
+
+        // 3. Entry-count cap: 5 tiny files rejected when max_entries == 4.
+        let count_bomb = build_zst_archive(&[
+            ("index.html", b"1"),
+            ("a.js", b"1"),
+            ("b.js", b"1"),
+            ("c.js", b"1"),
+            ("d.js", b"1"),
+        ]);
+        let err_count =
+            extract_tar_zst_with_limits(&count_bomb, 1024 * 1024, 64 * 1024, 4).unwrap_err();
+        assert!(
+            err_count.contains("maximum entry count"),
+            "unexpected entry-count error: {err_count}"
+        );
+
+        // 4. Same archive succeeds when limits accommodate it.
+        let ok = extract_tar_zst_with_limits(&count_bomb, 1024 * 1024, 64 * 1024, 5).unwrap();
+        assert_eq!(ok.len(), 5);
     }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-duress-wipe-all"
+description = "Enables the duress_wipe_all command without any pre-configured scope."
+commands.allow = ["duress_wipe_all"]
+
+[[permission]]
+identifier = "deny-duress-wipe-all"
+description = "Denies the duress_wipe_all command without any pre-configured scope."
+commands.deny = ["duress_wipe_all"]

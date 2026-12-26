@@ -80,7 +80,7 @@ pub async fn check_for_updates(app: AppHandle, include_prereleases: bool) -> Res
 
     let fetched: Result<Vec<u8>, String> =
         match crate::wallet::scanner::read_routing_mode(&app).as_str() {
-            "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+            "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
                 Some(tor) => crate::tor::tor_get(&tor, url).await,
                 None => Err("Tor not available".into()),
             },
@@ -155,6 +155,186 @@ pub async fn check_for_updates(app: AppHandle, include_prereleases: bool) -> Res
 /// user's IP. The onion serves the same API under a `/api` prefix (clearnet
 /// `https://api.kyc.rip/v1/x` → `http://<onion>/api/v1/x`).
 const KYC_API_ONION: &str = "kycripxmrmlmkfaqf4hwchilhtrp36nu6vyjoh3e7rmsgmyylxfm25ad.onion";
+const FETCH_MAX_RESPONSE: usize = 32 * 1024 * 1024;
+const FETCH_MAX_REQUEST: usize = 16 * 1024 * 1024;
+/// Dedicated WKWebsiteDataStore for the Browser views on macOS 14+, keeping Browser
+/// cookies and `proxyConfigurations` isolated from `main_win`'s `defaultDataStore`.
+pub(crate) const BROWSER_STORE_ID: [u8; 16] = *b"ripley-brow-v1\0\0";
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_has_custom_datastore() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 14)
+    })
+}
+
+/// Authority-anchored rewrite of `https://api.kyc.rip/...` to its `.onion` hidden service
+/// (`http://{KYC_API_ONION}/api{path}...`). Parses with `reqwest::Url::parse` and ONLY
+/// rewrites when `scheme == "https"`, `host_str == Some("api.kyc.rip")`, `port.is_none()`,
+/// and no credentials are present — so `https://api.kyc.rip.attacker.tld` and query strings
+/// containing `https://api.kyc.rip` are never touched.
+pub(crate) fn rewrite_kyc_api_to_onion(raw_url: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    if u.scheme() != "https"
+        || u.host_str() != Some("api.kyc.rip")
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return raw_url.to_string();
+    }
+    let path = u.path();
+    let mut out = format!("http://{KYC_API_ONION}/api{path}");
+    if let Some(q) = u.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Authority-anchored rewrite of `https://ros.rip/...` to `OTA_ONION_HOST`.
+pub(crate) fn rewrite_ros_ota_to_onion(raw_url: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    if u.scheme() != "https"
+        || u.host_str() != Some("ros.rip")
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return raw_url.to_string();
+    }
+    let path = u.path();
+    let mut out = format!("http://{}{path}", crate::updater::ota::OTA_ONION_HOST);
+    if let Some(q) = u.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+fn validate_non_onion_host(url: &tauri::Url) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL credentials are not allowed".into());
+    }
+    let raw_host = url.host_str().ok_or("URL has no host")?;
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+    {
+        return Err("Local and private-network hosts are blocked".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_web_ip(ip) {
+            return Err("Private/loopback IP destinations are blocked".into());
+        }
+    } else if raw_host.contains(':') || raw_host.contains('[') || raw_host.contains(']') {
+        return Err("Malformed IPv6 host literal".into());
+    }
+    Ok(())
+}
+
+fn read_config_string(app: &AppHandle, key: &str) -> Option<String> {
+    let dir = crate::paths::data_dir(app).ok()?;
+    let path = dir.join("config.json");
+    crate::paths::read_confined_to_string(&path)
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| v.get(key).and_then(|m| m.as_str()).map(String::from))
+}
+
+fn target_matches_configured_origin(target: &tauri::Url, configured: &str) -> bool {
+    let Ok(cfg) = tauri::Url::parse(configured.trim()) else {
+        return false;
+    };
+    if cfg.scheme() != target.scheme() {
+        return false;
+    }
+    match (target.host_str(), cfg.host_str()) {
+        (Some(a), Some(b)) if !a.is_empty() && a.eq_ignore_ascii_case(b) => {}
+        _ => return false,
+    }
+    target.port_or_known_default() == cfg.port_or_known_default()
+}
+
+fn custom_esplora_private_allowed(app: &AppHandle, target: &tauri::Url) -> bool {
+    if !crate::wallet::scanner::read_config_bool(app, "esploraAllowPrivateNode") {
+        return false;
+    }
+    let configured = match read_config_string(app, "esploraBackendUrl") {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => return false,
+    };
+    target_matches_configured_origin(target, &configured)
+}
+
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let b = a.octets();
+            b[0] == 198 && (18..=19).contains(&b[1])
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn allowed_resolved_ip(bare_host: &str, ip: IpAddr) -> bool {
+    if is_public_web_ip(ip) {
+        return true;
+    }
+    // macOS/Linux/Windows TUN proxies (Clash/Surge/Mihomo) map public hostnames into
+    // RFC 2544 Fake-IP space (198.18.0.0/15). Literal IP URLs are still rejected by validate_non_onion_host.
+    bare_host.parse::<IpAddr>().is_err() && is_tun_fake_ip(ip)
+}
+
+fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects");
+        }
+        let u = attempt.url();
+        if u.scheme() != "https" && u.scheme() != "http" {
+            return attempt.error("Blocked redirect scheme");
+        }
+        if !is_onion(u.as_str()) {
+            if let Ok(parsed) = tauri::Url::parse(u.as_str()) {
+                if let Err(e) = validate_non_onion_host(&parsed) {
+                    return attempt.error(e);
+                }
+            } else {
+                return attempt.error("Invalid redirect URL");
+            }
+        }
+        attempt.follow()
+    })
+}
 
 /// True if the URL's host is a `.onion` (case-INSENSITIVE — an uppercase `.ONION`
 /// must not slip past). A `.onion` is only reachable over Tor, so every egress path
@@ -237,12 +417,17 @@ fn validate_agent_web_url(raw: &str) -> Result<tauri::Url, String> {
     let host = url
         .host_str()
         .ok_or("web_read URL has no host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host == "localhost"
+    if host.is_empty()
+        || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
         || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
     {
         return Err("web_read blocks local and private-network hosts".into());
     }
@@ -454,19 +639,18 @@ pub async fn proxied_get_bytes(
     // Route first-party hosts through their onion when not on clearnet (no exit node, no
     // IP leak): api.kyc.rip, and ros.rip for OTA updates.
     let target = if mode != "clearnet" {
-        url.replace(
-            "https://api.kyc.rip",
-            &format!("http://{KYC_API_ONION}/api"),
-        )
-        // Trailing slash anchors the host so `ros.rip.evil.com` can't match; our OTA
-        // URLs are pinned to `https://ros.rip/ota/…` so they always carry a path.
-        .replace(
-            "https://ros.rip/",
-            &format!("http://{}/", crate::updater::ota::OTA_ONION_HOST),
-        )
+        rewrite_ros_ota_to_onion(&rewrite_kyc_api_to_onion(url))
     } else {
         url.to_string()
     };
+
+    if !is_onion(&target) {
+        let parsed = tauri::Url::parse(&target).map_err(|_| "Invalid URL".to_string())?;
+        if parsed.scheme() != "https" && parsed.scheme() != "http" {
+            return Err("Only http(s) URLs are supported".into());
+        }
+        validate_non_onion_host(&parsed)?;
+    }
 
     // A .onion is only reachable over Tor — force it through Tor when not in custom
     // SOCKS5h mode (in custom/Whonix mode the external SOCKS5h proxy resolves .onion
@@ -477,7 +661,7 @@ pub async fn proxied_get_bytes(
     // rather than fully buffered first.
     let cap_usize = max_bytes.map(|c| c.min(usize::MAX as u64) as usize);
     let bytes: Result<Vec<u8>, String> = match route {
-        "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+        "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
             Some(tor) => match cap_usize {
                 Some(l) => crate::tor::tor_get_capped(&tor, &target, l, timeout).await,
                 None => crate::tor::tor_get(&tor, &target).await,
@@ -497,7 +681,42 @@ pub async fn proxied_get_bytes(
         }
         _ => {
             async {
-                let resp = reqwest::Client::new()
+                let parsed = tauri::Url::parse(&target).map_err(|_| "Invalid URL".to_string())?;
+                let host = parsed.host_str().unwrap_or("");
+                let bare_host = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.');
+                let port = parsed.port_or_known_default().unwrap_or(443);
+                let mut builder = reqwest::Client::builder().redirect(safe_redirect_policy());
+                if bare_host.parse::<IpAddr>().is_err() {
+                    let uses_system_proxy = target
+                        .parse::<hyper::Uri>()
+                        .ok()
+                        .is_some_and(|uri| {
+                            hyper_util::client::proxy::matcher::Matcher::from_system()
+                                .intercept(&uri)
+                                .is_some()
+                        });
+                    if !uses_system_proxy {
+                        let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tokio::net::lookup_host((bare_host, port)),
+                        )
+                        .await
+                        .map_err(|_| "DNS lookup timed out".to_string())?
+                        .map_err(|e| format!("DNS lookup failed: {e}"))?
+                        .collect();
+                        if addrs.is_empty()
+                            || addrs.iter().any(|a| !allowed_resolved_ip(bare_host, a.ip()))
+                        {
+                            return Err("Private/loopback destinations are blocked".into());
+                        }
+                        builder = builder.resolve_to_addrs(bare_host, &addrs);
+                    }
+                }
+                let client = builder.build().map_err(|e| e.to_string())?;
+                let resp = client
                     .get(&target)
                     .header(
                         "User-Agent",
@@ -539,60 +758,81 @@ pub struct RosFetchReq {
     pub method: Option<String>,
     pub headers: Option<std::collections::HashMap<String, String>>,
     pub body: Option<String>,
+    #[serde(default, rename = "bodyBase64")]
+    pub body_base64: Option<String>,
 }
 
-/// General HTTP behind a hosted RipleyOS renderer (window.__rosNative.fetch).
-/// Routes through the CONFIGURED uplink like `proxied_get`, but supports any method
-/// + body so ROS's rosFetch() works (e.g. POST /v2/exchange/create) over Tor with
-/// NO CORS. api.kyc.rip is rewritten to its .onion in Tor/custom mode (no exit
-/// node, no IP leak). Returns { ok, status, body }; status is exact for clearnet/
-/// custom (reqwest) and coarse for the Tor arti path (the transport treats non-2xx
-/// as an error → surfaced as ok:false).
-/// Shared routing for BOTH fetch commands: resolves the uplink (Tor / custom SOCKS / clearnet),
-/// applies the api.kyc.rip → .onion rewrite, and returns the raw (status, bytes). Keeping this in
-/// one place means the text and binary commands can never drift on routing or leak behaviour.
-async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>), String> {
+pub(crate) fn decode_fetch_body(req: &RosFetchReq) -> Result<Vec<u8>, String> {
+    let bytes = match req.body_base64.as_deref() {
+        Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|_| "Invalid bodyBase64".to_string())?,
+        _ => req.body.clone().unwrap_or_default().into_bytes(),
+    };
+    if bytes.len() > FETCH_MAX_REQUEST {
+        return Err("Request body exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+
+/// Shared routing for BOTH fetch commands: resolves the uplink (isolated Tor / custom SOCKS / clearnet),
+/// applies the authority-anchored api.kyc.rip → .onion rewrite, enforces SSRF / redirect / size guards,
+/// and returns `(status, lowercase_headers, raw_bytes)`.
+async fn route_fetch(
+    app: &AppHandle,
+    req: &RosFetchReq,
+) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
     let app = app.clone();
     let mode = crate::wallet::scanner::read_routing_mode(&app);
-    let method = req.method.as_deref().unwrap_or("GET").to_uppercase();
-    let body = req.body.clone().unwrap_or_default().into_bytes();
+    let method = req.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let body = decode_fetch_body(req)?;
     let has_body = !body.is_empty();
     let target = if mode != "clearnet" {
-        req.url.replace(
-            "https://api.kyc.rip",
-            &format!("http://{KYC_API_ONION}/api"),
-        )
+        rewrite_kyc_api_to_onion(&req.url)
     } else {
         req.url.clone()
     };
 
+    let parsed = tauri::Url::parse(&target).map_err(|_| "Invalid URL".to_string())?;
+    let onion = is_onion(&target);
+    let esplora_private = !onion && custom_esplora_private_allowed(&app, &parsed);
+    if !onion {
+        if parsed.scheme() != "https" && parsed.scheme() != "http" {
+            return Err("Only http(s) URLs are supported".into());
+        }
+        if esplora_private {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("URL credentials are not allowed".into());
+            }
+        } else {
+            validate_non_onion_host(&parsed)?;
+        }
+    }
+
     // A .onion is only reachable over Tor — in clearnet/tor mode route via embedded
-    // arti, while in custom mode route via the user's SOCKS5h proxy (no Tor-over-Tor).
+    // arti (using the dedicated fetch-isolated TorClient), while in custom mode route
+    // via the user's SOCKS5h proxy (no Tor-over-Tor).
     let route = resolve_fetch_route(&mode, &target);
-    let outcome: Result<(u16, Vec<u8>), String> = match route {
-        "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+    let header_pairs: Vec<(String, String)> = req
+        .headers
+        .as_ref()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
+    match route {
+        "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
             Some(tor) => {
-                if method == "GET" && !has_body {
-                    crate::tor::tor_get(&tor, &target)
-                        .await
-                        .map(|b| (200u16, b))
-                } else {
-                    let (https, host, port, path) = crate::tor::parse_url(&target)?;
-                    if https {
-                        // POST-over-Tor+TLS isn't in the arti transport yet; ROS's
-                        // writes go to api.kyc.rip → onion (plain HTTP), so this only
-                        // bites non-kyc.rip https POSTs.
-                        Err(format!(
-                            "{method} to https over Tor not supported yet: {host}"
-                        ))
-                    } else {
-                        let m = hyper::Method::from_bytes(method.as_bytes())
-                            .map_err(|e| e.to_string())?;
-                        crate::tor::tor_http(&tor, m, &host, port, &path, body, None)
-                            .await
-                            .map(|b| (200u16, b))
-                    }
-                }
+                let m =
+                    hyper::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+                crate::tor::tor_request_full(
+                    &tor,
+                    m,
+                    &target,
+                    body,
+                    &header_pairs,
+                    Some(FETCH_MAX_RESPONSE),
+                )
+                .await
             }
             None => Err("Tor is enabled but not connected yet".into()),
         },
@@ -603,69 +843,103 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
             } else {
                 // Normalize bare host:port → socks5h://host:port so .onion & DNS resolve remotely.
                 let normalized = normalize_socks5h_proxy(&proxy);
-                match reqwest::Proxy::all(&normalized) {
-                    Ok(px) => {
-                        ros_reqwest(
-                            reqwest::Client::builder().proxy(px),
-                            &method,
-                            &target,
-                            &req.headers,
-                            &body,
-                            has_body,
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
+                let px = reqwest::Proxy::all(&normalized).map_err(|e| e.to_string())?;
+                ros_reqwest(
+                    reqwest::Client::builder().proxy(px),
+                    &method,
+                    &target,
+                    &req.headers,
+                    &body,
+                    has_body,
+                )
+                .await
             }
         }
         _ => {
-            ros_reqwest(
-                reqwest::Client::builder(),
-                &method,
-                &target,
-                &req.headers,
-                &body,
-                has_body,
-            )
-            .await
+            if esplora_private {
+                return ros_reqwest(
+                    reqwest::Client::builder(),
+                    &method,
+                    &target,
+                    &req.headers,
+                    &body,
+                    has_body,
+                )
+                .await;
+            }
+            let host = parsed.host_str().unwrap_or("");
+            let bare_host = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let mut builder = reqwest::Client::builder();
+            if bare_host.parse::<IpAddr>().is_err() {
+                let uses_system_proxy = target
+                    .parse::<hyper::Uri>()
+                    .ok()
+                    .is_some_and(|uri| {
+                        hyper_util::client::proxy::matcher::Matcher::from_system()
+                            .intercept(&uri)
+                            .is_some()
+                    });
+                if !uses_system_proxy {
+                    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::lookup_host((bare_host, port)),
+                    )
+                    .await
+                    .map_err(|_| "DNS lookup timed out".to_string())?
+                    .map_err(|e| format!("DNS lookup failed: {e}"))?
+                    .collect();
+                    if addrs.is_empty()
+                        || addrs.iter().any(|a| !allowed_resolved_ip(bare_host, a.ip()))
+                    {
+                        return Err("Private/loopback destinations are blocked".into());
+                    }
+                    builder = builder.resolve_to_addrs(bare_host, &addrs);
+                }
+            }
+            ros_reqwest(builder, &method, &target, &req.headers, &body, has_body).await
         }
-    };
-
-    outcome
+    }
 }
 
-/// General HTTP behind a hosted RipleyOS renderer (window.__rosNative.fetch). TEXT bodies.
-/// UNCHANGED shape `{ ok, status, body }` — `proxiedPost` and already-deployed renderers depend on
-/// it. Note the lossy UTF-8 conversion: this command cannot carry binary, which is exactly why
-/// `ros_native_fetch_bytes` exists.
+/// General HTTP behind a hosted RipleyOS renderer (window.__rosNative.fetch).
+/// Returns `{ ok, status, headers, body }` across Tor, custom SOCKS5h, and clearnet.
 #[tauri::command]
 pub async fn ros_native_fetch(app: AppHandle, req: RosFetchReq) -> Result<Value, String> {
     match route_fetch(&app, &req).await {
-        Ok((status, bytes)) => Ok(
-            json!({ "ok": status < 400, "status": status, "body": String::from_utf8_lossy(&bytes) }),
-        ),
-        Err(e) => Ok(json!({ "ok": false, "status": 502, "body": e })),
+        Ok((status, headers, bytes)) => Ok(json!({
+            "ok": status < 400,
+            "status": status,
+            "headers": headers,
+            "body": String::from_utf8_lossy(&bytes),
+        })),
+        Err(e) => Ok(json!({
+            "ok": false,
+            "status": 502,
+            "headers": std::collections::HashMap::<String, String>::new(),
+            "body": e,
+        })),
     }
 }
 
 /// Same routing, BINARY-safe. Returns the response body as raw bytes over IPC
 /// (`tauri::ipc::Response`) — no base64, no UTF-8 conversion, so images/archives survive intact.
-/// Carries no status field by design (ipc::Response is bytes only): a non-2xx or transport failure
-/// is surfaced as an Err, which reaches JS as a rejected invoke.
 #[tauri::command]
 pub async fn ros_native_fetch_bytes(
     app: AppHandle,
     req: RosFetchReq,
 ) -> Result<tauri::ipc::Response, String> {
-    let (status, bytes) = route_fetch(&app, &req).await?;
+    let (status, _headers, bytes) = route_fetch(&app, &req).await?;
     if status >= 400 {
         return Err(format!("upstream {status}"));
     }
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-/// Shared reqwest send (clearnet + custom-SOCKS): full method/headers/body → (status, body).
+/// Shared reqwest send (clearnet + custom-SOCKS): full method/headers/body → (status, headers, body).
 async fn ros_reqwest(
     builder: reqwest::ClientBuilder,
     method: &str,
@@ -673,9 +947,10 @@ async fn ros_reqwest(
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &[u8],
     has_body: bool,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
     let client = builder
         .timeout(Duration::from_secs(30))
+        .redirect(safe_redirect_policy())
         .build()
         .map_err(|e| e.to_string())?;
     let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
@@ -685,16 +960,47 @@ async fn ros_reqwest(
     );
     if let Some(hs) = headers {
         for (k, v) in hs {
+            if [
+                "host",
+                "content-length",
+                "connection",
+                "transfer-encoding",
+                "upgrade",
+            ]
+            .iter()
+            .any(|b| k.eq_ignore_ascii_case(b))
+            {
+                continue;
+            }
             rb = rb.header(k, v);
         }
     }
     if has_body {
         rb = rb.body(body.to_vec());
     }
-    let resp = rb.send().await.map_err(|e| e.to_string())?;
+    let mut resp = rb.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
-    Ok((status, bytes))
+    let mut resp_headers = std::collections::HashMap::new();
+    for (name, val) in resp.headers() {
+        if let Ok(v) = val.to_str() {
+            let key = name.as_str().to_ascii_lowercase();
+            resp_headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(v);
+                })
+                .or_insert_with(|| v.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + chunk.len() > FETCH_MAX_RESPONSE {
+            return Err("Response exceeds fetch size limit".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok((status, resp_headers, out))
 }
 
 /// Open a real native browser window at `url`. The ROS Browser app uses this when
@@ -720,9 +1026,18 @@ pub async fn open_native_browser(
     proxy: Option<String>,
 ) -> Result<(), String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("invalid url: {e}"))?;
-    // Refuse (rather than open a direct/leaky window) when Tor isn't ready or the
-    // target is an onion outside Tor mode — see resolve_browser_proxy.
-    let proxy_url = resolve_browser_proxy(&parsed, &mode, &proxy)?;
+    let effective_mode =
+        Some(mode.unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app)));
+    let effective_proxy =
+        proxy.or_else(|| Some(crate::wallet::scanner::read_proxy_address(&app)));
+    crate::tor::set_browser_win_domain(parsed.host_str());
+    let proxy_url = resolve_scoped_browser_proxy(
+        &app,
+        &parsed,
+        &effective_mode,
+        &effective_proxy,
+        "browser-win",
+    )?;
     // Surface what routing the browser actually got — so "not using Tor" is diagnosable.
     let via = proxy_url
         .as_ref()
@@ -735,7 +1050,7 @@ pub async fn open_native_browser(
         &format!(
             "open {} · mode={} · via {}",
             parsed.host_str().unwrap_or("?"),
-            mode.as_deref().unwrap_or("?"),
+            effective_mode.as_deref().unwrap_or("?"),
             via
         ),
     );
@@ -752,8 +1067,12 @@ pub async fn open_native_browser(
         .title("RipleyOS Browser")
         .inner_size(1100.0, 780.0);
     #[cfg(target_os = "macos")]
-    if crate::paths::is_portable() {
-        b = b.incognito(true);
+    {
+        if crate::paths::is_portable() {
+            b = b.incognito(true);
+        } else if macos_has_custom_datastore() {
+            b = b.data_store_identifier(BROWSER_STORE_ID);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(dir) = crate::paths::webview_dir("browser-win") {
@@ -868,6 +1187,33 @@ static EMBED_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None)
 ///      onion can't resolve without Tor; a direct/custom webview would DNS-leak the
 ///      onion address instead of failing cleanly.
 /// Ok(None) means an intentional direct clearnet connection.
+/// Normalize a custom proxy string into a `tauri::Url` accepted by `wry` (`socks5://host:port`
+/// or `http://host:port`). Maps `socks5h://` and `socks://` to `socks5://` because
+/// `tauri-runtime-wry::parse_proxy_url` accepts only `socks5` and `http` schemes.
+pub(crate) fn normalize_webview_proxy_url(raw_input: &str) -> Option<tauri::Url> {
+    let raw = crate::wallet::scanner::fold_fullwidth(raw_input.trim());
+    if raw.is_empty() {
+        return None;
+    }
+    let with_scheme = if let Some(rest) = raw.strip_prefix("socks5h://") {
+        format!("socks5://{rest}")
+    } else if let Some(rest) = raw.strip_prefix("socks://") {
+        format!("socks5://{rest}")
+    } else if raw.contains("://") {
+        raw
+    } else {
+        format!("socks5://{raw}")
+    };
+    let parsed: tauri::Url = with_scheme.parse().ok()?;
+    if !matches!(parsed.scheme(), "socks5" | "http") {
+        return None;
+    }
+    if parsed.host_str().is_none() || parsed.port().is_none() {
+        return None;
+    }
+    Some(parsed)
+}
+
 pub(crate) fn resolve_browser_proxy(
     url: &tauri::Url,
     mode: &Option<String>,
@@ -885,31 +1231,25 @@ pub(crate) fn resolve_browser_proxy(
             }
             Ok(format!("socks5://127.0.0.1:{p}").parse().ok())
         }
-        // Any non-Tor mode can't reach an onion — refuse rather than leak it.
-        _ if onion => Err("This is a .onion address — switch routing to Tor to open it.".into()),
         Some("custom") => {
-            // Fold CJK-IME fullwidth chars (`127.0.0.1：17890` → `127.0.0.1:17890`) — the
-            // webview's proxy endpoint creation PANICS on a malformed host:port rather
-            // than erroring, so validate host+port here and refuse cleanly if it's off.
             let raw = crate::wallet::scanner::fold_fullwidth(proxy.as_deref().unwrap_or("").trim());
             if raw.is_empty() {
                 return Err("Custom routing is selected but no SOCKS proxy is configured.".into());
             }
-            let with_scheme = if raw.contains("://") {
-                raw.clone()
-            } else {
-                format!("socks5://{raw}")
-            };
-            let parsed: tauri::Url = with_scheme
-                .parse()
-                .map_err(|_| format!("Invalid proxy address \"{raw}\" — expected host:port."))?;
-            if parsed.host_str().is_none() || parsed.port().is_none() {
+            let Some(parsed) = normalize_webview_proxy_url(&raw) else {
                 return Err(format!(
                     "Invalid proxy address \"{raw}\" — expected host:port (e.g. 127.0.0.1:9050)."
                 ));
+            };
+            if onion && parsed.scheme() != "socks5" {
+                return Err(
+                    "Opening a .onion address in Custom mode requires a SOCKS5 proxy.".into(),
+                );
             }
             Ok(Some(parsed))
         }
+        // Any non-Tor / non-SOCKS5-custom mode can't reach an onion — refuse rather than leak it.
+        _ if onion => Err("This is a .onion address — switch routing to Tor to open it.".into()),
         Some("clearnet") | None => Ok(None),
         Some(other) => Err(format!(
             "Unknown routing mode {other:?}; refusing to open a direct browser connection."
@@ -917,21 +1257,44 @@ pub(crate) fn resolve_browser_proxy(
     }
 }
 
+/// Resolve the proxy URL for a named WebView surface (`"browser-embed"`, `"browser-win"`, etc.),
+/// binding an isolated ephemeral loopback SOCKS5 listener when `mode == Some("tor")`.
+pub(crate) fn resolve_scoped_browser_proxy(
+    app: &AppHandle,
+    url: &tauri::Url,
+    mode: &Option<String>,
+    proxy: &Option<String>,
+    scope: &str,
+) -> Result<Option<tauri::Url>, String> {
+    let base = resolve_browser_proxy(url, mode, proxy)?;
+    if mode.as_deref() == Some("tor") {
+        let port = app
+            .state::<crate::tor::TorState>()
+            .ensure_webview_proxy(scope)?;
+        return Ok(format!("socks5://127.0.0.1:{port}").parse().ok());
+    }
+    Ok(base)
+}
+
 /// Pre-navigation gate for the case where we reuse an EXISTING webview (whose proxy
 /// is already fixed) and only have the target URL + the current routing config —
 /// mirrors `resolve_browser_proxy`'s rules so an embed can't be pointed at a leaky
-/// target while Tor is down or at an onion outside Tor mode.
+/// target while Tor is down or at an onion outside Tor/Custom-SOCKS5 mode.
 fn guard_browser_target(app: &AppHandle, url: &tauri::Url) -> Result<(), String> {
     let mode = crate::wallet::scanner::read_routing_mode(app);
     let tor_ready = crate::tor::socks_port() != 0;
     if mode == "tor" && !tor_ready {
         return Err("Tor is still connecting — try again in a moment.".into());
     }
+    let custom_socks_ready = mode == "custom" && {
+        let raw = crate::wallet::scanner::read_proxy_address(app);
+        normalize_webview_proxy_url(&raw).is_some_and(|u| u.scheme() == "socks5")
+    };
     let onion = url
         .host_str()
         .map(|h| h.to_ascii_lowercase().ends_with(".onion"))
         .unwrap_or(false);
-    if onion && !(mode == "tor" && tor_ready) {
+    if onion && !((mode == "tor" && tor_ready) || custom_socks_ready) {
         return Err("This is a .onion address — switch routing to Tor to open it.".into());
     }
     // The embed's proxy is frozen at creation. If routing changed since (e.g. the user
@@ -1046,9 +1409,20 @@ pub async fn browser_embed_open(
     zoom: Option<f64>,
 ) -> Result<(), String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("invalid url: {e}"))?;
+    let effective_mode =
+        Some(mode.clone().unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app)));
+    let effective_proxy =
+        proxy.or_else(|| Some(crate::wallet::scanner::read_proxy_address(&app)));
+    crate::tor::set_embed_domain(parsed.host_str());
     // Refuse (rather than embed a direct/leaky webview) when Tor isn't ready or the
-    // target is an onion outside Tor mode — see resolve_browser_proxy.
-    let proxy_url = resolve_browser_proxy(&parsed, &mode, &proxy)?;
+    // target is an onion outside Tor/Custom-SOCKS5 mode — see resolve_browser_proxy.
+    let proxy_url = resolve_scoped_browser_proxy(
+        &app,
+        &parsed,
+        &effective_mode,
+        &effective_proxy,
+        "browser-embed",
+    )?;
     let via = proxy_url
         .as_ref()
         .map(|u| u.to_string())
@@ -1060,7 +1434,7 @@ pub async fn browser_embed_open(
         &format!(
             "embed {} · mode={} · via {}",
             parsed.host_str().unwrap_or("?"),
-            mode.as_deref().unwrap_or("?"),
+            effective_mode.as_deref().unwrap_or("?"),
             via
         ),
     );
@@ -1138,6 +1512,9 @@ pub async fn browser_embed_open(
                 // Re-pin zoom once the page has finished loading: values set at creation are
                 // applied before the first navigation and can be reset when a page actually
                 // loads. Only on "end" — touching zoom mid-load can blank the webview.
+                if phase == "start" {
+                    crate::tor::set_embed_domain(payload.url().host_str());
+                }
                 if phase == "end" {
                     embed_pin_zoom(&app_ev, &wv, z);
                 }
@@ -1153,8 +1530,12 @@ pub async fn browser_embed_open(
                 );
             });
     #[cfg(target_os = "macos")]
-    if crate::paths::is_portable() {
-        b = b.incognito(true);
+    {
+        if crate::paths::is_portable() {
+            b = b.incognito(true);
+        } else if macos_has_custom_datastore() {
+            b = b.data_store_identifier(BROWSER_STORE_ID);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(dir) = crate::paths::webview_dir("browser-embed") {
@@ -1207,8 +1588,9 @@ pub fn browser_embed_bounds(app: AppHandle, x: f64, y: f64, w: f64, h: f64) -> R
 pub fn browser_embed_navigate(app: AppHandle, url: String) -> Result<(), String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("invalid url: {e}"))?;
     // The existing embed's proxy is fixed at creation; refuse to point it at a leaky
-    // target (Tor down, or an onion outside Tor mode) rather than navigate + leak.
+    // target (Tor down, or an onion outside Tor/Custom-SOCKS5 mode) rather than navigate + leak.
     guard_browser_target(&app, &parsed)?;
+    crate::tor::set_embed_domain(parsed.host_str());
     match app.get_webview(EMBED_LABEL) {
         Some(wv) => {
             crate::emit_log(
@@ -1285,6 +1667,7 @@ pub fn browser_embed_close(app: AppHandle) -> Result<(), String> {
     if let Some(wv) = app.get_webview(EMBED_LABEL) {
         let _ = wv.close();
     }
+    crate::tor::stop_webview_listener("browser-embed");
     if let Ok(mut g) = EMBED_MODE.lock() {
         *g = None;
     }
@@ -1292,6 +1675,85 @@ pub fn browser_embed_close(app: AppHandle) -> Result<(), String> {
         *g = None;
     }
     Ok(())
+}
+
+/// Navigate the embedded Browser's in-page session history (`"back"`, `"forward"`, or `"reload"`).
+/// Accepts either `direction` or `action` argument naming, enforces routing-mode continuity,
+/// and returns `Ok(true)` when history navigation was dispatched (`Ok(false)` when at stack end
+/// or no embed is open).
+#[tauri::command]
+pub async fn browser_embed_history(
+    app: AppHandle,
+    direction: Option<String>,
+    action: Option<String>,
+) -> Result<bool, String> {
+    let dir = direction
+        .or(action)
+        .ok_or_else(|| "missing history direction".to_string())?;
+    if !matches!(dir.as_str(), "back" | "forward" | "reload") {
+        return Err("unknown history direction".into());
+    }
+    let mode = crate::wallet::scanner::read_routing_mode(&app);
+    if mode == "tor" && crate::tor::socks_port() == 0 {
+        return Err("Tor is still connecting — try again in a moment.".into());
+    }
+    if let Some(created) = EMBED_MODE.lock().ok().and_then(|g| g.clone()) {
+        if created != mode {
+            return Err(
+                "Routing mode changed since this page was opened — reopen the browser to apply it."
+                    .into(),
+            );
+        }
+    }
+    let Some(wv) = app.get_webview(EMBED_LABEL) else {
+        return Ok(false);
+    };
+    if dir == "reload" {
+        wv.eval("location.reload()").map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let go_back = dir == "back";
+        if wv
+            .with_webview(move |pw| {
+                let view = unsafe { &*(pw.inner() as *const objc2_web_kit::WKWebView) };
+                let moved = unsafe {
+                    if go_back {
+                        if view.canGoBack() {
+                            let _ = view.goBack();
+                            true
+                        } else {
+                            false
+                        }
+                    } else if view.canGoForward() {
+                        let _ = view.goForward();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let _ = tx.send(moved);
+            })
+            .is_ok()
+        {
+            if let Ok(moved) = rx.recv_timeout(Duration::from_secs(2)) {
+                return Ok(moved);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let js = if dir == "back" {
+            "history.back()"
+        } else {
+            "history.forward()"
+        };
+        wv.eval(js).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
 }
 
 /// Hand an XMR402 payment proof back to the page currently loaded in the embed by
@@ -1351,11 +1813,13 @@ fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
-#[cfg(test)]
+    #[cfg(test)]
 mod tests {
     use super::{
-        embed_navigation_route, is_onion, normalize_socks5h_proxy, resolve_browser_proxy,
-        resolve_fetch_route, validate_agent_web_url, version_gt, EmbedNav,
+        decode_fetch_body, embed_navigation_route, is_onion, normalize_socks5h_proxy,
+        resolve_browser_proxy, resolve_fetch_route, rewrite_kyc_api_to_onion,
+        target_matches_configured_origin, validate_agent_web_url, validate_non_onion_host,
+        version_gt, EmbedNav, RosFetchReq, KYC_API_ONION,
     };
 
     #[test]
@@ -1486,16 +1950,114 @@ mod tests {
     }
 
     #[test]
-    fn onion_targets_are_refused_outside_tor_for_every_non_tor_mode() {
+    fn onion_targets_allowed_in_custom_socks5_and_refused_in_clearnet_or_http_proxy() {
         let onion: tauri::Url = "http://exampleexample.onion/".parse().unwrap();
-        for mode in [
-            None,
-            Some("clearnet".into()),
-            Some("custom".into()),
-            Some("future".into()),
-        ] {
-            assert!(resolve_browser_proxy(&onion, &mode, &Some("127.0.0.1:9050".into())).is_err());
+        // Custom mode with valid SOCKS5 / SOCKS5h proxy MUST allow .onion (Whonix / Orbot).
+        assert_eq!(
+            resolve_browser_proxy(&onion, &Some("custom".into()), &Some("127.0.0.1:9050".into()))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "socks5://127.0.0.1:9050"
+        );
+        assert_eq!(
+            resolve_browser_proxy(
+                &onion,
+                &Some("custom".into()),
+                &Some("socks5h://10.152.152.10:9050".into())
+            )
+            .unwrap()
+            .unwrap()
+            .as_str(),
+            "socks5://10.152.152.10:9050"
+        );
+        // Refused when custom proxy is empty or HTTP (not SOCKS5), or in clearnet/unknown mode.
+        assert!(resolve_browser_proxy(&onion, &Some("custom".into()), &Some("".into())).is_err());
+        assert!(resolve_browser_proxy(
+            &onion,
+            &Some("custom".into()),
+            &Some("http://127.0.0.1:8118".into())
+        )
+        .is_err());
+        for mode in [None, Some("clearnet".into()), Some("future".into())] {
+            assert!(
+                resolve_browser_proxy(&onion, &mode, &Some("127.0.0.1:9050".into())).is_err()
+            );
         }
+    }
+
+    #[test]
+    fn authority_anchored_kyc_api_onion_rewrite_never_corrupts_lookalikes_or_queries() {
+        assert_eq!(
+            rewrite_kyc_api_to_onion("https://api.kyc.rip/v2/exchange/create?ref=https://api.kyc.rip/foo#s"),
+            format!("http://{KYC_API_ONION}/api/v2/exchange/create?ref=https://api.kyc.rip/foo#s")
+        );
+        // Attacker lookalike host & embedded query param on third-party URL must NEVER be rewritten.
+        assert_eq!(
+            rewrite_kyc_api_to_onion("https://api.kyc.rip.attacker.tld/v1/stats"),
+            "https://api.kyc.rip.attacker.tld/v1/stats"
+        );
+        assert_eq!(
+            rewrite_kyc_api_to_onion("https://evil.example/cb?u=https://api.kyc.rip/v1"),
+            "https://evil.example/cb?u=https://api.kyc.rip/v1"
+        );
+        // Non-https or non-default port must not be rewritten.
+        assert_eq!(
+            rewrite_kyc_api_to_onion("http://api.kyc.rip/v1/stats"),
+            "http://api.kyc.rip/v1/stats"
+        );
+        assert_eq!(
+            rewrite_kyc_api_to_onion("https://api.kyc.rip:8443/v1/stats"),
+            "https://api.kyc.rip:8443/v1/stats"
+        );
+    }
+
+    #[test]
+    fn decode_fetch_body_handles_binary_base64_and_rejects_malformed() {
+        let raw = vec![0x00, 0xff, 0x89, b'P', b'N', b'G'];
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw);
+        let req = RosFetchReq {
+            url: "https://example.com/upload".into(),
+            method: Some("POST".into()),
+            headers: None,
+            body: Some("ignored when bodyBase64 present".into()),
+            body_base64: Some(b64),
+        };
+        assert_eq!(decode_fetch_body(&req).unwrap(), raw);
+
+        let bad = RosFetchReq {
+            url: "https://example.com/upload".into(),
+            method: Some("POST".into()),
+            headers: None,
+            body: None,
+            body_base64: Some("not valid base64!!!".into()),
+        };
+        assert_eq!(decode_fetch_body(&bad).unwrap_err(), "Invalid bodyBase64");
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_ipv6_brackets_trailing_dot_localhost_and_allows_esplora_origin() {
+        let u = |s: &str| s.parse::<tauri::Url>().unwrap();
+        for blocked in [
+            "http://127.0.0.1/api",
+            "http://192.168.0.245:8899/api",
+            "http://[::1]/api",
+            "http://[fc00::1]/api",
+            "http://[fe80::1]/api",
+            "http://[::ffff:127.0.0.1]/api",
+            "http://localhost./admin",
+            "http://umbrel.local./api",
+        ] {
+            assert!(
+                validate_non_onion_host(&u(blocked)).is_err(),
+                "{blocked} must be blocked"
+            );
+        }
+        assert!(validate_non_onion_host(&u("https://mempool.space/api")).is_ok());
+        assert!(target_matches_configured_origin(
+            &u("http://192.168.0.245:8899/api/blocks/tip/height"),
+            "http://192.168.0.245:8899/api"
+        ));
     }
 }
 
@@ -1692,7 +2254,7 @@ async fn doh_get(
     let url = format!("{endpoint}?dns={query}");
     let headers: &[(&str, &str)] = &[("Accept", "application/dns-message")];
     match mode {
-        "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+        "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
             Some(tor) => crate::tor::tor_get_with_headers(&tor, &url, headers)
                 .await
                 .map_err(DohError::Endpoint),

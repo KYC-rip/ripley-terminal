@@ -638,6 +638,12 @@ fn render_config(cfg: &WgConfig, endpoint: IpAddr) -> Zeroizing<String> {
     text
 }
 
+/// Strict NDP-only ICMPv6 types required for IPv6 neighbor/router discovery on
+/// the physical link (parity with Linux `broker/src/killswitch.rs`). Never
+/// emit blanket `proto ipv6-icmp all` — that would allow arbitrary ICMPv6
+/// echo/data exfiltration outside the tunnel when IPv6 is blocked.
+const PF_ICMP6_NDP_TYPES: &str = "icmp6-type { routeradv, routersol, neighbradv, neighbrsol }";
+
 fn pf_rules(
     physical: Option<&str>,
     endpoint: Option<IpAddr>,
@@ -648,12 +654,19 @@ fn pf_rules(
     let l4 = proto.pf_name();
     let mut rules = String::from(
         "pass quick on lo0 all\n\
-         pass out quick proto udp from any port 68 to any port 67 keep state\n\
-         pass out quick inet6 proto ipv6-icmp all\n",
+         pass out quick proto udp from any port 68 to any port 67 keep state\n",
     );
+    match physical {
+        Some(interface) => rules.push_str(&format!(
+            "pass out quick on {interface} inet6 proto ipv6-icmp all {PF_ICMP6_NDP_TYPES}\n"
+        )),
+        None => rules.push_str(&format!(
+            "pass out quick inet6 proto ipv6-icmp all {PF_ICMP6_NDP_TYPES}\n"
+        )),
+    }
     if let (Some(interface), Some(ip), Some(port)) = (physical, endpoint, port) {
         let family = if ip.is_ipv4() { "inet" } else { "inet6" };
-        // Pinned transport (WG=udp, OpenVPN=udp|tcp) plus ICMP to the same
+        // Pinned transport (WG=udp, OpenVPN=udp|tcp) plus ICMP echo to the same
         // pinned peer so the host speed-test can measure the live server (not
         // only tunnel peers).
         rules.push_str(&format!(
@@ -665,7 +678,7 @@ fn pf_rules(
             ));
         } else {
             rules.push_str(&format!(
-                "pass out quick on {interface} inet6 proto ipv6-icmp to {ip} keep state\n"
+                "pass out quick on {interface} inet6 proto ipv6-icmp to {ip} icmp6-type echoreq keep state\n"
             ));
         }
     }
@@ -689,12 +702,12 @@ fn pf_rules(
 /// the still-live tunnel and both resolvers time out. It is the same peer the
 /// kill-switch already permits, so no additional egress is opened.
 fn pf_rules_doh_only(prev_endpoint: Option<EndpointPin>) -> String {
-    let mut rules = String::from(
+    let mut rules = format!(
         "pass quick on lo0 all\n\
          pass out quick proto udp from any port 68 to any port 67 keep state\n\
-         pass out quick inet6 proto ipv6-icmp all\n\
+         pass out quick inet6 proto ipv6-icmp all {PF_ICMP6_NDP_TYPES}\n\
          pass out quick proto tcp to 1.1.1.1 port = 443 keep state\n\
-         pass out quick proto tcp to 8.8.8.8 port = 443 keep state\n",
+         pass out quick proto tcp to 8.8.8.8 port = 443 keep state\n"
     );
     if let Some(EndpointPin { ip, port, proto }) = prev_endpoint {
         let family = if ip.is_ipv4() { "inet" } else { "inet6" };
@@ -2336,6 +2349,58 @@ mod ovpn_proto_tests {
         }));
         assert!(rules.contains("pass out quick inet proto tcp to 167.88.161.83 port = 443 keep state"));
         assert!(!rules.contains("proto udp to 167.88.161.83"));
+    }
+
+    #[test]
+    fn pf_rulesets_never_emit_blanket_ipv6_icmp_without_icmp6_type() {
+        let variants = [
+            pf_rules(None, None, None, None, EndpointProto::Udp),
+            pf_rules(
+                Some("en0"),
+                Some("203.0.113.5".parse().unwrap()),
+                Some(51820),
+                Some("utun9"),
+                EndpointProto::Udp,
+            ),
+            pf_rules(
+                Some("en0"),
+                Some("2001:db8::9".parse().unwrap()),
+                Some(51820),
+                Some("utun9"),
+                EndpointProto::Tcp,
+            ),
+            pf_rules_doh_only(None),
+            pf_rules_doh_only(Some(EndpointPin {
+                ip: "2001:db8::9".parse().unwrap(),
+                port: 51820,
+                proto: EndpointProto::Udp,
+            })),
+        ];
+
+        for rules in &variants {
+            for line in rules.lines() {
+                if line.contains("proto ipv6-icmp") {
+                    assert!(
+                        line.contains("icmp6-type"),
+                        "PF rule emitted blanket ipv6-icmp without icmp6-type: {line}"
+                    );
+                }
+            }
+            assert!(
+                !rules.contains("proto ipv6-icmp all\n"),
+                "blanket ipv6-icmp all leaked in ruleset:\n{rules}"
+            );
+            assert!(
+                rules.contains("icmp6-type { routeradv, routersol, neighbradv, neighbrsol }"),
+                "missing strict NDP allowlist in ruleset:\n{rules}"
+            );
+            let parsed = run_capture(
+                Path::new("/sbin/pfctl"),
+                &["-nf", "-"],
+                Some(rules.as_bytes()),
+            );
+            assert!(parsed.is_ok(), "pfctl failed on:\n{rules}\nerr: {parsed:?}");
+        }
     }
 }
 

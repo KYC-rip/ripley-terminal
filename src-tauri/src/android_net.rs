@@ -19,7 +19,7 @@ use crate::wallet::WalletState;
 
 const KYC_API_ONION: &str = "kycripxmrmlmkfaqf4hwchilhtrp36nu6vyjoh3e7rmsgmyylxfm25ad.onion";
 const FETCH_MAX_RESPONSE: usize = 32 * 1024 * 1024;
-const FETCH_MAX_REQUEST: usize = 8 * 1024 * 1024;
+const FETCH_MAX_REQUEST: usize = 16 * 1024 * 1024;
 const AGENT_WEB_READ_MAX_BYTES: usize = 1024 * 1024;
 
 const OPENALIAS_DOH_ENDPOINTS: &[&str] = &[
@@ -37,13 +37,76 @@ fn is_onion(url: &str) -> bool {
     }
 }
 
+/// Authority-anchored rewrite of `https://api.kyc.rip/...` to its `.onion` hidden service.
+pub(crate) fn rewrite_kyc_api_to_onion(raw_url: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    if u.scheme() != "https"
+        || u.host_str() != Some("api.kyc.rip")
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return raw_url.to_string();
+    }
+    let path = u.path();
+    let mut out = format!("http://{KYC_API_ONION}/api{path}");
+    if let Some(q) = u.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+pub(crate) fn rewrite_ros_ota_to_onion(raw_url: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    if u.scheme() != "https"
+        || u.host_str() != Some("ros.rip")
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return raw_url.to_string();
+    }
+    let path = u.path();
+    let mut out = format!("http://{}{path}", crate::updater::ota::OTA_ONION_HOST);
+    if let Some(q) = u.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = u.fragment() {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+pub(crate) fn resolve_fetch_route<'a>(mode: &'a str, target_url: &str) -> &'a str {
+    if mode == "custom" {
+        "custom"
+    } else if is_onion(target_url) {
+        "tor"
+    } else {
+        mode
+    }
+}
+
 fn validate_non_onion_host(url: &tauri::Url) -> Result<(), String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("URL credentials are not allowed".into());
     }
-    let host = url
-        .host_str()
-        .ok_or("URL has no host")?
+    let raw_host = url.host_str().ok_or("URL has no host")?;
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
@@ -51,6 +114,7 @@ fn validate_non_onion_host(url: &tauri::Url) -> Result<(), String> {
         || host.ends_with(".local")
         || host.ends_with(".internal")
         || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
     {
         return Err("Local and private-network hosts are blocked".into());
     }
@@ -58,6 +122,8 @@ fn validate_non_onion_host(url: &tauri::Url) -> Result<(), String> {
         if !public_ip(ip) {
             return Err("Private/loopback IP destinations are blocked".into());
         }
+    } else if raw_host.contains(':') || raw_host.contains('[') || raw_host.contains(']') {
+        return Err("Malformed IPv6 host literal".into());
     }
     Ok(())
 }
@@ -158,14 +224,7 @@ pub async fn proxied_get_bytes(
 ) -> Result<Vec<u8>, String> {
     let mode = crate::wallet::scanner::read_routing_mode(app);
     let target = if mode != "clearnet" {
-        url.replace(
-            "https://api.kyc.rip",
-            &format!("http://{KYC_API_ONION}/api"),
-        )
-        .replace(
-            "https://ros.rip/",
-            &format!("http://{}/", crate::updater::ota::OTA_ONION_HOST),
-        )
+        rewrite_ros_ota_to_onion(&rewrite_kyc_api_to_onion(url))
     } else {
         url.to_string()
     };
@@ -178,15 +237,11 @@ pub async fn proxied_get_bytes(
         validate_non_onion_host(&parsed)?;
     }
 
-    let route = if is_onion(&target) {
-        "tor"
-    } else {
-        mode.as_str()
-    };
+    let route = resolve_fetch_route(&mode, &target);
     let cap_usize = max_bytes.map(|c| c.min(usize::MAX as u64) as usize);
 
     match route {
-        "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+        "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
             Some(tor) => match cap_usize {
                 Some(l) => crate::tor::tor_get_capped(&tor, &target, l, timeout).await,
                 None => crate::tor::tor_get(&tor, &target).await,
@@ -244,22 +299,34 @@ pub struct RosFetchReq {
     pub method: Option<String>,
     pub headers: Option<HashMap<String, String>>,
     pub body: Option<String>,
+    #[serde(default, rename = "bodyBase64")]
+    pub body_base64: Option<String>,
 }
 
-async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>), String> {
-    let mode = crate::wallet::scanner::read_routing_mode(app);
-    let method = req.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
-    let body = req.body.clone().unwrap_or_default().into_bytes();
-    if body.len() > FETCH_MAX_REQUEST {
+pub(crate) fn decode_fetch_body(req: &RosFetchReq) -> Result<Vec<u8>, String> {
+    let bytes = match req.body_base64.as_deref() {
+        Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|_| "Invalid bodyBase64".to_string())?,
+        _ => req.body.clone().unwrap_or_default().into_bytes(),
+    };
+    if bytes.len() > FETCH_MAX_REQUEST {
         return Err("Request body exceeds size limit".into());
     }
+    Ok(bytes)
+}
+
+async fn route_fetch(
+    app: &AppHandle,
+    req: &RosFetchReq,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
+    let mode = crate::wallet::scanner::read_routing_mode(app);
+    let method = req.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let body = decode_fetch_body(req)?;
     let has_body = !body.is_empty();
 
     let target = if mode != "clearnet" {
-        req.url.replace(
-            "https://api.kyc.rip",
-            &format!("http://{KYC_API_ONION}/api"),
-        )
+        rewrite_kyc_api_to_onion(&req.url)
     } else {
         req.url.clone()
     };
@@ -283,7 +350,7 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
         }
     }
 
-    let route = if onion { "tor" } else { mode.as_str() };
+    let route = resolve_fetch_route(&mode, &target);
     let header_pairs: Vec<(String, String)> = req
         .headers
         .as_ref()
@@ -291,10 +358,10 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
         .unwrap_or_default();
 
     match route {
-        "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+        "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
             Some(tor) => {
                 let m = hyper::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-                crate::tor::tor_request_with_headers(
+                crate::tor::tor_request_full(
                     &tor,
                     m,
                     &target,
@@ -334,9 +401,6 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
         }
         _ => {
             if esplora_private {
-                // The destination is the user's own opted-in Esplora node: it may be a
-                // literal private IP or an mDNS `.local` name that clearnet DNS cannot
-                // resolve, so the resolve-then-pin step adds nothing — fetch as-is.
                 return ros_reqwest(
                     reqwest::Client::builder(),
                     &method,
@@ -348,27 +412,29 @@ async fn route_fetch(app: &AppHandle, req: &RosFetchReq) -> Result<(u16, Vec<u8>
                 .await;
             }
             let host = parsed.host_str().unwrap_or("");
+            let bare_host = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
             let port = parsed.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<_> = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::lookup_host((host, port)),
-            )
-            .await
-            .map_err(|_| "DNS lookup timed out".to_string())?
-            .map_err(|e| format!("DNS lookup failed: {e}"))?
-            .collect();
-            if addrs.is_empty() || addrs.iter().any(|a| !allowed_resolved_ip(host, a.ip())) {
-                return Err("Private/loopback destinations are blocked".into());
+            let mut builder = reqwest::Client::builder();
+            if bare_host.parse::<IpAddr>().is_err() {
+                let addrs: Vec<_> = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::lookup_host((bare_host, port)),
+                )
+                .await
+                .map_err(|_| "DNS lookup timed out".to_string())?
+                .map_err(|e| format!("DNS lookup failed: {e}"))?
+                .collect();
+                if addrs.is_empty()
+                    || addrs.iter().any(|a| !allowed_resolved_ip(bare_host, a.ip()))
+                {
+                    return Err("Private/loopback destinations are blocked".into());
+                }
+                builder = builder.resolve_to_addrs(bare_host, &addrs);
             }
-            ros_reqwest(
-                reqwest::Client::builder().resolve_to_addrs(host, &addrs),
-                &method,
-                &target,
-                &req.headers,
-                &body,
-                has_body,
-            )
-            .await
+            ros_reqwest(builder, &method, &target, &req.headers, &body, has_body).await
         }
     }
 }
@@ -380,7 +446,7 @@ async fn ros_reqwest(
     headers: &Option<HashMap<String, String>>,
     body: &[u8],
     has_body: bool,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
     let client = builder
         .timeout(Duration::from_secs(30))
         .redirect(safe_redirect_policy())
@@ -413,6 +479,19 @@ async fn ros_reqwest(
     }
     let mut resp = rb.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
+    let mut resp_headers = HashMap::new();
+    for (name, val) in resp.headers() {
+        if let Ok(v) = val.to_str() {
+            let key = name.as_str().to_ascii_lowercase();
+            resp_headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(v);
+                })
+                .or_insert_with(|| v.to_string());
+        }
+    }
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         if out.len() + chunk.len() > FETCH_MAX_RESPONSE {
@@ -420,18 +499,24 @@ async fn ros_reqwest(
         }
         out.extend_from_slice(&chunk);
     }
-    Ok((status, out))
+    Ok((status, resp_headers, out))
 }
 
 #[tauri::command]
 pub async fn ros_native_fetch(app: AppHandle, req: RosFetchReq) -> Result<Value, String> {
     match route_fetch(&app, &req).await {
-        Ok((status, bytes)) => Ok(json!({
+        Ok((status, headers, bytes)) => Ok(json!({
             "ok": status < 400,
             "status": status,
+            "headers": headers,
             "body": String::from_utf8_lossy(&bytes),
         })),
-        Err(e) => Ok(json!({ "ok": false, "status": 502, "body": e })),
+        Err(e) => Ok(json!({
+            "ok": false,
+            "status": 502,
+            "headers": HashMap::<String, String>::new(),
+            "body": e,
+        })),
     }
 }
 
@@ -440,7 +525,7 @@ pub async fn ros_native_fetch_bytes(
     app: AppHandle,
     req: RosFetchReq,
 ) -> Result<tauri::ipc::Response, String> {
-    let (status, bytes) = route_fetch(&app, &req).await?;
+    let (status, _headers, bytes) = route_fetch(&app, &req).await?;
     if status >= 400 {
         return Err(format!("upstream {status}"));
     }
@@ -470,15 +555,19 @@ pub async fn agent_web_read(app: AppHandle, url: String) -> Result<AgentWebReadR
         method: Some("GET".into()),
         headers: None,
         body: None,
+        body_base64: None,
     };
-    let (status, mut bytes) = route_fetch(&app, &req).await?;
+    let (status, headers, mut bytes) = route_fetch(&app, &req).await?;
     if bytes.len() > AGENT_WEB_READ_MAX_BYTES {
         bytes.truncate(AGENT_WEB_READ_MAX_BYTES);
     }
     Ok(AgentWebReadResponse {
         status,
         final_url: url,
-        content_type: Some("text/plain".into()),
+        content_type: headers
+            .get("content-type")
+            .cloned()
+            .or_else(|| Some("text/plain".into())),
         body: String::from_utf8_lossy(&bytes).into_owned(),
     })
 }
@@ -572,7 +661,7 @@ pub async fn resolve_openalias(
     for endpoint in OPENALIAS_DOH_ENDPOINTS {
         let url = format!("{endpoint}?dns={query}");
         let res: Result<Vec<u8>, String> = match mode.as_str() {
-            "tor" => match app.state::<crate::tor::TorState>().get_client().await {
+            "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
                 Some(tor) => crate::tor::tor_get_with_headers(&tor, &url, headers).await,
                 None => {
                     return Err(
@@ -730,7 +819,29 @@ mod tests {
     fn default_deny_still_blocks_private_and_local() {
         assert!(validate_non_onion_host(&url("http://192.168.0.245:8899/api")).is_err());
         assert!(validate_non_onion_host(&url("http://127.0.0.1/api")).is_err());
+        assert!(validate_non_onion_host(&url("http://[::1]/api")).is_err());
+        assert!(validate_non_onion_host(&url("http://localhost./api")).is_err());
         assert!(validate_non_onion_host(&url("http://umbrel.local:3006/api")).is_err());
         assert!(validate_non_onion_host(&url("https://mempool.space/api")).is_ok());
+    }
+
+    #[test]
+    fn custom_mode_routes_onion_via_custom_proxy_and_anchors_kyc_rewrite() {
+        assert_eq!(
+            resolve_fetch_route("custom", &format!("http://{KYC_API_ONION}/api/v1/stats")),
+            "custom"
+        );
+        assert_eq!(
+            resolve_fetch_route("clearnet", &format!("http://{KYC_API_ONION}/api/v1/stats")),
+            "tor"
+        );
+        assert_eq!(
+            rewrite_kyc_api_to_onion("https://api.kyc.rip.attacker.tld/v1"),
+            "https://api.kyc.rip.attacker.tld/v1"
+        );
+        assert_eq!(
+            rewrite_kyc_api_to_onion("https://api.kyc.rip/v1?x=https://api.kyc.rip/y"),
+            format!("http://{KYC_API_ONION}/api/v1?x=https://api.kyc.rip/y")
+        );
     }
 }

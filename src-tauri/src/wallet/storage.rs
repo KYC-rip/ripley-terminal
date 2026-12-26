@@ -272,21 +272,20 @@ pub struct SentTx {
     pub account: u32,
 }
 
-#[cfg(target_os="android")]
-#[derive(Serialize,Deserialize,Default,Clone)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct AndroidChain {
- pub version:u32,
- pub floor:u64,
- pub retained_from:Option<u64>,
- pub anchors:Vec<(u64,String)>,
- pub spent_at:std::collections::BTreeMap<String,u64>,
- pub spends_verified_to:Option<u64>,
+    pub version: u32,
+    pub floor: u64,
+    pub retained_from: Option<u64>,
+    pub anchors: Vec<(u64, String)>,
+    pub spent_at: std::collections::BTreeMap<String, u64>,
+    pub spends_verified_to: Option<u64>,
 }
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct OutputCache {
-    #[cfg(target_os="android")]
-    #[serde(default)]
-    pub android_chain:Option<AndroidChain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_chain: Option<AndroidChain>,
     pub scan_height: u64,
     pub outputs: Vec<CachedOutput>,
     /// Spent output ids ("hextxid:index_in_transaction"). Excluded from balance,
@@ -335,6 +334,91 @@ fn output_cache_path(data_dir: &Path, identity_id: &str) -> Result<PathBuf, Stri
 // not from someone who controls the unlocked OS session.
 
 const SEAL_MAGIC: &[u8; 5] = b"RIPC1";
+const RIPA2_MAGIC: &[u8; 5] = b"RIPA2";
+const CACHE_KEY_FILE: &str = "device.key";
+const CACHE_HKDF_INFO: &[u8] = b"ripley/cache-v1";
+
+/// Fallback cache-subkey reader directly from `<data_dir>/device.key` (standard mode only).
+/// Used when a migration bundle wrote `device.key` + `RIPC1` caches in `data_dir` before
+/// `device_key::init_file_key` ran (or in isolated temp-dir unit tests).
+fn read_dir_cache_key(data_dir: &Path) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+    if crate::paths::is_portable() {
+        return None;
+    }
+    let bytes = crate::paths::read_confined_bytes(&data_dir.join(CACHE_KEY_FILE)).ok()?;
+    if bytes.len() != KEY_LEN {
+        return None;
+    }
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, &bytes);
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(CACHE_HKDF_INFO, &mut *out).ok()?;
+    Some(out)
+}
+
+fn effective_cache_key(data_dir: &Path) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+    super::device_key::cache_key().or_else(|| read_dir_cache_key(data_dir))
+}
+
+fn unseal_ripc1_for_dir(data_dir: &Path, data: &[u8]) -> Option<Vec<u8>> {
+    if let Some(k) = super::device_key::cache_key() {
+        if let Some(pt) = open_sealed(&k, data) {
+            return Some(pt);
+        }
+    }
+    if let Some(dir_k) = read_dir_cache_key(data_dir) {
+        if let Some(pt) = open_sealed(&dir_k, data) {
+            return Some(pt);
+        }
+    }
+    None
+}
+
+/// Encrypt an `OutputCache` in Android `RIPA2` password-sealed format
+/// (`b"RIPA2" || 16B Argon2id salt || 12B nonce || ChaCha20-Poly1305 ciphertext`).
+pub fn seal_ripa2(cache: &OutputCache, password: &str) -> Result<Vec<u8>, String> {
+    let plaintext = Zeroizing::new(serde_json::to_vec(cache).map_err(|e| e.to_string())?);
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let key = derive_key(password, &salt);
+    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let ct = cipher
+        .encrypt(
+            chacha20poly1305::Nonce::from_slice(&nonce),
+            plaintext.as_slice(),
+        )
+        .map_err(|_| "Android cache encryption failed".to_string())?;
+    let mut data = Vec::with_capacity(RIPA2_MAGIC.len() + SALT_LEN + NONCE_LEN + ct.len());
+    data.extend_from_slice(RIPA2_MAGIC);
+    data.extend_from_slice(&salt);
+    data.extend_from_slice(&nonce);
+    data.extend_from_slice(&ct);
+    Ok(data)
+}
+
+/// Decrypt an `OutputCache` from Android `RIPA2` password-sealed bytes.
+pub fn open_ripa2(data: &[u8], password: &str) -> Result<OutputCache, String> {
+    if !data.starts_with(RIPA2_MAGIC) {
+        return Err("Not a RIPA2 cache".into());
+    }
+    if data.len() < 49 {
+        return Err("Android cache truncated; original retained".into());
+    }
+    let salt: [u8; SALT_LEN] = data[5..21].try_into().unwrap();
+    let key = derive_key(password, &salt);
+    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                chacha20poly1305::Nonce::from_slice(&data[21..33]),
+                &data[33..],
+            )
+            .map_err(|_| "Android cache authentication failed; original retained".to_string())?,
+    );
+    serde_json::from_slice(&pt)
+        .map_err(|_| "Android cache schema invalid; original retained".to_string())
+}
 
 fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Vec<u8> {
     let cipher = ChaCha20Poly1305::new(key.into());
@@ -395,7 +479,7 @@ pub fn save_output_cache_for_network(
     let path = output_cache_path_for_network(data_dir, identity_id, network)?;
     let data =
         serde_json::to_vec(cache).map_err(|e| format!("Failed to serialize cache: {}", e))?;
-    let body = match super::device_key::cache_key() {
+    let body = match effective_cache_key(data_dir) {
         Some(k) => seal(&k, &data),
         None if crate::paths::is_portable() => {
             return Err("Portable device key unavailable — refusing to write plaintext output cache".into());
@@ -405,10 +489,9 @@ pub fn save_output_cache_for_network(
     atomic_write(&path, &body)
 }
 
-/// Load output cache from disk. Handles both formats: sealed (magic-sniffed,
-/// decrypt failure → empty cache → rescan; never a crash) and legacy plaintext
-/// JSON — which is transparently re-saved sealed when a device key is available
-/// (atomic + idempotent: once sealed, the magic sniff skips this path forever).
+/// Load output cache from disk. Handles sealed (`RIPC1`), imported Android (`RIPA2` when
+/// `password` is supplied on unlock), and legacy plaintext JSON — transparently migrating
+/// imported `RIPA2` and plaintext caches to Desktop's `RIPC1` (`device.key`) format.
 pub fn load_output_cache(data_dir: &Path, identity_id: &str) -> OutputCache {
     load_output_cache_for_network(data_dir, identity_id, monero_address::Network::Mainnet)
 }
@@ -419,23 +502,58 @@ pub fn load_output_cache_for_network(
     identity_id: &str,
     network: monero_address::Network,
 ) -> OutputCache {
+    load_output_cache_for_network_with_password(data_dir, identity_id, network, None)
+}
+
+/// Network-isolated output cache read that can also decrypt an Android-migrated `RIPA2`
+/// cache using the unlocking wallet's `password` and re-seal it under Desktop's `RIPC1` key.
+pub fn load_output_cache_for_network_with_password(
+    data_dir: &Path,
+    identity_id: &str,
+    network: monero_address::Network,
+    password: Option<&str>,
+) -> OutputCache {
     let Ok(path) = output_cache_path_for_network(data_dir, identity_id, network) else {
         return OutputCache::default();
     };
     let Ok(data) = crate::paths::read_confined_bytes(&path) else {
         return OutputCache::default();
     };
-    if is_sealed(&data) {
-        let Some(k) = super::device_key::cache_key() else {
-            log::warn!("output cache for {identity_id} is sealed but the device key is unavailable — starting empty (rescan)");
+    if data.starts_with(RIPA2_MAGIC) {
+        let Some(pw) = password else {
+            log::info!(
+                "output cache for {identity_id} is Android RIPA2-sealed; deferring migration until password unlock"
+            );
             return OutputCache::default();
         };
-        return open_sealed(&k, &data)
-            .and_then(|pt| serde_json::from_slice(&pt).ok())
-            .unwrap_or_else(|| {
-                log::warn!("output cache for {identity_id} failed to unseal (device key changed?) — starting empty (rescan)");
-                OutputCache::default()
-            });
+        match open_ripa2(&data, pw) {
+            Ok(mut cache) => {
+                // Strip Android-only checkpoint metadata before re-sealing on Desktop.
+                cache.android_chain = None;
+                if save_output_cache_for_network(data_dir, identity_id, network, &cache).is_ok() {
+                    log::info!(
+                        "output cache for {identity_id} migrated from Android RIPA2 to Desktop RIPC1"
+                    );
+                }
+                return cache;
+            }
+            Err(e) => {
+                log::warn!(
+                    "output cache for {identity_id} failed RIPA2 decrypt ({e}) — starting empty (rescan)"
+                );
+                return OutputCache::default();
+            }
+        }
+    }
+    if is_sealed(&data) {
+        let Some(pt) = unseal_ripc1_for_dir(data_dir, &data) else {
+            log::warn!("output cache for {identity_id} failed to unseal (device key unavailable or changed) — starting empty (rescan)");
+            return OutputCache::default();
+        };
+        return serde_json::from_slice(&pt).unwrap_or_else(|_| {
+            log::warn!("output cache for {identity_id} had invalid JSON after unseal — starting empty (rescan)");
+            OutputCache::default()
+        });
     }
     // Legacy plaintext cache: parse, then migrate to sealed on a best-effort
     // basis (only after a successful parse — never rewrite garbage).
@@ -443,7 +561,7 @@ pub fn load_output_cache_for_network(
         Ok(c) => c,
         Err(_) => return OutputCache::default(),
     };
-    if super::device_key::cache_key().is_some() {
+    if effective_cache_key(data_dir).is_some() {
         if save_output_cache_for_network(data_dir, identity_id, network, &cache).is_ok() {
             log::info!("output cache for {identity_id} migrated to sealed format");
         }
@@ -806,11 +924,93 @@ mod tests {
         assert!(dir.join("wallets/vault_net.stagenet.cache").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cross_os_ripc1_to_ripa2_and_ripa2_to_ripc1_roundtrip_preserves_tx_keys() {
+        let dir = tmpdir("cross-os-cache");
+        std::fs::create_dir_all(dir.join("wallets")).unwrap();
+        // Seed a 32-byte device.key in `dir`.
+        std::fs::write(dir.join("device.key"), [0x42u8; 32]).unwrap();
+
+        let orig = OutputCache {
+            android_chain: None,
+            scan_height: 3_750_123,
+            outputs: vec![],
+            spent: vec![],
+            frozen: vec!["aa11:0".to_string()],
+            sent: vec![SentTx {
+                tx_hash: "tx_mac_1".into(),
+                amount: 2_500_000_000_000,
+                fee: 12_000_000,
+                destinations: vec![("44DestAddr".into(), 2_500_000_000_000)],
+                height: 3_740_000,
+                timestamp: 1_750_000_000,
+                tx_key: "secret_tx_proof_key_hex".into(),
+                account: 1,
+            }],
+            spends_checked_height: Some(3_750_123),
+        };
+
+        // 1. Save as Desktop RIPC1 (sealed under dir/device.key).
+        save_output_cache_for_network(&dir, "vault_x", monero_address::Network::Mainnet, &orig)
+            .unwrap();
+        let disk_ripc1 = std::fs::read(dir.join("wallets/vault_x.cache")).unwrap();
+        assert!(disk_ripc1.starts_with(b"RIPC1"));
+
+        // 2. Load via Android loader (`android_load_cache_for_network`): must unseal RIPC1
+        // via device.key and immediately re-seal on disk as RIPA2 under the wallet password!
+        let loaded_android = android_load_cache_for_network(
+            &dir,
+            "vault_x",
+            monero_address::Network::Mainnet,
+            "wallet-pw-99",
+        )
+        .unwrap()
+        .expect("RIPC1 cache migrated to RIPA2");
+        assert_eq!(loaded_android.scan_height, 3_750_123);
+        assert_eq!(loaded_android.sent.len(), 1);
+        assert_eq!(loaded_android.sent[0].tx_key, "secret_tx_proof_key_hex");
+        assert_eq!(loaded_android.frozen, vec!["aa11:0".to_string()]);
+        let disk_ripa2 = std::fs::read(dir.join("wallets/vault_x.cache")).unwrap();
+        assert!(disk_ripa2.starts_with(b"RIPA2"));
+
+        // 3. Now simulate migrating that RIPA2 cache onto a Desktop with a NEW device.key!
+        std::fs::write(dir.join("device.key"), [0x99u8; 32]).unwrap();
+        // Without password (e.g. pre-unlock probe), RIPA2 stays untouched on disk.
+        assert_eq!(
+            load_output_cache_for_network(&dir, "vault_x", monero_address::Network::Mainnet)
+                .scan_height,
+            0
+        );
+        assert!(std::fs::read(dir.join("wallets/vault_x.cache"))
+            .unwrap()
+            .starts_with(b"RIPA2"));
+
+        // With wallet password on unlock, Desktop decrypts RIPA2 and re-seals as RIPC1!
+        let loaded_desktop = load_output_cache_for_network_with_password(
+            &dir,
+            "vault_x",
+            monero_address::Network::Mainnet,
+            Some("wallet-pw-99"),
+        );
+        assert_eq!(loaded_desktop.scan_height, 3_750_123);
+        assert_eq!(loaded_desktop.sent.len(), 1);
+        assert_eq!(loaded_desktop.sent[0].tx_key, "secret_tx_proof_key_hex");
+        assert_eq!(loaded_desktop.frozen, vec!["aa11:0".to_string()]);
+        let re_sealed_ripc1 = std::fs::read(dir.join("wallets/vault_x.cache")).unwrap();
+        assert!(re_sealed_ripc1.starts_with(b"RIPC1"));
+
+        // Subsequent Desktop loads without password now unseal RIPC1 directly under new device.key!
+        let reload =
+            load_output_cache_for_network(&dir, "vault_x", monero_address::Network::Mainnet);
+        assert_eq!(reload.sent[0].tx_key, "secret_tx_proof_key_hex");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
-// Android has no Keystore integration yet. Seal the cache with the unlocked
-// wallet password, never a plaintext fallback; this is software encryption only.
-#[cfg(target_os = "android")]
+// Seal the Android cache with the unlocked wallet password (`RIPA2`).
+// Exposed without target gate so cross-OS migration tests exercise the exact code path.
 pub fn android_save_cache_for_network(
     dir: &Path,
     id: &str,
@@ -818,29 +1018,14 @@ pub fn android_save_cache_for_network(
     cache: &OutputCache,
     password: &str,
 ) -> Result<(), String> {
-    static WRITER:std::sync::Mutex<()>=std::sync::Mutex::new(());
-    let _writer=WRITER.lock().map_err(|_|"Android cache writer poisoned")?;
-    let plaintext = Zeroizing::new(serde_json::to_vec(cache).map_err(|e| e.to_string())?);
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let key = derive_key(password, &salt);
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
-    let ct = cipher
-        .encrypt(
-            chacha20poly1305::Nonce::from_slice(&nonce),
-            plaintext.as_slice(),
-        )
-        .map_err(|_| "Android cache encryption failed")?;
-    let mut data = b"RIPA2".to_vec();
-    data.extend_from_slice(&salt);
-    data.extend_from_slice(&nonce);
-    data.extend_from_slice(&ct);
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITER
+        .lock()
+        .map_err(|_| "Android cache writer poisoned".to_string())?;
+    let data = seal_ripa2(cache, password)?;
     atomic_write(&output_cache_path_for_network(dir, id, network)?, &data)
 }
 
-#[cfg(target_os = "android")]
 pub fn android_load_cache_for_network(
     dir: &Path,
     id: &str,
@@ -848,32 +1033,25 @@ pub fn android_load_cache_for_network(
     password: &str,
 ) -> Result<Option<OutputCache>, String> {
     let path = output_cache_path_for_network(dir, id, network)?;
-    let data = match std::fs::read(path) {
+    let data = match crate::paths::read_confined_bytes(&path) {
         Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Err(_) if !path.exists() => return Ok(None),
+        Err(e) => return Err(e),
     };
-    if !data.starts_with(b"RIPA2") {
-        let cache: OutputCache = serde_json::from_slice(&data)
-            .map_err(|_| "Legacy Android cache invalid; original retained")?;
+    if !data.starts_with(RIPA2_MAGIC) {
+        // Handle both Desktop-migrated `RIPC1` caches (sealed with `device.key` during
+        // `migration::apply_bundle`) and legacy plaintext JSON caches: unseal, re-seal
+        // immediately on disk under `RIPA2` with the verified wallet password, and return!
+        let plain_bytes = if is_sealed(&data) {
+            unseal_ripc1_for_dir(dir, &data)
+                .ok_or_else(|| "Imported RIPC1 cache could not be unsealed with device.key".to_string())?
+        } else {
+            data
+        };
+        let cache: OutputCache = serde_json::from_slice(&plain_bytes)
+            .map_err(|_| "Legacy/imported Android cache invalid; original retained".to_string())?;
         android_save_cache_for_network(dir, id, network, &cache, password)?;
         return Ok(Some(cache));
     }
-    if data.len() < 49 {
-        return Err("Android cache truncated; original retained".into());
-    }
-    let salt: [u8; 16] = data[5..21].try_into().unwrap();
-    let key = derive_key(password, &salt);
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
-    let pt = Zeroizing::new(
-        cipher
-            .decrypt(
-                chacha20poly1305::Nonce::from_slice(&data[21..33]),
-                &data[33..],
-            )
-            .map_err(|_| "Android cache authentication failed; original retained")?,
-    );
-    serde_json::from_slice(&pt)
-        .map(Some)
-        .map_err(|_| "Android cache schema invalid; original retained".into())
+    open_ripa2(&data, password).map(Some)
 }

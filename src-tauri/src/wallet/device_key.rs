@@ -28,7 +28,7 @@
 use std::io::{Read, Write};
 #[cfg(all(not(debug_assertions), not(target_os = "android")))]
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use hkdf::Hkdf;
 use rand::RngCore;
@@ -36,19 +36,21 @@ use sha2::Sha256;
 use tauri::AppHandle;
 use zeroize::Zeroizing;
 
-#[cfg(all(not(debug_assertions), not(target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "ripley-terminal";
-#[cfg(all(not(debug_assertions), not(target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 const KEYRING_ENTRY: &str = "watch-key-v1";
 const CACHE_KEY_FILE: &str = "device.key";
 #[cfg(all(not(debug_assertions), not(target_os = "android")))]
 const WATCH_KEY_SLOT_FILE: &str = "watch-key.slot";
-#[cfg(all(not(debug_assertions), not(target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 const MAX_WATCH_KEY_SLOT: u32 = 64;
 
-/// File-backed root for the cache key. Loaded once at boot; None only if the
-/// filesystem refuses us (then the cache degrades to legacy plaintext).
-static FILE_KEY: OnceLock<Option<Zeroizing<[u8; 32]>>> = OnceLock::new();
+/// File-backed root for the cache key. Loaded once at boot; `None` before init,
+/// `Some(Some(k))` when loaded, `Some(None)` if the filesystem refused us.
+/// Guarded by a `Mutex` (rather than `OnceLock`) so `duress_wipe_all` can zeroize
+/// the 32-byte key in RAM immediately.
+static FILE_KEY: Mutex<Option<Option<Zeroizing<[u8; 32]>>>> = Mutex::new(None);
 
 /// Keychain-backed root for the watch key. Lazily populated by
 /// `ensure_watch_key` (user-action or consented-boot); a failed/denied attempt
@@ -56,24 +58,38 @@ static FILE_KEY: OnceLock<Option<Zeroizing<[u8; 32]>>> = OnceLock::new();
 /// one-off Deny does not permanently strand the feature.
 static WATCH_ROOT: Mutex<Option<Zeroizing<[u8; 32]>>> = Mutex::new(None);
 
+fn get_file_key_clone() -> Option<Zeroizing<[u8; 32]>> {
+    FILE_KEY
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|opt| opt.clone()))
+}
+
 /// Fail-closed initialization of the FILE key (used at the very top of `setup()`
 /// in Portable Mode before any wallet/agent/AI state is created). Uses exclusive
 /// creation (`create_new(true)` + `O_NOFOLLOW`, `0o600` on Unix) and re-reads via
 /// `open_confined_read` on `AlreadyExists` — never overwriting an existing key and
 /// never degrading to plaintext `.cache`.
 pub fn init_file_key_strict(app: &AppHandle) -> Result<(), String> {
-    if let Some(existing) = FILE_KEY.get() {
-        return if existing.is_some() {
-            Ok(())
-        } else {
-            Err("Portable device key failed to initialize".into())
-        };
+    if let Ok(guard) = FILE_KEY.lock() {
+        if let Some(existing) = guard.as_ref() {
+            return if existing.is_some() {
+                Ok(())
+            } else {
+                Err("Portable device key failed to initialize".into())
+            };
+        }
     }
     let dir = crate::paths::data_dir(app)?;
     let path = dir.join(CACHE_KEY_FILE);
     let key = load_or_create_file_key_strict(&path, crate::paths::portable_root())?;
-    let _ = FILE_KEY.set(Some(key));
-    if FILE_KEY.get().and_then(|v| v.as_ref()).is_some() {
+    let mut guard = FILE_KEY
+        .lock()
+        .map_err(|_| "Portable device key lock poisoned".to_string())?;
+    if guard.is_none() {
+        *guard = Some(Some(key));
+    }
+    if guard.as_ref().and_then(|v| v.as_ref()).is_some() {
         Ok(())
     } else {
         Err("Portable device key failed to initialize".into())
@@ -150,7 +166,7 @@ pub fn init_file_key(app: &AppHandle) {
         }
         return;
     }
-    if FILE_KEY.get().is_some() {
+    if FILE_KEY.lock().ok().is_some_and(|g| g.is_some()) {
         return;
     }
     let Ok(dir) = crate::paths::data_dir(app) else {
@@ -158,7 +174,12 @@ pub fn init_file_key(app: &AppHandle) {
         return;
     };
     let path = dir.join(CACHE_KEY_FILE);
-    let _ = FILE_KEY.set(load_or_create_file_key(&path));
+    let loaded = load_or_create_file_key(&path);
+    if let Ok(mut guard) = FILE_KEY.lock() {
+        if guard.is_none() {
+            *guard = Some(loaded);
+        }
+    }
 }
 
 fn load_or_create_file_key(path: &std::path::Path) -> Option<Zeroizing<[u8; 32]>> {
@@ -213,13 +234,11 @@ pub async fn ensure_watch_key(app: &AppHandle) -> bool {
     #[cfg(debug_assertions)]
     {
         init_file_key(app);
-        let Some(root) = FILE_KEY.get().and_then(|value| value.as_ref()) else {
+        let Some(root) = get_file_key_clone() else {
             return false;
         };
-        let mut copy = Zeroizing::new([0_u8; 32]);
-        copy.copy_from_slice(&root[..]);
         if let Ok(mut guard) = WATCH_ROOT.lock() {
-            *guard = Some(copy);
+            *guard = Some(root);
             log::info!("[watch-sync] debug build using file-backed watch root");
             return true;
         }
@@ -342,7 +361,7 @@ fn load_or_create_keychain_key_for(entry_name: &str) -> Option<Zeroizing<[u8; 32
     }
 }
 
-#[cfg(all(not(debug_assertions), not(target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 fn watch_key_entry_name(slot: u32) -> String {
     if slot == 0 {
         KEYRING_ENTRY.to_string()
@@ -386,8 +405,8 @@ fn subkey(root: &[u8; 32], info: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
 /// Key for the encrypted output cache (file-key root — never prompts).
 /// None → cache stays plaintext (legacy).
 pub fn cache_key() -> Option<Zeroizing<[u8; 32]>> {
-    let root = FILE_KEY.get()?.as_ref()?;
-    subkey(root, b"ripley/cache-v1")
+    let root = get_file_key_clone()?;
+    subkey(&root, b"ripley/cache-v1")
 }
 
 /// Key for the persisted view pairs (keychain root — consent-gated, lazy).
@@ -421,13 +440,38 @@ pub(crate) fn portable_vpn_profiles_subkey(root: &[u8; 32]) -> Option<Zeroizing<
 pub async fn ensure_vpn_profiles_key(app: &AppHandle) -> Option<Zeroizing<[u8; 32]>> {
     if crate::paths::is_portable() {
         init_file_key_strict(app).ok()?;
-        let root = FILE_KEY.get()?.as_ref()?;
-        return portable_vpn_profiles_subkey(root);
+        let root = get_file_key_clone()?;
+        return portable_vpn_profiles_subkey(&root);
     }
     if !ensure_watch_key(app).await {
         return None;
     }
     vpn_profiles_key()
+}
+
+/// Zeroize resident `WATCH_ROOT` (and `FILE_KEY` when `wipe_file_key` is true) in RAM,
+/// and delete any persisted OS Keychain Watch-Sync credentials (`duress_wipe_all`).
+pub async fn purge_watch_and_file_keys(wipe_file_key: bool) {
+    if let Ok(mut g) = WATCH_ROOT.lock() {
+        *g = None;
+    }
+    if wipe_file_key {
+        if let Ok(mut g) = FILE_KEY.lock() {
+            *g = None;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    if !crate::paths::is_portable() {
+        let _ = tokio::task::spawn_blocking(|| {
+            for slot in 0..=MAX_WATCH_KEY_SLOT {
+                let name = watch_key_entry_name(slot);
+                if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &name) {
+                    let _ = entry.delete_credential();
+                }
+            }
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]

@@ -102,6 +102,7 @@ const APP_COMMANDS: &[&str] = &[
     "browser_embed_navigate",
     "browser_embed_zoom",
     "browser_embed_visible",
+    "browser_embed_history",
     "browser_embed_close",
     "browser_embed_deliver_xmr402",
     "xapp_open",
@@ -192,6 +193,7 @@ const APP_COMMANDS: &[&str] = &[
     "migration_lan_stop",
     "migration_lan_fetch",
     "migration_lan_apply",
+    "duress_wipe_all",
 ];
 
 const ANDROID_COMMANDS: &[&str] = &[
@@ -231,6 +233,7 @@ const ANDROID_COMMANDS: &[&str] = &[
     "migration_lan_stop",
     "migration_lan_fetch",
     "migration_lan_apply",
+    "duress_wipe_all",
     "app_version",
     // Monero wallet lifecycle, accounts, addresses, proofs, transfers, cold signing
     "create_wallet",
@@ -319,6 +322,7 @@ const ANDROID_COMMANDS: &[&str] = &[
     "browser_embed_navigate",
     "browser_embed_visible",
     "browser_embed_zoom",
+    "browser_embed_history",
     "browser_embed_close",
     "browser_embed_deliver_xmr402",
     // Built-in X App Overlay & XMRadar Bridge

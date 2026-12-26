@@ -522,6 +522,20 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     } catch (e: Exception) { invoke.reject(e.message ?: "Zoom update failed") }
   }
 
+  @Command fun embedHistory(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(XappHistoryArgs::class.java)
+      val host = mainActivity()
+      if (host == null) {
+        invoke.resolve(JSObject().put("ok", true).put("navigated", false))
+        return
+      }
+      host.embedHistory(a.action) { moved ->
+        invoke.resolve(JSObject().put("ok", true).put("navigated", moved))
+      }
+    } catch (e: Exception) { invoke.reject(e.message ?: "Browser history failed") }
+  }
+
   @Command fun embedClose(invoke: Invoke) {
     mainActivity()?.embedClose()
     invoke.resolve(JSObject().put("closed", true))
@@ -882,6 +896,58 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   @Command fun bioClear(invoke: Invoke) {
     deleteBioKey()
     invoke.resolve(JSObject().put("cleared", true))
+  }
+
+  /** Emergency duress wipe of all Android hardware Keystore keys, NIP-55 grants & sealed secrets,
+   *  overlay WebViews, cookies, clipboard, and share temp files. */
+  @Command fun duressWipe(invoke: Invoke) {
+    try {
+      // 1. Wipe NIP-55 grants, sealed background keys, NIP-55 Keystore key, and legacy nip55_store prefs.
+      Nip55Store.clearAll(activity)
+      try {
+        activity.getSharedPreferences("nip55_store", Context.MODE_PRIVATE).edit().clear().commit()
+      } catch (_: Exception) { }
+
+      // 2. Wipe biometric unlock Keystore key and Watch-Sync Keystore key + SharedPreferences.
+      deleteBioKey()
+      try {
+        activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (ks.containsAlias(KEYSTORE_ALIAS)) {
+          ks.deleteEntry(KEYSTORE_ALIAS)
+        }
+      } catch (_: Exception) { }
+
+      // 3. Wipe transient share cache files.
+      try {
+        java.io.File(activity.cacheDir, "share").listFiles()?.forEach { f ->
+          try { f.delete() } catch (_: Exception) { }
+        }
+      } catch (_: Exception) { }
+
+      // 4. Close overlay WebViews, clear WebView cookies, and clear sensitive clipboard on UI thread.
+      val host = hostActivity()
+      host.runOnUiThread {
+        try {
+          IsolatedBrowserActivity.current?.get()?.finish()
+          mainActivity()?.embedClose()
+          mainActivity()?.xappClose()
+          android.webkit.CookieManager.getInstance().let { cm ->
+            cm.removeAllCookies(null)
+            cm.flush()
+          }
+          val cb = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+          if (Build.VERSION.SDK_INT >= 28) {
+            cb?.clearPrimaryClip()
+          } else {
+            cb?.setPrimaryClip(ClipData.newPlainText("", ""))
+          }
+        } catch (_: Exception) { }
+        invoke.resolve(JSObject().put("wiped", true))
+      }
+    } catch (e: Exception) {
+      invoke.resolve(JSObject().put("wiped", false).put("error", e.message ?: "Android wipe error"))
+    }
   }
 
   private fun resolveXmradarLaunch(): Pair<String, Intent>? {

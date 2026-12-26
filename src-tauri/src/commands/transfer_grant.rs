@@ -99,20 +99,21 @@ pub async fn relay_transfer_grant(
     grant_id: String,
     to: String,
     amount_xmr: String,
+    account_index: Option<u32>,
 ) -> Result<String, String> {
     // 1. Parse the amount; snapshot the resident identity for the reserve check.
     let amount = parse_xmr(&amount_xmr)?;
     let active = state.get_active_identity_id().await;
     let now = now_ms();
 
-    // 2. RESERVE under the lock (serializes concurrent relays), then DROP the lock —
-    //    the broadcast must not hold it. The identity check binds the spend to the
-    //    grant's own wallet.
-    state
+    // 2. RESERVE under the lock (serializes concurrent relays), verifying any
+    //    caller-requested `account_index` matches the grant's armed `account_index`,
+    //    then DROP the lock — the broadcast must not hold it.
+    let grant_account = state
         .transfer_grants
         .lock()
         .await
-        .reserve(&grant_id, amount, active.as_deref(), now)?;
+        .reserve_for_account(&grant_id, amount, active.as_deref(), account_index, now)?;
 
     // 3. The spend key must be resident (armed ledger flag can outlive the key across a
     //    restart). If cold, roll the reservation back and demand a re-arm.
@@ -125,18 +126,7 @@ pub async fn relay_transfer_grant(
         return Err("wallet not hot — re-arm required".into());
     }
 
-    // 4. Build the tx from the grant's source account (priority 0 = Normal).
-    let account_index = match state.transfer_grants.lock().await.account_index(&grant_id) {
-        Some(a) => a,
-        None => {
-            state
-                .transfer_grants
-                .lock()
-                .await
-                .rollback(&grant_id, amount);
-            return Err("grant not found".into());
-        }
-    };
+    // 4. Build the tx strictly from the grant's source account (priority 0 = Normal).
     let prep = match crate::commands::wallet::prepare_transfer(
         app.clone(),
         app.state::<WalletState>(),
@@ -144,7 +134,7 @@ pub async fn relay_transfer_grant(
             address: to.clone(),
             amount: amount.to_string(),
         }],
-        account_index,
+        grant_account,
         Some(0),
         None,
     )

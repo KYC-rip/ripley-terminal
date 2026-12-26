@@ -14,11 +14,12 @@
 //! The `tx` payload of every kind is hex-encoded (QR alphanumeric mode friendly).
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use monero_oxide::ed25519::CompressedPoint;
-use monero_oxide::transaction::{Input, Transaction};
 use monero_address::Network;
+use monero_oxide::transaction::{Input, Transaction};
 use monero_wallet::send::{ChangeEnum, InternalPayment, SignableTransaction};
+use monero_wallet::ViewPair;
 
 pub const ENVELOPE_MAGIC: &str = "RLYX1";
 pub const ENVELOPE_VERSION: u32 = 2;
@@ -257,28 +258,112 @@ pub fn payment_sum(s: &SignableTransaction) -> u64 {
         })
 }
 
-/// Whether the change output (if any) returns to the wallet with spend public
-/// point `our_spend` — the [R2] change-theft guard. Fail-closed: any change spec
-/// whose view pair isn't ours, or that is an unverifiable AddressOnly, is refused.
-/// (Change::fingerprintable(None) — the sweep shape — produces NO change output,
-/// which is fine: nothing to classify.)
-pub fn verify_change_ownership(
-    s: &SignableTransaction,
-    our_spend: &CompressedPoint,
-) -> Result<(), String> {
-    for p in s.payments() {
-        if let InternalPayment::Change(ChangeEnum::Standard { view_pair, .. }) = p {
-            let theirs = view_pair.spend().compress();
-            if theirs != *our_spend {
+/// Constant-time 32-byte equality helper for compressed public key / scalar byte slices.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Core `[R2]` change-ownership validator over `InternalPayment` entries.
+/// Fail-closed:
+/// - Rejects if there is more than 1 `InternalPayment::Change(_)` entry.
+/// - Rejects if ANY `InternalPayment::Change(_)` is not `ChangeEnum::Standard`
+///   (e.g. `ChangeEnum::AddressOnly` or `ChangeEnum::Guaranteed`, alone or paired
+///   alongside a `ChangeEnum::Standard` decoy, is explicitly refused).
+/// - On `ChangeEnum::Standard { view_pair, subaddress }`, verifies BOTH:
+///   1. `view_pair.spend().compress() == our_view_pair.spend().compress()`
+///   2. View-key equality (`view_pair == our_view_pair`, which compares the private
+///      `Zeroizing<Scalar>` view scalar in constant time inside `monero-wallet`,
+///      plus constant-time `Zeroizing<[u8; 32]>` comparison of the derived view point).
+/// Returns `Ok(Some((change_address, account_index)))` when one verified `Standard`
+/// change entry exists, or `Ok(None)` when there is no change output (sweep shape).
+fn verify_payments_change_ownership(
+    payments: &[InternalPayment],
+    our_view_pair: &ViewPair,
+    network: Network,
+) -> Result<Option<(String, u32)>, String> {
+    let mut change_count = 0usize;
+    let mut verified_change: Option<(String, u32)> = None;
+
+    for p in payments {
+        let InternalPayment::Change(change) = p else {
+            continue;
+        };
+        change_count += 1;
+        if change_count > 1 {
+            return Err(
+                "REFUSED: transaction contains multiple change outputs".to_string()
+            );
+        }
+        match change {
+            ChangeEnum::Standard {
+                view_pair,
+                subaddress,
+            } => {
+                if view_pair.spend().compress() != our_view_pair.spend().compress() {
+                    return Err(
+                        "REFUSED: this transaction's change output does not belong to this wallet \
+                         (change would be sent to a different spend key)"
+                            .to_string(),
+                    );
+                }
+                // Verify the view key matches ours as well: a compromised hot wallet
+                // supplying `ViewPair::new(our_spend, attacker_view)` would otherwise
+                // divert change to an attacker-controlled subaddress / stealth derivation
+                // the cold wallet can never detect or spend.
+                // `ViewPair::eq` performs `ConstantTimeEq` over the private `Zeroizing<Scalar>`
+                // view scalar directly; we also compare the derived view public key bytes
+                // wrapped in `Zeroizing`.
+                let their_view_bytes = Zeroizing::new(view_pair.view().compress().to_bytes());
+                let our_view_bytes = Zeroizing::new(our_view_pair.view().compress().to_bytes());
+                if view_pair != our_view_pair || !ct_eq_32(&their_view_bytes, &our_view_bytes) {
+                    return Err(
+                        "REFUSED: this transaction's change output does not belong to this wallet \
+                         (change view key does not match)"
+                            .to_string(),
+                    );
+                }
+                let (addr, acct) = match subaddress {
+                    Some(sub) => (
+                        view_pair.subaddress(network, *sub).to_string(),
+                        sub.account(),
+                    ),
+                    None => (view_pair.legacy_address(network).to_string(), 0),
+                };
+                verified_change = Some((addr, acct));
+            }
+            ChangeEnum::AddressOnly(_) => {
                 return Err(
-                    "REFUSED: this transaction's change output does not belong to this wallet \
-                     (change would be sent to a different spend key)"
+                    "REFUSED: transaction uses an unverifiable AddressOnly change output"
+                        .to_string(),
+                );
+            }
+            ChangeEnum::Guaranteed { .. } => {
+                return Err(
+                    "REFUSED: transaction uses an unsupported Guaranteed change output"
                         .to_string(),
                 );
             }
         }
     }
-    Ok(())
+
+    Ok(verified_change)
+}
+
+/// Whether the change output (if any) returns to `our_view_pair` on `network` —
+/// the `[R2]` change-theft guard. Fail-closed on >1 change entries, any non-Standard
+/// change (`AddressOnly` / `Guaranteed`), spend-key mismatch, or view-key mismatch.
+/// (`Change::fingerprintable(None)` — the sweep shape — produces NO change output,
+/// which is valid provided the `[R3]` fee bound in `verify_before_sign` holds.)
+pub fn verify_change_ownership(
+    s: &SignableTransaction,
+    our_view_pair: &ViewPair,
+    network: Network,
+) -> Result<(), String> {
+    verify_payments_change_ownership(s.payments(), our_view_pair, network).map(|_| ())
 }
 
 /// The fee this transaction will actually pay, computed cold-side from the
@@ -299,15 +384,19 @@ pub fn expected_fee(s: &SignableTransaction) -> u64 {
 
 /// Full cold-side verification of a prepared transaction before signing.
 /// Refuses (Err) on ANY of:
-///   - a change output that isn't ours (spend-key mismatch)
+///   - >1 change outputs, non-Standard (`AddressOnly`) change, spend-key mismatch, or view-key mismatch
 ///   - zero explicit payments (nothing the user asked for)
 ///   - a payment amount of 0
 ///   - an empty input set
+///   - inputs insufficient to cover `payments + fee` (no saturating underflow)
+///   - `fee > 5 * s.necessary_fee()` (`[R3]` fee-inflation bound)
 pub fn verify_before_sign(
     s: &SignableTransaction,
-    our_spend: &CompressedPoint,
+    our_view_pair: &ViewPair,
+    network: Network,
 ) -> Result<OfflineSummary, String> {
-    verify_change_ownership(s, our_spend)?;
+    verify_change_ownership(s, our_view_pair, network)?;
+    let verified_change = verify_payments_change_ownership(s.payments(), our_view_pair, network)?;
 
     let mut destinations = Vec::new();
     for p in s.payments() {
@@ -329,39 +418,60 @@ pub fn verify_before_sign(
         return Err("REFUSED: transaction spends no inputs".into());
     }
 
+    let input_sum = signable_input_sum(s);
+    let pay_sum = payment_sum(s);
+    let necessary = s.necessary_fee();
     let fee = expected_fee(s);
-    let change = if s
-        .payments()
-        .iter()
-        .any(|p| matches!(p, InternalPayment::Change(_)))
-    {
-        let change_amount = signable_input_sum(s)
-            .saturating_sub(payment_sum(s))
-            .saturating_sub(fee);
-        let addr = change_address(s)?;
-        Some((addr, change_amount))
+
+    if fee < necessary {
+        return Err(format!(
+            "REFUSED: transaction fee ({fee}) is less than necessary network fee ({necessary})"
+        ));
+    }
+    let max_fee = necessary.saturating_mul(5);
+    if fee > max_fee {
+        return Err(format!(
+            "REFUSED: transaction fee ({fee}) exceeds 5x necessary fee bound ({max_fee})"
+        ));
+    }
+    let required = pay_sum
+        .checked_add(fee)
+        .ok_or_else(|| "REFUSED: transaction output + fee sum overflows u64".to_string())?;
+    if input_sum < required {
+        return Err(format!(
+            "REFUSED: transaction inputs ({input_sum}) do not cover payments + fee ({required})"
+        ));
+    }
+
+    let (change, account) = if let Some((_verified_addr, acct)) = verified_change {
+        let change_amount = input_sum - required;
+        let addr = change_address(s, network)?;
+        (Some((addr, change_amount)), acct)
     } else {
-        None
+        (None, 0)
     };
 
     Ok(OfflineSummary {
         destinations,
         change,
         fee,
-        account: 0, // filled in by the caller from the envelope meta (display aid)
+        account,
         input_count: inputs.len(),
     })
 }
 
-/// The address the change output returns to (Standard change → the wallet's
-/// subaddress/primary). Refused when the change spec isn't Standard — the only
-/// shape prepare_transaction produces.
-fn change_address(s: &SignableTransaction) -> Result<String, String> {
+/// The address the change output returns to on `network` (Standard change → the
+/// wallet's subaddress/primary). Refused when the change spec isn't Standard.
+fn change_address(s: &SignableTransaction, network: Network) -> Result<String, String> {
     for p in s.payments() {
-        if let InternalPayment::Change(ChangeEnum::Standard { view_pair, subaddress }) = p {
+        if let InternalPayment::Change(ChangeEnum::Standard {
+            view_pair,
+            subaddress,
+        }) = p
+        {
             return Ok(match subaddress {
-                Some(sub) => view_pair.subaddress(Network::Mainnet, *sub).to_string(),
-                None => view_pair.legacy_address(Network::Mainnet).to_string(),
+                Some(sub) => view_pair.subaddress(network, *sub).to_string(),
+                None => view_pair.legacy_address(network).to_string(),
             });
         }
     }
@@ -495,5 +605,280 @@ mod tests {
         // A genuinely different ring set must differ.
         let c = canonical_rings(vec![vec![9, 1, 5], vec![3, 7], vec![9, 1, 6]]);
         assert_ne!(a, c);
+    }
+
+    // ---- F-202 cold-signer offline verification tests -----------------------
+
+    use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+    use monero_address::{MoneroAddress, SubaddressIndex};
+    use monero_daemon_rpc::prelude::FeeRate;
+    use monero_oxide::ed25519::{Commitment, Point, Scalar};
+    use monero_oxide::ringct::clsag::Decoys;
+    use monero_oxide::ringct::RctType;
+    use monero_wallet::send::Change;
+    use monero_wallet::OutputWithDecoys;
+
+    fn make_view_pair(spend_seed: u64, view_seed: u64) -> ViewPair {
+        let spend_scalar = curve25519_dalek::Scalar::from(spend_seed);
+        let spend_point = Point::from(&spend_scalar * ED25519_BASEPOINT_POINT);
+        let view_scalar = Zeroizing::new(Scalar::from(curve25519_dalek::Scalar::from(view_seed)));
+        ViewPair::new(spend_point, view_scalar).expect("torsion-free ViewPair")
+    }
+
+    fn make_owd(seed: u64, amount: u64) -> OutputWithDecoys {
+        let key_point = Point::from(&curve25519_dalek::Scalar::from(seed) * ED25519_BASEPOINT_POINT);
+        let key_offset = Scalar::from(curve25519_dalek::Scalar::from(seed + 100));
+        let mask = Scalar::from(curve25519_dalek::Scalar::from(seed + 200));
+        let commitment = Commitment::new(mask, amount);
+        let commit_point = commitment.commit();
+
+        let mut ring = Vec::with_capacity(16);
+        for i in 0..16u64 {
+            let p = if i == 0 {
+                key_point
+            } else {
+                Point::from(&curve25519_dalek::Scalar::from(seed * 31 + i + 1) * ED25519_BASEPOINT_POINT)
+            };
+            ring.push([p, commit_point]);
+        }
+        let decoys = Decoys::new(vec![1u64; 16], 0, ring).expect("valid 16-ring decoys");
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&key_point.compress().to_bytes());
+        key_offset.write(&mut raw).unwrap();
+        commitment.write(&mut raw).unwrap();
+        decoys.write(&mut raw).unwrap();
+        OutputWithDecoys::read(&mut raw.as_slice()).expect("valid OutputWithDecoys")
+    }
+
+    fn build_signable(
+        input_amount: u64,
+        payments: Vec<(MoneroAddress, u64)>,
+        change: Change,
+    ) -> SignableTransaction {
+        let fee_rate = FeeRate::new(20_000, 10_000).unwrap();
+        SignableTransaction::new(
+            RctType::ClsagBulletproofPlus,
+            Zeroizing::new([9u8; 32]),
+            vec![make_owd(7, input_amount)],
+            payments,
+            change,
+            vec![],
+            fee_rate,
+        )
+        .expect("SignableTransaction::new")
+    }
+
+    #[test]
+    fn valid_standard_change_passes_across_mainnet_stagenet_and_testnet() {
+        let our_vp = make_view_pair(11, 22);
+        let recipient_vp = make_view_pair(33, 44);
+        let input_amt = 2_000_000_000_000u64; // 2 XMR
+        let send_amt = 500_000_000_000u64; // 0.5 XMR
+
+        for network in [Network::Mainnet, Network::Stagenet, Network::Testnet] {
+            let dest = recipient_vp.legacy_address(network);
+            // Primary change (None)
+            let tx_primary = build_signable(
+                input_amt,
+                vec![(dest, send_amt)],
+                Change::new(our_vp.clone(), None),
+            );
+            let summary =
+                verify_before_sign(&tx_primary, &our_vp, network).expect("matching ViewPair passes");
+            assert_eq!(summary.destinations, vec![(dest.to_string(), send_amt)]);
+            assert_eq!(summary.fee, tx_primary.necessary_fee());
+            assert_eq!(summary.account, 0);
+            let (change_addr, change_amt) = summary.change.expect("change present");
+            assert_eq!(change_addr, our_vp.legacy_address(network).to_string());
+            assert_eq!(change_amt, input_amt - send_amt - tx_primary.necessary_fee());
+            let parsed_change =
+                MoneroAddress::from_str(network, &change_addr).expect("change address matches network");
+            assert_eq!(parsed_change.network(), network);
+
+            // Subaddress change (account 2, minor 0)
+            let sub2 = SubaddressIndex::new(2, 0).unwrap();
+            let tx_sub = build_signable(
+                input_amt,
+                vec![(dest, send_amt)],
+                Change::new(our_vp.clone(), Some(sub2)),
+            );
+            let sub_summary =
+                verify_before_sign(&tx_sub, &our_vp, network).expect("subaddress change passes");
+            assert_eq!(sub_summary.account, 2);
+            let (sub_change_addr, _) = sub_summary.change.expect("subaddress change present");
+            assert_eq!(sub_change_addr, our_vp.subaddress(network, sub2).to_string());
+            assert!(MoneroAddress::from_str(network, &sub_change_addr).is_ok());
+        }
+    }
+
+    #[test]
+    fn compromised_hot_wallet_swapped_view_key_is_refused() {
+        let our_vp = make_view_pair(11, 22);
+        let attacker_view = Zeroizing::new(Scalar::from(curve25519_dalek::Scalar::from(999u64)));
+        // Same public spend key as cold wallet, attacker-controlled private view key!
+        let hijacked_vp = ViewPair::new(our_vp.spend(), attacker_view).unwrap();
+        assert_eq!(
+            hijacked_vp.spend().compress(),
+            our_vp.spend().compress(),
+            "spend keys match — only view key verification catches this attack"
+        );
+
+        let dest = make_view_pair(33, 44).legacy_address(Network::Mainnet);
+        let tx = build_signable(
+            2_000_000_000_000,
+            vec![(dest, 500_000_000_000)],
+            Change::new(hijacked_vp, SubaddressIndex::new(0, 1)),
+        );
+
+        let err = verify_change_ownership(&tx, &our_vp, Network::Mainnet).unwrap_err();
+        assert!(err.contains("view key"), "unexpected error: {err}");
+        let err2 = verify_before_sign(&tx, &our_vp, Network::Mainnet).unwrap_err();
+        assert!(err2.contains("view key"), "unexpected error: {err2}");
+
+        // Different spend key is still refused with spend-key mismatch.
+        let wrong_spend_vp = make_view_pair(888, 22);
+        let tx_wrong_spend = build_signable(
+            2_000_000_000_000,
+            vec![(dest, 500_000_000_000)],
+            Change::new(wrong_spend_vp, None),
+        );
+        let err3 = verify_before_sign(&tx_wrong_spend, &our_vp, Network::Mainnet).unwrap_err();
+        assert!(err3.contains("spend key"), "unexpected error: {err3}");
+    }
+
+    #[test]
+    fn address_only_change_alone_and_paired_with_standard_decoy_are_refused() {
+        let our_vp = make_view_pair(11, 22);
+        let attacker_addr = make_view_pair(77, 88).legacy_address(Network::Mainnet);
+        let dest = make_view_pair(33, 44).legacy_address(Network::Mainnet);
+
+        // 1. AddressOnly change alone (even if pointed at our own address, it lacks view-key proof).
+        for addr in [attacker_addr, our_vp.legacy_address(Network::Mainnet)] {
+            let tx = build_signable(
+                2_000_000_000_000,
+                vec![(dest, 500_000_000_000)],
+                Change::fingerprintable(Some(addr)),
+            );
+            let err = verify_before_sign(&tx, &our_vp, Network::Mainnet).unwrap_err();
+            assert!(err.contains("AddressOnly"), "unexpected error: {err}");
+        }
+
+        // 2. AddressOnly change paired alongside a 1-piconero payment to our own address.
+        let tx_with_1pico_self = build_signable(
+            2_000_000_000_000,
+            vec![
+                (dest, 500_000_000_000),
+                (our_vp.legacy_address(Network::Mainnet), 1),
+            ],
+            Change::fingerprintable(Some(attacker_addr)),
+        );
+        let err = verify_before_sign(&tx_with_1pico_self, &our_vp, Network::Mainnet).unwrap_err();
+        assert!(err.contains("AddressOnly"), "unexpected error: {err}");
+
+        // 3. Coexisting `ChangeEnum::Standard` (1-piconero decoy) + `ChangeEnum::AddressOnly`
+        //    in either order inside `InternalPayment` list.
+        let payments_std_then_ao = vec![
+            InternalPayment::Payment(dest, 500_000_000_000),
+            InternalPayment::Payment(our_vp.legacy_address(Network::Mainnet), 1),
+            InternalPayment::Change(ChangeEnum::Standard {
+                view_pair: our_vp.clone(),
+                subaddress: None,
+            }),
+            InternalPayment::Change(ChangeEnum::AddressOnly(attacker_addr)),
+        ];
+        assert!(
+            verify_payments_change_ownership(&payments_std_then_ao, &our_vp, Network::Mainnet)
+                .is_err()
+        );
+
+        let payments_ao_then_std = vec![
+            InternalPayment::Payment(dest, 500_000_000_000),
+            InternalPayment::Change(ChangeEnum::AddressOnly(attacker_addr)),
+            InternalPayment::Change(ChangeEnum::Standard {
+                view_pair: our_vp.clone(),
+                subaddress: None,
+            }),
+        ];
+        assert!(
+            verify_payments_change_ownership(&payments_ao_then_std, &our_vp, Network::Mainnet)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn two_standard_change_entries_are_refused() {
+        let our_vp = make_view_pair(11, 22);
+        let attacker_vp = make_view_pair(77, 88);
+        let dest = make_view_pair(33, 44).legacy_address(Network::Mainnet);
+
+        // Two Standard change entries — even when both carry our own ViewPair, or when
+        // the second carries an attacker ViewPair.
+        for second_vp in [our_vp.clone(), attacker_vp] {
+            let payments = vec![
+                InternalPayment::Payment(dest, 500_000_000_000),
+                InternalPayment::Change(ChangeEnum::Standard {
+                    view_pair: our_vp.clone(),
+                    subaddress: None,
+                }),
+                InternalPayment::Change(ChangeEnum::Standard {
+                    view_pair: second_vp,
+                    subaddress: SubaddressIndex::new(1, 0),
+                }),
+            ];
+            let err =
+                verify_payments_change_ownership(&payments, &our_vp, Network::Mainnet).unwrap_err();
+            assert!(
+                err.contains("multiple change outputs"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_change_sweep_enforces_5x_necessary_fee_bound() {
+        let our_vp = make_view_pair(11, 22);
+        let dest = make_view_pair(33, 44).legacy_address(Network::Mainnet);
+        let input_amt = 1_000_000_000_000u64; // 1 XMR
+
+        // Probe necessary_fee for the 1-input, 2-output no-change sweep shape.
+        let probe = build_signable(
+            input_amt,
+            vec![(dest, 400_000_000_000), (dest, 400_000_000_000)],
+            Change::fingerprintable(None),
+        );
+        let necessary = probe.necessary_fee();
+        assert!(necessary > 0);
+
+        // 1. Exact 5x necessary_fee passes.
+        let allowed_fee = necessary * 5;
+        let sweep_total = input_amt - allowed_fee;
+        let half = sweep_total / 2;
+        let ok_sweep = build_signable(
+            input_amt,
+            vec![(dest, half), (dest, sweep_total - half)],
+            Change::fingerprintable(None),
+        );
+        assert_eq!(ok_sweep.necessary_fee(), necessary);
+        let summary = verify_before_sign(&ok_sweep, &our_vp, Network::Mainnet)
+            .expect("fee == 5 * necessary_fee must pass");
+        assert_eq!(summary.fee, allowed_fee);
+        assert_eq!(summary.change, None);
+
+        // 2. 5x necessary_fee + 1 piconero is REFUSED.
+        let inflated_fee = necessary * 5 + 1;
+        let bad_total = input_amt - inflated_fee;
+        let bad_half = bad_total / 2;
+        let inflated_sweep = build_signable(
+            input_amt,
+            vec![(dest, bad_half), (dest, bad_total - bad_half)],
+            Change::fingerprintable(None),
+        );
+        assert_eq!(inflated_sweep.necessary_fee(), necessary);
+        let err = verify_before_sign(&inflated_sweep, &our_vp, Network::Mainnet).unwrap_err();
+        assert!(
+            err.contains("exceeds 5x necessary fee bound"),
+            "unexpected error: {err}"
+        );
     }
 }

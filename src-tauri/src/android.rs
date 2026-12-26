@@ -16,6 +16,7 @@ mod updater;
 mod wallet;
 mod commands {
     pub mod config;
+    pub mod duress;
     pub mod identity;
     pub mod kvstore;
     pub mod migration;
@@ -235,6 +236,12 @@ pub async fn android_ensure_watch_key(app: &AppHandle) -> Option<Zeroizing<[u8; 
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&raw);
     Some(key)
+}
+
+/// Wipe Android hardware Keystore entries (biometric + watchSync + NIP-55), NIP-55 grants,
+/// overlay WebViews, cookies, clipboard, and share cache (`duress_wipe_all`).
+pub async fn android_duress_wipe(app: &AppHandle) {
+    let _ = run_native_io(app, "duressWipe", json!({})).await;
 }
 
 fn local_url(url: &tauri::Url) -> bool {
@@ -1055,6 +1062,15 @@ fn allow_onion_for_browser(app: &AppHandle, mode: Option<&str>) -> Result<bool, 
             return Err("WebView proxy override is not active for Tor mode".into());
         }
         Ok(true)
+    } else if effective == "custom" {
+        let addr = wallet::scanner::read_proxy_address(app);
+        let Some(norm) = normalize_webview_proxy(&addr) else {
+            return Err("Custom routing is selected but no proxy address is configured".into());
+        };
+        if !WS_TUNNELED.load(Ordering::SeqCst) {
+            return Err("WebView proxy override is not active for Custom mode".into());
+        }
+        Ok(norm.starts_with("socks5://"))
     } else {
         Ok(false)
     }
@@ -1169,6 +1185,25 @@ async fn browser_embed_zoom(
     require_local(&webview)?;
     run_native_io(&app, "embedZoom", json!({ "zoom": zoom })).await?;
     Ok(())
+}
+
+#[tauri::command]
+async fn browser_embed_history(
+    app: AppHandle,
+    webview: WebviewWindow,
+    direction: Option<String>,
+    action: Option<String>,
+) -> Result<bool, String> {
+    require_local(&webview)?;
+    let act = direction
+        .or(action)
+        .ok_or_else(|| "missing history direction".to_string())?;
+    if !matches!(act.as_str(), "back" | "forward" | "reload") {
+        return Err("unknown history direction".into());
+    }
+    let _ = allow_onion_for_browser(&app, None)?;
+    let res = run_native_io(&app, "embedHistory", json!({ "action": act })).await?;
+    Ok(res["navigated"].as_bool().unwrap_or(false))
 }
 
 #[tauri::command]
@@ -1617,9 +1652,12 @@ pub fn run() {
                 android_sync_launcher_icon(&icon_boot).await;
             });
 
-            // 4. Bootstrap Arti Tor in background (so .onion APIs & Tor mode are ready).
+            // 4. Bootstrap Arti Tor in background unless custom SOCKS5 mode is selected.
             let tor_boot = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                if wallet::scanner::read_routing_mode(&tor_boot) == "custom" {
+                    return;
+                }
                 let _ = wallet::scanner::ensure_tor(&tor_boot).await;
             });
 
@@ -1733,6 +1771,7 @@ pub fn run() {
             commands::migration::migration_lan_stop,
             commands::migration::migration_lan_fetch,
             commands::migration::migration_lan_apply,
+            commands::duress::duress_wipe_all,
             app_version,
             // Monero wallet lifecycle, accounts, addresses, proofs, transfers, cold signing
             commands::wallet::create_wallet,
@@ -1821,6 +1860,7 @@ pub fn run() {
             browser_embed_navigate,
             browser_embed_visible,
             browser_embed_zoom,
+            browser_embed_history,
             browser_embed_close,
             browser_embed_deliver_xmr402,
             // Built-in X App Overlay & XMRadar Bridge

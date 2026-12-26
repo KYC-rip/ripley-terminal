@@ -38,8 +38,6 @@ use crate::types::{parse_endpoint, EndpointHost};
 const MAX_INPUT: usize = 16 * 1024;
 /// Cap per inline PEM block (a CA chain can be ~8 KiB but never 64).
 const MAX_BLOCK_BYTES: usize = 16 * 1024;
-/// Max block nesting depth (no legit nested blocks exist in client configs).
-const MAX_BLOCK_DEPTH: usize = 2;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OvpnParseError {
@@ -210,15 +208,85 @@ fn bounded_u16(key: &'static str, v: &str, lo: u32, hi: u32) -> Result<u16, Ovpn
     Ok(n as u16)
 }
 
-/// PEM-structural validation: ASCII base64/armor only AND carries at least one
-/// BEGIN/END pair (tls-auth static keys use "BEGIN OpenVPN Static key V1").
-/// Anything else (e.g. raw directive text smuggled into a block) is rejected —
-/// this closes the config-injection channel through re-emitted blocks.
+/// Validate a PEM header/footer `<LABEL>` inside `-----BEGIN <LABEL>-----` or
+/// `-----END <LABEL>-----`: 1..=64 ASCII alphanumeric, space, or single hyphen
+/// characters (e.g. `CERTIFICATE`, `PRIVATE KEY`, `RSA PRIVATE KEY`,
+/// `EC PRIVATE KEY`, `ENCRYPTED PRIVATE KEY`, `OpenVPN Static key V1`), with
+/// no leading/trailing whitespace and no consecutive hyphens (`--`).
+fn is_valid_pem_label(label: &str) -> bool {
+    (1..=64).contains(&label.len())
+        && label.trim() == label
+        && !label.contains("--")
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+}
+
+/// Strict PEM/OpenVPN-static-key body validation:
+/// - Rejects any `<` or `>` anywhere in the body (defense-in-depth against tag breakout).
+/// - Every non-empty line MUST be either:
+///   1. A canonical `-----BEGIN <LABEL>-----` / `-----END <LABEL>-----` boundary,
+///   2. Strict hex (`[0-9a-fA-F]{1,128}`, no spaces) inside an `OpenVPN Static key V1` block, OR
+///   3. Strict Base64 (`[A-Za-z0-9+/=]{1,128}`, no spaces) inside a standard PEM block.
+/// - Every `BEGIN <LABEL>` must have at least one data line and close with a matching
+///   `END <LABEL>`, and no lines are permitted outside `BEGIN..END` boundaries.
 fn is_pemish_body(body: &str) -> bool {
-    let all_ascii = body
-        .lines()
-        .all(|l| l.is_empty() || l.bytes().all(|b| b.is_ascii_graphic() || b == b' ' || b == b'#'));
-    all_ascii && body.contains("-----BEGIN ") && body.contains("-----END ")
+    if body.contains('<') || body.contains('>') {
+        return false;
+    }
+    let mut open_label: Option<&str> = None;
+    let mut current_has_data = false;
+    let mut completed_blocks = 0usize;
+
+    for line in body.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            let Some(label) = rest.strip_suffix("-----") else {
+                return false;
+            };
+            if open_label.is_some() || !is_valid_pem_label(label) {
+                return false;
+            }
+            open_label = Some(label);
+            current_has_data = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("-----END ") {
+            let Some(label) = rest.strip_suffix("-----") else {
+                return false;
+            };
+            if !is_valid_pem_label(label) || open_label != Some(label) || !current_has_data {
+                return false;
+            }
+            open_label = None;
+            completed_blocks += 1;
+            continue;
+        }
+
+        // Data line: must sit inside an open BEGIN..END block, carry 1..=128 bytes,
+        // and contain zero whitespace — strict hex for OpenVPN static keys, strict
+        // Base64 (or hex subset) otherwise.
+        let Some(label) = open_label else {
+            return false;
+        };
+        if !(1..=128).contains(&line.len()) {
+            return false;
+        }
+        let valid_data = if label.eq_ignore_ascii_case("OpenVPN Static key V1") {
+            line.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            line.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        };
+        if !valid_data {
+            return false;
+        }
+        current_has_data = true;
+    }
+
+    open_label.is_none() && completed_blocks >= 1
 }
 
 // Which directives may carry multiple space-separated arguments that we accept.
@@ -267,60 +335,61 @@ pub fn parse_ovpn_config(input: &str) -> Result<OvpnConfig, OvpnParseError> {
     let mut cert = Option::<Zeroizing<String>>::None;
     let mut key = Option::<Zeroizing<String>>::None;
 
-    // Inline-block scanning state.
+    // Inline-block scanning state (inline blocks in OpenVPN never nest).
     let mut current_block: Option<&'static str> = None;
     let mut block_buf = String::new();
-    let mut depth = 0usize;
 
     let mut lines = input.lines().enumerate();
 
     while let Some((idx, raw)) = lines.next() {
-        let line = raw.split('#').next().unwrap_or("").split(';').next().unwrap_or("");
-        let line = line.trim();
-        if line.is_empty() {
+        // Inside an allowed inline block: handle BEFORE mid-line comment splitting
+        // so `</ca> # ...` or `</ca>;...` can never disguise a malformed close tag.
+        // Full-line `#` / `;` comments (e.g. `# 2048 bit OpenVPN static key`) are
+        // skipped and omitted from the canonical re-emitted block.
+        if let Some(block_name) = current_block {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed == format!("</{block_name}>") {
+                let body = std::mem::take(&mut block_buf);
+                if !is_pemish_body(&body) || body.len() > MAX_BLOCK_BYTES {
+                    return Err(OvpnParseError::BadBlock(block_name));
+                }
+                match block_name {
+                    "ca" => ca = Some(Zeroizing::new(body)),
+                    "cert" => cert = Some(Zeroizing::new(body)),
+                    "key" => key = Some(Zeroizing::new(body)),
+                    "tls-auth" | "tls-crypt" => {
+                        let prot = if block_name == "tls-auth" {
+                            TlsProtection::TlsAuth
+                        } else {
+                            TlsProtection::TlsCrypt
+                        };
+                        if tls_block.is_some() {
+                            return Err(OvpnParseError::DuplicateDirective("tls-auth/tls-crypt"));
+                        }
+                        tls_block = Some((prot, Zeroizing::new(body)));
+                    }
+                    _ => unreachable!(),
+                }
+                current_block = None;
+                continue;
+            }
+            // Any other line inside an inline block containing `<` or `>` (including
+            // `</ca> x`, `</ca>\tfoo`, `</ca >`, nested `<ca>`, or cross-tags) is an
+            // immediate parse error so OpenVPN's tag-prefix matcher can never break out.
+            if trimmed.contains('<') || trimmed.contains('>') {
+                return Err(OvpnParseError::BadBlock(block_name));
+            }
+            block_buf.push_str(trimmed);
+            block_buf.push('\n');
             continue;
         }
 
-        // Inside an allowed inline block: collect until matching close tag.
-        if let Some(block_name) = current_block {
-            if line == format!("</{block_name}>") || line == format!("</{block_name} >") {
-                depth -= 1;
-                if depth == 0 {
-                    let body = std::mem::take(&mut block_buf);
-                    if !is_pemish_body(&body) || body.len() > MAX_BLOCK_BYTES {
-                        return Err(OvpnParseError::BadBlock(block_name));
-                    }
-                    match block_name {
-                        "ca" => ca = Some(Zeroizing::new(body)),
-                        "cert" => cert = Some(Zeroizing::new(body)),
-                        "key" => key = Some(Zeroizing::new(body)),
-                        "tls-auth" | "tls-crypt" => {
-                            let prot = if block_name == "tls-auth" {
-                                TlsProtection::TlsAuth
-                            } else {
-                                TlsProtection::TlsCrypt
-                            };
-                            if tls_block.is_some() {
-                                return Err(OvpnParseError::DuplicateDirective("tls-auth/tls-crypt"));
-                            }
-                            tls_block = Some((prot, Zeroizing::new(body)));
-                        }
-                        _ => unreachable!(),
-                    }
-                    current_block = None;
-                    continue;
-                }
-                // Nested close handled by depth guard above.
-                continue;
-            }
-            if line.starts_with('<') && line.ends_with('>') {
-                depth += 1;
-                if depth > MAX_BLOCK_DEPTH {
-                    return Err(OvpnParseError::BadBlock(block_name));
-                }
-            }
-            block_buf.push_str(line);
-            block_buf.push('\n');
+        let line = raw.split('#').next().unwrap_or("").split(';').next().unwrap_or("");
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
 
@@ -337,7 +406,6 @@ pub fn parse_ovpn_config(input: &str) -> Result<OvpnConfig, OvpnParseError> {
                 other => return Err(OvpnParseError::UnknownBlock(other.to_string())),
             };
             current_block = Some(block_name);
-            depth = 1;
             continue;
         }
 
@@ -1002,5 +1070,167 @@ mod tests {
     #[test]
     fn empty_input_rejected() {
         assert!(matches!(parse_ovpn_config(""), Err(OvpnParseError::Empty)));
+    }
+
+    // ---- F-201 inline-block tag-breakout & PEM hardening tests --------------
+
+    #[test]
+    fn rejects_trailing_garbage_on_closing_tag_plugin_breakout() {
+        let evil_ca = "<ca>\n-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END CERTIFICATE-----\n</ca> x\nplugin /tmp/evil.so\n</ca>\n";
+        let cfg = format!(
+            "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{evil_ca}{CERT}{KEY}"
+        );
+        assert_eq!(parse_ovpn_config(&cfg).unwrap_err(), OvpnParseError::BadBlock("ca"));
+    }
+
+    #[test]
+    fn rejects_tab_trailing_garbage_on_closing_tag_log_preload_breakout() {
+        let evil_ca = "<ca>\n-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END CERTIFICATE-----\n</ca>\tfoo\nlog /etc/ld.so.preload\n</ca>\n";
+        let cfg = format!(
+            "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{evil_ca}{CERT}{KEY}"
+        );
+        assert_eq!(parse_ovpn_config(&cfg).unwrap_err(), OvpnParseError::BadBlock("ca"));
+    }
+
+    #[test]
+    fn rejects_comment_suffixed_closing_tag_and_angle_brackets_in_all_blocks() {
+        for (tag, header) in [
+            ("ca", "CERTIFICATE"),
+            ("cert", "CERTIFICATE"),
+            ("key", "PRIVATE KEY"),
+            ("tls-auth", "OpenVPN Static key V1"),
+            ("tls-crypt", "OpenVPN Static key V1"),
+        ] {
+            let data = if tag.starts_with("tls-") {
+                "e68bd664c43b37d6d0f9cb2c4b5d8ab8"
+            } else {
+                "MIIBszCCAVmgAwIBAgIUXo6Y"
+            };
+            for bad_line in [
+                format!("</{tag}> x"),
+                format!("</{tag}>\tfoo"),
+                format!("</{tag} >"),
+                format!("</{tag}> # comment"),
+                format!("</{tag}>;plugin /tmp/evil.so"),
+                format!("<{tag}>"),
+                "<other>".to_string(),
+                "MIIB<tag>".to_string(),
+            ] {
+                let evil_block = format!(
+                    "<{tag}>\n-----BEGIN {header}-----\n{data}\n-----END {header}-----\n{bad_line}\nplugin /tmp/evil.so\n</{tag}>\n"
+                );
+                let cfg = match tag {
+                    "ca" => format!(
+                        "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{evil_block}{CERT}{KEY}"
+                    ),
+                    "cert" => format!(
+                        "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{CA}{evil_block}{KEY}"
+                    ),
+                    "key" => format!(
+                        "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{CA}{CERT}{evil_block}"
+                    ),
+                    _ => format!(
+                        "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{CA}{CERT}{KEY}{evil_block}"
+                    ),
+                };
+                assert_eq!(
+                    parse_ovpn_config(&cfg).unwrap_err(),
+                    OvpnParseError::BadBlock(tag),
+                    "failed to reject {bad_line:?} inside <{tag}>"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_nested_inline_blocks() {
+        let nested_ca = "<ca>\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END CERTIFICATE-----\n</ca>\nplugin /tmp/evil.so\n</ca>\n";
+        let cfg = format!(
+            "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n{nested_ca}{CERT}{KEY}"
+        );
+        assert_eq!(parse_ovpn_config(&cfg).unwrap_err(), OvpnParseError::BadBlock("ca"));
+    }
+
+    #[test]
+    fn rejects_spaces_directives_and_malformed_boundaries_inside_pem_blocks() {
+        for bad_body in [
+            // Directive with spaces inside BEGIN..END
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\nplugin /tmp/evil.so\n-----END CERTIFICATE-----",
+            // Space-separated base64 tokens
+            "-----BEGIN CERTIFICATE-----\nMIIB szCC\n-----END CERTIFICATE-----",
+            // Legacy OpenSSL Proc-Type header with spaces/colons
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END RSA PRIVATE KEY-----",
+            // Bare directive text outside BEGIN..END (even base64-alphabet single token)
+            "float\n-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END CERTIFICATE-----\nnobind",
+            // Mismatched BEGIN/END labels
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y\n-----END PRIVATE KEY-----",
+            // Empty PEM body
+            "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+            // Unclosed BEGIN
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUXo6Y",
+            // Non-hex inside OpenVPN Static key V1
+            "-----BEGIN OpenVPN Static key V1-----\nMIIBszCCAVmgAwIBAgIUXo6Y+/\n-----END OpenVPN Static key V1-----",
+        ] {
+            let cfg = format!(
+                "client\ndev tun\nproto udp\nremote vpn.example.net 1194\ndhcp-option DNS 10.8.0.1\n<ca>\n{bad_body}\n</ca>\n{CERT}{KEY}"
+            );
+            assert_eq!(
+                parse_ovpn_config(&cfg).unwrap_err(),
+                OvpnParseError::BadBlock("ca"),
+                "should have rejected bad PEM body: {bad_body}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_pem_chains_key_labels_and_static_keys_with_comments() {
+        let chained_ca = "<ca>\n\
+            # Root CA\n\
+            ; Intermediate CA follows\n\
+            -----BEGIN CERTIFICATE-----\n\
+            MIIBszCCAVmgAwIBAgIUXo6Y5FevW1bGpT3KqC2KDRJZW0kwCgYIKoZIzj0EAwIw\n\
+            -----END CERTIFICATE-----\n\
+            -----BEGIN CERTIFICATE-----\n\
+            MIICszCCAVmgAwIBAgIUXo6Y5FevW1bGpT3KqC2KDRJZW0kwCgYIKoZIzj0EAwIw==\n\
+            -----END CERTIFICATE-----\n\
+            </ca>\n";
+        for key_label in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            let key_blk = format!(
+                "<key>\n-----BEGIN {key_label}-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvHfG7CbFh4K2Qa==\n-----END {key_label}-----\n</key>\n"
+            );
+            let tls_auth = "<tls-auth>\n\
+                # 2048 bit OpenVPN static key\n\
+                ; generated by openvpn --genkey\n\
+                -----BEGIN OpenVPN Static key V1-----\n\
+                e68bd664c43b37d6d0f9cb2c4b5d8ab8\n\
+                0123456789abcdefABCDEF0123456789\n\
+                -----END OpenVPN Static key V1-----\n\
+                </tls-auth>\n";
+            let cfg = format!(
+                "client\ndev tun\nproto udp\nremote vpn.example.net 1194\nkey-direction 1\n\
+                 dhcp-option DNS 10.8.0.1\n{chained_ca}{CERT}{key_blk}{tls_auth}"
+            );
+            let parsed = parse_ovpn_config(&cfg)
+                .unwrap_or_else(|e| panic!("valid config with {key_label} failed: {e:?}"));
+            // Comments are stripped from the stored PEM bodies.
+            assert!(!parsed.ca_block().contains('#'));
+            assert!(!parsed.ca_block().contains(';'));
+            let (prot, tls_body) = parsed.tls_auth_or_crypt().expect("tls-auth present");
+            assert_eq!(prot, TlsProtection::TlsAuth);
+            assert!(!tls_body.contains('#'));
+            assert!(!tls_body.contains(';'));
+        }
+
+        // Committed corpus fixtures must both parse cleanly.
+        let udp_corpus = include_str!("../tests/fixtures/ovpn/xeovo-udp.ovpn");
+        let tcp_corpus = include_str!("../tests/fixtures/ovpn/xeovo-tcp.ovpn");
+        parse_ovpn_config(udp_corpus).expect("xeovo-udp.ovpn must parse");
+        parse_ovpn_config(tcp_corpus).expect("xeovo-tcp.ovpn must parse");
     }
 }

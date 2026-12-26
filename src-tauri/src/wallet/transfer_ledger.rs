@@ -267,18 +267,18 @@ impl GrantLedger {
 
     /// Atomically reserve `amount_atomic` against a grant (step 1 of reserve-then-commit).
     /// Reaps a stale reservation first, then asserts — in order, with distinct errors —
-    /// that the grant exists, is armed, belongs to the resident identity, hasn't expired,
-    /// is under its fill cap, is within the per-tx cap, and fits the remaining budget
-    /// (spent + reserved + amount ≤ budget). On success bumps reserved + fills and stamps
-    /// the reservation time. Concurrent calls serialize on the ledger mutex, so the second
-    /// caller sees the first's reservation and is rejected — no over-spend.
-    pub fn reserve(
+    /// that the grant exists, is armed, belongs to the resident identity, matches
+    /// `expected_account` (when provided), hasn't expired, is under its fill cap, is
+    /// within the per-tx cap, and fits the remaining budget (`spent + reserved + amount ≤ budget`).
+    /// Returns the grant's authoritative `account_index`.
+    pub fn reserve_for_account(
         &mut self,
         id: &str,
         amount_atomic: u64,
         active_identity: Option<&str>,
+        expected_account: Option<u32>,
         now_ms: i64,
-    ) -> Result<(), String> {
+    ) -> Result<u32, String> {
         // Reject a zero-amount reserve: it moves no funds but consumes a `fills`
         // slot, so a compromised renderer could spam zero relays to burn the fill
         // cap and disable the grant (a DoS, not a fund leak). Mirrors the per-tx > 0
@@ -292,7 +292,7 @@ impl GrantLedger {
         // persist() calls off the &mut borrow of the grant.
         enum Outcome {
             Expired,
-            Ok,
+            Ok(u32),
         }
         let outcome = {
             let g = self
@@ -306,6 +306,14 @@ impl GrantLedger {
             // else a grant could spend from a different identity's funds.
             if active_identity != Some(g.identity_id.as_str()) {
                 return Err("resident spend key does not belong to this grant's wallet".to_string());
+            }
+            if let Some(req_acct) = expected_account {
+                if req_acct != g.account_index {
+                    return Err(format!(
+                        "grant account mismatch: requested account #{req_acct}, grant is armed for account #{}",
+                        g.account_index
+                    ));
+                }
             }
             let deadline = g
                 .expires_at_ms
@@ -324,7 +332,7 @@ impl GrantLedger {
             {
                 return Err("amount exceeds the remaining budget".to_string());
             } else {
-                Outcome::Ok
+                Outcome::Ok(g.account_index)
             }
         };
 
@@ -336,16 +344,29 @@ impl GrantLedger {
                 self.persist();
                 Err("grant expired".to_string())
             }
-            Outcome::Ok => {
+            Outcome::Ok(acct) => {
                 if let Some(g) = self.grants.get_mut(id) {
                     g.reserved_atomic = g.reserved_atomic.saturating_add(amount_atomic);
                     g.fills = g.fills.saturating_add(1);
                     g.reserved_at_ms = now_ms;
                 }
                 self.persist();
-                Ok(())
+                Ok(acct)
             }
         }
+    }
+
+    /// Atomically reserve `amount_atomic` against a grant without caller-supplied
+    /// account pinning (uses the grant's own `account_index`).
+    pub fn reserve(
+        &mut self,
+        id: &str,
+        amount_atomic: u64,
+        active_identity: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.reserve_for_account(id, amount_atomic, active_identity, None, now_ms)
+            .map(|_| ())
     }
 
     /// Undo a reservation whose relay never broadcast (mirror of `reserve`): return
@@ -392,6 +413,12 @@ impl GrantLedger {
             g.armed = false;
         }
         self.persist();
+    }
+
+    /// Completely clear every grant in memory and delete the on-disk ledger (`duress_wipe_all`).
+    pub fn wipe_all(&mut self) {
+        self.grants.clear();
+        let _ = crate::paths::remove_confined_file(&self.path);
     }
 
     /// Read a grant's terms after healing stale reservations + expiry (so the UI/daemon
@@ -741,5 +768,42 @@ mod tests {
             "reserved must never exceed budget"
         );
         assert_eq!(s.reserved_atomic, budget);
+    }
+
+    #[test]
+    fn reserve_for_account_enforces_grant_account_isolation() {
+        let mut l = temp_ledger();
+        l.arm(
+            "g2".into(),
+            "alice".into(),
+            2,
+            10 * XMR,
+            1 * XMR,
+            5,
+            1_000_000,
+            0,
+        )
+        .unwrap();
+
+        // Mismatching requested account (0 vs armed 2) must fail without consuming a fill or budget.
+        let err = l
+            .reserve_for_account("g2", 1 * XMR, Some("alice"), Some(0), 1)
+            .unwrap_err();
+        assert!(err.contains("account mismatch"), "{err}");
+        let s = l.status("g2", 1).unwrap();
+        assert_eq!(s.fills, 0);
+        assert_eq!(s.reserved_atomic, 0);
+
+        // Matching account (Some(2)) and unpinned (None) both succeed and return account 2.
+        assert_eq!(
+            l.reserve_for_account("g2", 1 * XMR, Some("alice"), Some(2), 2)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            l.reserve_for_account("g2", 1 * XMR, Some("alice"), None, 3)
+                .unwrap(),
+            2
+        );
     }
 }

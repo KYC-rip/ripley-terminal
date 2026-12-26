@@ -30,6 +30,7 @@
     "allow-browser-embed-navigate",
     "allow-browser-embed-zoom",
     "allow-browser-embed-visible",
+    "allow-browser-embed-history",
     "allow-browser-embed-close",
     "allow-browser-embed-deliver-xmr402",
     "allow-xapp-open",
@@ -125,6 +126,7 @@
     "allow-migration-lan-stop",
     "allow-migration-lan-fetch",
     "allow-migration-lan-apply",
+    "allow-duress-wipe-all",
     "notification:default"
   ]
 }

@@ -542,6 +542,23 @@ mod tests {
         let s = MgmtState::parse(">STATE:1660000000,CONNECTED,SUCCESS,,,");
         assert_eq!(s.tun_local_v4, None);
     }
+
+    #[test]
+    fn runtime_conf_serializes_canonical_inline_blocks_and_reparses() {
+        let raw = include_str!("../tests/fixtures/ovpn/xeovo-udp.ovpn");
+        let parsed = crate::parser_ovpn::parse_ovpn_config(raw).expect("fixture parses");
+        let rendered = build_runtime_conf(&parsed, "203.0.113.9".parse().unwrap());
+        assert!(rendered.contains("<ca>\n-----BEGIN CERTIFICATE-----\n"));
+        assert!(rendered.contains("\n-----END CERTIFICATE-----\n</ca>\n"));
+        assert!(rendered.contains("<tls-auth>\n-----BEGIN OpenVPN Static key V1-----\n"));
+        assert!(rendered.contains("\n-----END OpenVPN Static key V1-----\n</tls-auth>\n"));
+        assert!(!rendered.contains("# 2048 bit"));
+        // Runtime conf pins `dev ripley0`; swap to user-facing `dev tun` to verify
+        // every emitted directive and inline block round-trips through `parse_ovpn_config`.
+        let user_shaped = rendered.replace(&format!("dev {IFACE}\n"), "dev tun\n");
+        crate::parser_ovpn::parse_ovpn_config(&user_shaped)
+            .expect("canonical runtime conf blocks must round-trip through strict parser");
+    }
 }
 
 // ---- runtime conf builder + Linux spawn (part of Step 3/4) -----------------
@@ -589,20 +606,17 @@ pub fn build_runtime_conf(
     if let Some(kd) = cfg.key_direction_emitted() {
         let _ = writeln!(t, "key-direction {kd}");
     }
-    // PEM bodies are re-emitted WITH their <ca>/<cert>/<key> wrappers: the
-    // parser stores raw block interiors; OpenVPN requires the tags.
-    let _ = writeln!(t, "<ca>\n{}</ca>", cfg.ca_block());
-    let _ = writeln!(t, "<cert>\n{}</cert>", cfg.cert_block());
-    let _ = writeln!(t, "<key>\n{}</key>", cfg.key_block());
+    // PEM bodies are re-emitted WITH canonical <tag>\n{trimmed_body}\n</tag>\n
+    // wrappers: the parser stores validated block interiors only.
+    let _ = writeln!(t, "<ca>\n{}\n</ca>", cfg.ca_block().trim());
+    let _ = writeln!(t, "<cert>\n{}\n</cert>", cfg.cert_block().trim());
+    let _ = writeln!(t, "<key>\n{}\n</key>", cfg.key_block().trim());
     if let Some((prot, body)) = cfg.tls_auth_or_crypt() {
-        match prot {
-            crate::parser_ovpn::TlsProtection::TlsAuth => {
-                let _ = write!(t, "<tls-auth>\n{}</tls-auth>\n", body);
-            }
-            crate::parser_ovpn::TlsProtection::TlsCrypt => {
-                let _ = write!(t, "<tls-crypt>\n{}</tls-crypt>\n", body);
-            }
-        }
+        let tag = match prot {
+            crate::parser_ovpn::TlsProtection::TlsAuth => "tls-auth",
+            crate::parser_ovpn::TlsProtection::TlsCrypt => "tls-crypt",
+        };
+        let _ = writeln!(t, "<{tag}>\n{}\n</{tag}>", body.trim());
     }
     Zeroizing::new(t)
 }

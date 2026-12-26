@@ -7,11 +7,27 @@ use tauri::{AppHandle, Manager};
 use crate::agent::{gateway, AgentGatewayState};
 use crate::wallet::WalletState;
 
-fn mask_key(k: &str) -> String {
-    if k.len() <= 4 {
+pub(crate) fn mask_key(k: &str) -> String {
+    let char_count = k.chars().count();
+    if char_count <= 4 {
         return "RG-…".to_string();
     }
-    format!("RG-…{}", &k[k.len() - 4..])
+    let tail: String = k.chars().skip(char_count.saturating_sub(4)).collect();
+    format!("RG-…{tail}")
+}
+
+pub(crate) fn validate_gateway_port(raw: &serde_json::Value) -> Result<u16, String> {
+    let v = raw
+        .as_u64()
+        .ok_or_else(|| "Invalid port: must be an integer in 1024..=65535".to_string())?;
+    let port = u16::try_from(v)
+        .map_err(|_| format!("Invalid port {v}: must be in 1024..=65535"))?;
+    if !(1024..=65535).contains(&port) {
+        return Err(format!(
+            "Invalid port {port}: must be an unprivileged port in 1024..=65535"
+        ));
+    }
+    Ok(port)
 }
 
 async fn status_json(app: &AppHandle) -> serde_json::Value {
@@ -58,8 +74,10 @@ pub async fn agent_gateway_set_config(
     if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
         cfg.enabled = v;
     }
-    if let Some(v) = patch.get("port").and_then(|v| v.as_u64()) {
-        cfg.port = v as u16;
+    if let Some(raw_port) = patch.get("port") {
+        if !raw_port.is_null() {
+            cfg.port = validate_gateway_port(raw_port)?;
+        }
     }
     // boundGrantId is nullable: an explicit null clears it (back to read-only).
     if patch.get("boundGrantId").is_some() {
@@ -85,8 +103,6 @@ pub async fn agent_gateway_set_config(
     if cfg.enabled && (!running || port_changed) {
         if running && port_changed {
             gateway::stop(&app).await;
-            // Give the accept loop a beat to drop the old listener before re-binding.
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
         gateway::start(app.clone()).await?;
     } else if !cfg.enabled && running {
@@ -105,4 +121,45 @@ pub async fn agent_gateway_rotate_key(app: AppHandle) -> Result<serde_json::Valu
     gw.set_config(cfg.clone()).await;
     gateway::persist_config(&app, &cfg)?;
     Ok(json!({ "apiKey": cfg.api_key }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_key_is_utf8_char_safe() {
+        assert_eq!(mask_key(""), "RG-…");
+        assert_eq!(mask_key("abcd"), "RG-…");
+        assert_eq!(mask_key("🔑🔑🔑🔑"), "RG-…");
+        assert_eq!(mask_key("RG-0123456789ABCDEF"), "RG-…CDEF");
+        // Multi-byte UTF-8 characters near the end must never panic on byte boundaries.
+        assert_eq!(mask_key("RG-αβγδε"), "RG-…βγδε");
+        assert_eq!(mask_key("key-with-emoji-🔑🔒"), "RG-…i-🔑🔒");
+    }
+
+    #[test]
+    fn validate_gateway_port_enforces_unprivileged_u16_range() {
+        assert_eq!(validate_gateway_port(&json!(1024)).unwrap(), 1024);
+        assert_eq!(validate_gateway_port(&json!(38084)).unwrap(), 38084);
+        assert_eq!(validate_gateway_port(&json!(65535)).unwrap(), 65535);
+
+        // Reject 0, < 1024, > 65535, negative, float, and string inputs.
+        for bad in [
+            json!(0),
+            json!(1),
+            json!(80),
+            json!(1023),
+            json!(65536),
+            json!(70000),
+            json!(-1),
+            json!(38084.5),
+            json!("38084"),
+        ] {
+            assert!(
+                validate_gateway_port(&bad).is_err(),
+                "expected port {bad} to be rejected"
+            );
+        }
+    }
 }

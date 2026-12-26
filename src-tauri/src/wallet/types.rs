@@ -61,6 +61,8 @@ pub struct PreparedTx {
     #[serde(rename = "txMetadata")]
     pub tx_metadata: Vec<u8>,
     pub destinations: Vec<TxDestination>,
+    #[serde(rename = "accountIndex", default)]
+    pub account_index: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

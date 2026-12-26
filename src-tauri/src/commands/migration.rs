@@ -2,10 +2,17 @@
 //!
 //! Zero-cloud, zero-CLI device-to-device transfer of all Monero vaults + synced `.cache`
 //! files + identities + XMR402/swap metadata + portable `ros-kv` records.
+//!
+//! FUND SAFETY (F-207):
+//! - Never granted in `ros_remote.json` (local/OTA verified bundle & Android only).
+//! - Exporting, starting a LAN transfer, importing an archive, and applying a LAN transfer
+//!   each require an explicit native OS confirmation dialog (`tauri_plugin_dialog`) that
+//!   renderer JavaScript cannot spoof or bypass.
 
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::migration::{self, LanFetchedTransfer, LanSessionInfo, MigrationPreview};
 use crate::wallet::WalletState;
@@ -25,6 +32,37 @@ fn check_origin(webview: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+/// Mandatory OS-level user confirmation gate for sovereign migration exports & imports.
+/// Runs on a blocking worker thread so the async executor is never stalled while waiting.
+async fn confirm_migration_dialog(
+    app: &AppHandle,
+    title: &'static str,
+    message: &'static str,
+    approve_label: &'static str,
+) -> Result<(), String> {
+    let handle = app.clone();
+    let approved = tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                approve_label.into(),
+                "Cancel".into(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .map_err(|_| "migration confirmation worker failed".to_string())?;
+
+    if approved {
+        Ok(())
+    } else {
+        Err(format!("{title} cancelled"))
+    }
+}
+
 #[tauri::command]
 pub async fn migration_export_bundle(
     app: AppHandle,
@@ -32,6 +70,13 @@ pub async fn migration_export_bundle(
     passphrase: String,
 ) -> Result<Value, String> {
     check_origin(&webview)?;
+    confirm_migration_dialog(
+        &app,
+        "Export Device Migration Archive",
+        "Export ALL encrypted wallets, seeds, Nostr keys, Mail, Vault items, and settings into a .ripley-migrate archive?\n\nAnyone with this file and its passphrase can access your accounts. Only continue if you personally initiated this export.",
+        "Export Archive",
+    )
+    .await?;
     let data_dir = crate::paths::data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let bundle = migration::pack_bundle(&data_dir)?;
@@ -75,6 +120,13 @@ pub async fn migration_import_bundle(
     passphrase: String,
 ) -> Result<MigrationPreview, String> {
     check_origin(&webview)?;
+    confirm_migration_dialog(
+        &app,
+        "Import Device Migration Archive",
+        "Import this .ripley-migrate archive onto this device?\n\nExisting wallets with matching IDs and RipleyOS state on this device will be overwritten by the imported bundle. Only continue if you trust this archive.",
+        "Import Bundle",
+    )
+    .await?;
     if let Some(ws) = app.try_state::<WalletState>() {
         ws.lock().await;
     }
@@ -98,6 +150,13 @@ pub async fn migration_lan_start(
     webview: WebviewWindow,
 ) -> Result<LanSessionInfo, String> {
     check_origin(&webview)?;
+    confirm_migration_dialog(
+        &app,
+        "Start LAN Device Migration",
+        "Start a local Wi-Fi transfer of ALL encrypted wallets, seeds, Nostr keys, and RipleyOS data?\n\nAnyone who scans the displayed QR code on your local network can receive this device bundle. Only continue if you personally initiated this transfer.",
+        "Start LAN Transfer",
+    )
+    .await?;
     let data_dir = crate::paths::data_dir(&app)?;
     migration::start_managed_lan_sender(&data_dir).await
 }
@@ -125,6 +184,13 @@ pub async fn migration_lan_apply(
     transfer_id: String,
 ) -> Result<MigrationPreview, String> {
     check_origin(&webview)?;
+    confirm_migration_dialog(
+        &app,
+        "Apply LAN Device Migration",
+        "Apply the staged LAN device migration onto this device?\n\nVerify the 6-character SAS verification code matches your source device before approving. Existing matching wallets and RipleyOS state on this device will be overwritten.",
+        "Apply Migration",
+    )
+    .await?;
     if let Some(ws) = app.try_state::<WalletState>() {
         ws.lock().await;
     }
