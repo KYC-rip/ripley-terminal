@@ -481,7 +481,7 @@ export function TransactionLedger({ txs, subaddresses = [] }: TransactionLedgerP
                               {tx.paymentId && (
                                 <div className="space-y-1">
                                   <label className="text-xs text-xmr-dim uppercase font-black tracking-widest block">Payment_ID</label>
-                                  <span className="text-[11px] font-mono font-black break-all">{tx.paymentId}</span>
+                                  <span className="text-[11px] font-mono font-black break-all select-text">{tx.paymentId}</span>
                                 </div>
                               )}
                               {tx.doubleSpendSeen && (
@@ -504,7 +504,7 @@ export function TransactionLedger({ txs, subaddresses = [] }: TransactionLedgerP
                                   {isLoadingDetails[tx.id] && <Loader2 size={10} className="animate-spin text-xmr-green" />}
                                 </div>
                                 <div className="flex items-center gap-2 bg-xmr-surface border border-xmr-green/10 rounded-sm p-2">
-                                  <span className={`text-[10px] font-mono truncate max-w-[200px] ${!txKeys[tx.id] && !isLoadingDetails[tx.id] ? 'text-xmr-dim' : 'text-xmr-green'}`}>
+                                  <span className={`text-[10px] font-mono truncate max-w-[200px] select-text ${!txKeys[tx.id] && !isLoadingDetails[tx.id] ? 'text-xmr-dim' : 'text-xmr-green'}`}>
                                     {txKeys[tx.id] || (isLoadingDetails[tx.id] ? 'FETCHING...' : 'METADATA_NOT_STORED')}
                                   </span>
                                   {txKeys[tx.id] && (
@@ -525,7 +525,7 @@ export function TransactionLedger({ txs, subaddresses = [] }: TransactionLedgerP
                                 {txProofs[tx.id] ? (
                                   <div className="flex flex-col gap-2">
                                     <div className="bg-xmr-green/10 p-2 border border-xmr-green/20 rounded-sm">
-                                      <div className="text-[9px] font-mono text-xmr-green break-all leading-tight mb-2 opacity-80">
+                                      <div className="text-[9px] font-mono text-xmr-green break-all leading-tight mb-2 opacity-80 select-text">
                                         {txProofs[tx.id]}
                                       </div>
                                       <button

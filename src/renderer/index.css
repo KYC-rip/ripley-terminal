@@ -30,7 +30,7 @@
   --bg-panel: rgba(10, 10, 10, 0.9);
   --brand-color: #00ff41;
   --text-primary: #00ff41;
-  --text-dim: #00661a;
+  --text-dim: #3fbf6a;
   --text-accent: #ff6600;
   --border-color: #004d13;
   --skin-radius-sm: 2px;
@@ -46,7 +46,7 @@
   --bg-panel: rgba(10, 10, 10, 0.9);
   --brand-color: #00ff41;
   --text-primary: #00ff41;
-  --text-dim: #00661a;
+  --text-dim: #3fbf6a;
   --text-accent: #ff6600;
   --color-ghost: #a855f7;
   --border-color: #004d13;
@@ -254,6 +254,12 @@
   ::-webkit-scrollbar-thumb:hover {
     background: var(--brand-color);
   }
+}
+
+/* Clear, high-contrast keyboard focus indicator across all controls (overrides utility outline-none) */
+:focus-visible {
+  outline: 2px solid var(--brand-color) !important;
+  outline-offset: 2px;
 }
 
 .custom-scrollbar::-webkit-scrollbar {

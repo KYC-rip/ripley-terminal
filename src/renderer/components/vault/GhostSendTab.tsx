@@ -119,7 +119,8 @@ export function GhostSendTab({ onRequirePassword, onClose }: GhostSendTabProps) 
     const unlocked = parseFloat(balance.unlocked);
 
     if (amountToSpend > unlocked) {
-      alert(`INSUFFICIENT_FUNDS: Swap requires ${amountToSpend} XMR, but unlocked balance is ${balance.unlocked} XMR.`);
+      setGhostError(`INSUFFICIENT_FUNDS: Swap requires ${amountToSpend} XMR, but unlocked balance is ${balance.unlocked} XMR.`);
+      setGhostPhase('error');
       return;
     }
 
@@ -399,7 +400,7 @@ export function GhostSendTab({ onRequirePassword, onClose }: GhostSendTabProps) 
       )}
 
       {ghostPhase === 'complete' && (
-        <div className="py-12 flex flex-col items-center gap-4 text-center">
+        <div role="status" aria-live="polite" className="py-12 flex flex-col items-center gap-4 text-center">
           <CheckCircle2 size={48} className="text-xmr-green" />
           <div className="text-sm uppercase text-xmr-green font-black">Ghost Send Complete</div>
           <div className="text-[11px] text-xmr-dim uppercase">
@@ -424,7 +425,7 @@ export function GhostSendTab({ onRequirePassword, onClose }: GhostSendTabProps) 
       )}
 
       {ghostPhase === 'error' && (
-        <div className="py-12 flex flex-col items-center gap-4 text-center">
+        <div role="alert" aria-live="polite" className="py-12 flex flex-col items-center gap-4 text-center">
           <AlertTriangle size={48} className="text-xmr-error" />
           <div className="text-sm uppercase text-xmr-error font-black">Ghost Send Failed</div>
           <div className="text-[11px] text-xmr-dim">{ghostError}</div>

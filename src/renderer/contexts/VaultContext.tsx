@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { WalletService, Transaction } from '../services/walletService';
+import { confirmDialog } from '../utils/confirmDialog';
 
 export interface Identity { id: string; name: string; created: number; }
 export interface SubaddressInfo { index: number; address: string; label: string; balance: string; unlockedBalance: string; isUsed: boolean; }
@@ -54,7 +55,7 @@ export interface VaultContextType {
   lock: () => void;
   sendXmr: (address: string, amount: number, accountIndex?: number, priority?: number) => Promise<string | undefined>;
   sendMulti: (destinations: { address: string; amount: number }[], subaddrIndices?: number[], priority?: number) => Promise<string | undefined>;
-  purgeIdentity: (id: string) => Promise<void>;
+  purgeIdentity: (id: string, options?: { skipConfirm?: boolean }) => Promise<void>;
   switchIdentity: (id: string) => Promise<void>;
   refresh: () => Promise<void>;
   getFeeEstimates: () => Promise<{ fees: string[] } | undefined>;
@@ -613,7 +614,16 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     } catch (e) { console.warn('[Vault] Subaddress creation failed:', e); }
   }, [refresh]);
 
-  const purgeIdentity = useCallback(async (id: string) => {
+  const purgeIdentity = useCallback(async (id: string, options?: { skipConfirm?: boolean }) => {
+    if (!options?.skipConfirm) {
+      const targetName = identities.find(i => i.id === id)?.name || id;
+      const ok = await confirmDialog(
+        `PERMANENTLY ERASE local seed, keys, and vault files for [${targetName}]?\n\nThis action cannot be undone.`,
+        { title: '⚠️ BURN IDENTITY', kind: 'warning' }
+      );
+      if (!ok) return;
+    }
+
     try {
       // Always attempt to close the wallet via RPC first — the wallet-rpc process
       // holds a file lock on .keys files, preventing deletion
@@ -631,7 +641,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       location.reload();
     } catch (e: any) {
       addLog(`❌ PURGE_FAILED: ${e.message}`, 'error');
-      alert(`PURGE_FAILED: ${e.message}`);
+      throw e;
     }
   }, [identities, addLog]);
 

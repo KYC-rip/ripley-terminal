@@ -2274,13 +2274,17 @@ async fn doh_get(
                 .map_err(DohError::Endpoint)
         }
         _ => {
-            let resp = reqwest::Client::new()
+            static DOH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+            let client = DOH_CLIENT.get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .user_agent(concat!("ripley-terminal/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            });
+            let resp = client
                 .get(&url)
                 .header("Accept", "application/dns-message")
-                .header(
-                    "User-Agent",
-                    concat!("ripley-terminal/", env!("CARGO_PKG_VERSION")),
-                )
                 .timeout(Duration::from_secs(15))
                 .send()
                 .await

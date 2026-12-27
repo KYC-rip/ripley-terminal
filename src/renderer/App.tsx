@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Shield, Ghost, Lock, Settings, Sun, Moon, Monitor, Terminal as TerminalIcon, ChevronUp, ChevronDown, ChevronRight, X, RefreshCw, Download, Zap, Bot, ArrowDown, Maximize2, Minimize2, Copy, Check, Clock, Search, Network } from 'lucide-react';
+import { Shield, Ghost, Lock, Settings, Sun, Moon, Monitor, Terminal as TerminalIcon, ChevronUp, ChevronDown, ChevronRight, X, RefreshCw, Download, Zap, Bot, ArrowDown, Maximize2, Minimize2, Copy, Check, Clock, Search, Network, Menu } from 'lucide-react';
 import { useVault } from './hooks/useVault';
 import { useStats } from './hooks/useStats';
 import { useTheme } from './hooks/useTheme';
@@ -14,6 +14,37 @@ import { ExchangeView } from './components/ExchangeView';
 import { VpnView } from './components/VpnView';
 import { XMR402Modal } from './components/common/XMR402Modal';
 import { VaultProvider } from './contexts/VaultContext';
+
+const MemoHomeView = React.memo(HomeView);
+const MemoVaultView = React.memo(VaultView);
+const MemoExchangeView = React.memo(ExchangeView);
+const MemoVpnView = React.memo(VpnView);
+const MemoSettingsView = React.memo(SettingsView);
+const MemoAgentTab = React.memo(AgentTab);
+
+const formatUptime = (startTime: number) => {
+  const seconds = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
+  const h = Math.floor(seconds / 3600).toString().padStart(2, '0');
+  const m = Math.floor((seconds % 3600) / 60).toString().padStart(2, '0');
+  const s = (seconds % 60).toString().padStart(2, '0');
+  return `${h}:${m}:${s}`;
+};
+
+const Uptime = React.memo(function Uptime({ startTime, className }: { startTime: number; className?: string }) {
+  const [text, setText] = useState(() => formatUptime(startTime));
+  useEffect(() => {
+    const tick = () => {
+      if (!document.hidden) setText(formatUptime(startTime));
+    };
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [startTime]);
+  return <span className={className}>{text}</span>;
+});
 
 const SkinOverlay = ({ config }: { config: any }) => {
   if (!config?.skin_background) return null;
@@ -40,6 +71,7 @@ function MainApp() {
   const [consoleFilter, setConsoleFilter] = useState('');
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
   const [feedbackText, setFeedbackText] = useState('');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [appVersion, setAppVersion] = useState('1.0');
   const [isPackaged, setIsPackaged] = useState(true);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({ exchange: true, tools: true });
@@ -93,7 +125,18 @@ function MainApp() {
   const [uplink, setUplink] = useState<string>('SCANNING...');
   const [uplinkUrl, setUplinkUrl] = useState<string>('');
   const [sessionStartTime] = useState(Date.now());
-  const [uptime, setUptime] = useState('00:00:00');
+
+  const handleBurn = useCallback(() => {
+    void purgeIdentity(activeId).catch(() => {});
+  }, [purgeIdentity, activeId]);
+
+  const handleAuthPurge = useCallback((id: string) => {
+    void purgeIdentity(id, { skipConfirm: true }).catch(() => {});
+  }, [purgeIdentity]);
+
+  const handleCreateIdentity = useCallback((name: string) => {
+    void unlock('', name, '', 0);
+  }, [unlock]);
 
   const [updateBanner, setUpdateBanner] = useState<{ show: boolean; version: string; url: string } | null>(null);
 
@@ -193,21 +236,20 @@ function MainApp() {
   }, [isLocked, autoLockMinutes, lock, resetActivity]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      const seconds = Math.floor((Date.now() - sessionStartTime) / 1000);
-      const h = Math.floor(seconds / 3600).toString().padStart(2, '0');
-      const m = Math.floor((seconds % 3600) / 60).toString().padStart(2, '0');
-      const s = (seconds % 60).toString().padStart(2, '0');
-      setUptime(`${h}:${m}:${s}`);
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [sessionStartTime]);
-
-  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && showConsole) {
-        setShowConsole(false);
-        return;
+      if (e.key === 'Escape') {
+        if (showFeedbackModal) {
+          setShowFeedbackModal(false);
+          return;
+        }
+        if (mobileNavOpen) {
+          setMobileNavOpen(false);
+          return;
+        }
+        if (showConsole) {
+          setShowConsole(false);
+          return;
+        }
       }
 
       if (!appConfig?.shortcuts || isLocked) return;
@@ -260,7 +302,7 @@ function MainApp() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showConsole, appConfig, isLocked, lock, setView, vault]);
+  }, [showConsole, showFeedbackModal, mobileNavOpen, appConfig, isLocked, lock, setView, vault]);
 
   useEffect(() => {
     const fetchStatus = async () => {
@@ -389,8 +431,8 @@ function MainApp() {
             identities={identities}
             activeId={activeId}
             onSwitchIdentity={switchIdentity}
-            onCreateIdentity={(name) => unlock('', name, '', 0)}
-            onPurgeIdentity={purgeIdentity}
+            onCreateIdentity={handleCreateIdentity}
+            onPurgeIdentity={handleAuthPurge}
             logs={logs}
           />
         </div>
@@ -402,9 +444,10 @@ function MainApp() {
 
   const toggleGroup = (g: string) => setExpandedGroups(prev => ({ ...prev, [g]: !prev[g] }));
 
-  const NavButton = ({ id, label, icon: Icon, badge, compact }: any) => (
+  const NavButton = ({ id, label, icon: Icon, badge }: any) => (
     <button
-      onClick={() => setView(id)}
+      type="button"
+      onClick={() => { setView(id); setMobileNavOpen(false); }}
       className={`w-full flex items-center justify-between px-5 py-3 border-l-2 transition-all cursor-pointer group ${view === id ? 'bg-xmr-green/5 border-xmr-green text-xmr-green' : 'border-transparent text-xmr-dim hover:text-xmr-green hover:bg-xmr-green/5'}`}
     >
       <div className="flex items-center gap-3">
@@ -437,15 +480,34 @@ function MainApp() {
   };
 
   return (
-    <div className="flex h-screen bg-xmr-base text-xmr-green font-mono relative overflow-hidden select-none transition-colors duration-300">
+    <div className="flex h-screen bg-xmr-base text-xmr-green font-mono relative overflow-hidden transition-colors duration-300">
       <SkinOverlay config={appConfig} />
       <style>{` .scanline-overlay { background: linear-gradient(to bottom, transparent 50%, rgba(0, 77, 19, var(--scanline-opacity, 0)) 50%); background-size: 100% 4px; pointer-events: none; z-index: 100; display: block; } `}</style>
       <div className="fixed inset-0 scanline-overlay pointer-events-none z-[100]"></div>
 
-      <aside className="w-56 shrink-0 flex flex-col border-r border-xmr-border/40 bg-xmr-surface backdrop-blur-xl z-50" style={{ WebkitAppRegion: 'drag' } as any}>
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs md:hidden"
+          onClick={() => setMobileNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside
+        className={`fixed inset-y-0 left-0 w-56 shrink-0 flex flex-col border-r border-xmr-border/40 bg-xmr-surface backdrop-blur-xl z-50 select-none transition-transform duration-200 md:static md:translate-x-0 ${mobileNavOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        style={{ WebkitAppRegion: 'drag' } as any}
+      >
         {/* ─── Header ─── */}
-        <div className="px-5 pt-6 pb-5 mt-3 flex flex-col items-center gap-2.5" style={{ WebkitAppRegion: 'no-drag' } as any}>
-          <div className="relative group cursor-pointer" onClick={() => setView('home')}>
+        <div className="relative px-5 pt-6 pb-5 mt-3 flex flex-col items-center gap-2.5" style={{ WebkitAppRegion: 'no-drag' } as any}>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            aria-label="Close navigation menu"
+            className="md:hidden absolute top-2 right-3 p-1.5 text-xmr-dim hover:text-xmr-green cursor-pointer"
+          >
+            <X size={16} />
+          </button>
+          <div className="relative group cursor-pointer" onClick={() => { setView('home'); setMobileNavOpen(false); }}>
             <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" className="w-12 h-12 drop-shadow-[0_0_12px_rgba(0,255,65,0.4)] overflow-visible transition-transform duration-500 ease-in-out group-hover:scale-[1.15]">
               <defs>
                 <mask id="cutMask">
@@ -474,7 +536,7 @@ function MainApp() {
           <div
             className="mx-3 mt-1 p-3 bg-gradient-to-br from-xmr-green/10 to-transparent border border-xmr-border/30 rounded-sm cursor-pointer hover:border-xmr-green/30 transition-all"
             style={{ WebkitAppRegion: 'no-drag' } as any}
-            onClick={() => setView('vault')}
+            onClick={() => { setView('vault'); setMobileNavOpen(false); }}
           >
             <div className="text-[8px] font-bold uppercase tracking-[0.25em] text-xmr-dim mb-1">Total Portfolio</div>
             <div className="font-[var(--font-display)] text-base font-black text-xmr-green leading-tight">
@@ -502,7 +564,8 @@ function MainApp() {
             <NavButton id="vpn" label="VPN" icon={Network} />
           </NavGroup>
           <button
-            onClick={() => { setShowFeedbackModal(true); setFeedbackText(''); }}
+            type="button"
+            onClick={() => { setShowFeedbackModal(true); setFeedbackText(''); setMobileNavOpen(false); }}
             className="w-full flex items-center gap-2.5 px-5 py-2.5 border-l-2 border-transparent text-xmr-dim hover:text-xmr-accent hover:bg-xmr-accent/5 transition-all cursor-pointer group"
           >
             <RefreshCw size={15} className="opacity-50 group-hover:opacity-100 group-hover:animate-spin-slow" />
@@ -572,21 +635,31 @@ function MainApp() {
               <div className={`w-1 h-1 rounded-full ${status === 'SYNCING' || status === 'READY' ? 'bg-xmr-accent animate-pulse' : 'bg-xmr-green'}`} />
               {status === 'SYNCING' || status === 'READY' ? `SYNC ${syncPercent ? syncPercent.toFixed(0) + '%' : ''}` : status}
             </span>
-            <span className="text-xmr-dim/60">{uptime}</span>
+            <Uptime startTime={sessionStartTime} className="text-xmr-dim/80" />
           </div>
         </div>
       </aside>
 
       <div className="flex-grow flex flex-col min-w-0 bg-transparent relative z-10">
-        <header className="h-14 flex items-center justify-end px-8 border-b border-xmr-border/20 bg-xmr-surface/80 backdrop-blur-md shrink-0" style={{ WebkitAppRegion: 'drag' } as any}>
-          <div className="flex gap-6 text-[10px] font-black uppercase tracking-[0.2em]" style={{ WebkitAppRegion: 'no-drag' } as any}>
-            <span className="flex items-center gap-2 text-xmr-dim">SESSION: <span className="text-xmr-green opacity-80 font-black">{uptime}</span></span>
+        <header className="h-14 flex items-center justify-between md:justify-end px-4 md:px-8 border-b border-xmr-border/20 bg-xmr-surface/80 backdrop-blur-md shrink-0 select-none" style={{ WebkitAppRegion: 'drag' } as any}>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            aria-label="Open navigation menu"
+            aria-expanded={mobileNavOpen}
+            className="md:hidden p-2 -ml-1 border border-xmr-border/40 text-xmr-green hover:bg-xmr-green/10 transition-colors cursor-pointer"
+            style={{ WebkitAppRegion: 'no-drag' } as any}
+          >
+            <Menu size={18} />
+          </button>
+          <div className="flex gap-3 md:gap-6 text-[10px] font-black uppercase tracking-[0.15em] md:tracking-[0.2em]" style={{ WebkitAppRegion: 'no-drag' } as any}>
+            <span className="hidden sm:flex items-center gap-2 text-xmr-dim">SESSION: <Uptime startTime={sessionStartTime} className="text-xmr-green opacity-80 font-black" /></span>
             <span className="flex items-center gap-2 text-xmr-dim">XMR: <span className="text-xmr-accent font-black">${stats?.price.street || '---.--'}</span></span>
             <span className="flex items-center gap-2 text-xmr-dim">POOL: <span className={(stats?.network.mempool || 0) > 50 ? "text-orange-500" : "text-xmr-green"}>{stats?.network.mempool ?? '--'} TXs</span></span>
           </div>
         </header>
 
-        <main className="flex-grow overflow-y-auto p-10 custom-scrollbar relative transition-colors duration-300">
+        <main className="flex-grow overflow-y-auto p-4 sm:p-6 md:p-10 custom-scrollbar relative transition-colors duration-300">
           <div className={`absolute top-0 left-0 w-full h-32 bg-gradient-to-b from-xmr-green/5 to-transparent pointer-events-none`}></div>
 
           {isInitializing ? (
@@ -635,13 +708,13 @@ function MainApp() {
                   </div>
                 )}
 
-              <div className={view === 'home' ? 'block' : 'hidden'}><HomeView setView={setView} stats={stats} loading={statsLoading} /></div>
-                <div className={view === 'vault' ? 'block' : 'hidden'}><VaultView setView={setView} vault={vault} handleBurn={() => purgeIdentity(activeId)} appConfig={appConfig} /></div>
-                <div className={view === 'exchange' ? 'block' : 'hidden'}><ExchangeView localXmrAddress={address} /></div>
-                <div className={view === 'vpn' ? 'block' : 'hidden'}><VpnView /></div>
+              <div className={view === 'home' ? 'block' : 'hidden'}><MemoHomeView setView={setView} stats={stats} loading={statsLoading} /></div>
+              <div className={view === 'vault' ? 'block' : 'hidden'}><MemoVaultView setView={setView} vault={vault} handleBurn={handleBurn} appConfig={appConfig} /></div>
+              <div className={view === 'exchange' ? 'block' : 'hidden'}><MemoExchangeView localXmrAddress={address} /></div>
+              <div className={view === 'vpn' ? 'block' : 'hidden'}><MemoVpnView /></div>
 
-              <div className={view === 'settings' ? 'block' : 'hidden'}><SettingsView /></div>
-                <div className={view === 'agent' ? 'block' : 'hidden'}><AgentTab /></div>
+              <div className={view === 'settings' ? 'block' : 'hidden'}><MemoSettingsView /></div>
+              <div className={view === 'agent' ? 'block' : 'hidden'}><MemoAgentTab /></div>
             </>
           )}
         </main>
@@ -718,40 +791,54 @@ function MainApp() {
           </>
         )}
 
-        <footer className="h-8 border-t border-xmr-border/10 px-8 flex justify-between items-center text-[10px] font-black text-xmr-dim uppercase tracking-widest shrink-0 bg-xmr-surface/80 backdrop-blur-md">
-          <div className="flex items-center gap-4">
-            <button onClick={() => setShowConsole(!showConsole)} className={`flex items-center gap-1.5 transition-all cursor-pointer ${showConsole ? 'text-xmr-green' : 'text-xmr-dim hover:text-xmr-green'}`}><TerminalIcon size={10} /><span className="font-mono font-black tracking-tighter">CONSOLE</span>{showConsole ? <ChevronDown size={10} /> : <ChevronUp size={10} />}</button>
+        <footer className="h-8 border-t border-xmr-border/10 px-3 md:px-8 flex justify-between items-center text-[10px] font-black text-xmr-dim uppercase tracking-widest shrink-0 bg-xmr-surface/80 backdrop-blur-md">
+          <div className="flex items-center gap-3 md:gap-4 min-w-0">
+            <button type="button" onClick={() => setShowConsole(!showConsole)} className={`flex items-center gap-1.5 transition-all cursor-pointer select-none ${showConsole ? 'text-xmr-green' : 'text-xmr-dim hover:text-xmr-green'}`}><TerminalIcon size={10} /><span className="font-mono font-black tracking-tighter">CONSOLE</span>{showConsole ? <ChevronDown size={10} /> : <ChevronUp size={10} />}</button>
             <span className="opacity-20">|</span>
-            <div className="flex items-center gap-1">
-              <span>ID:</span>
+            <div className="flex items-center gap-1 min-w-0">
+              <span className="select-none">ID:</span>
               <AddressDisplay address={address} truncate length={12} className="text-xmr-dim" />
             </div>
           </div>
-          <div className="flex gap-4">
+          <div className="flex gap-4 shrink-0 select-none">
             <span className="animate-pulse flex items-center gap-1">
               <div className={`w-1 h-1 rounded-full ${isSyncing ? 'bg-xmr-accent' : 'bg-xmr-green'}`}></div>
               {isSyncing ? 'Sync_In_Progress' : 'System_Operational'}
             </span>
-            <span className="opacity-75">© 2026 kyc.rip // ripley_terminal_v{appVersion}</span>
+            <span className="hidden sm:inline opacity-75">© 2026 kyc.rip // ripley_terminal_v{appVersion}</span>
           </div>
         </footer>
         {showFeedbackModal && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm animate-in fade-in duration-300">
-            <div className="w-[500px] bg-xmr-base border border-xmr-accent/30 p-8 shadow-2xl relative animate-in zoom-in-95 duration-300">
-              <button onClick={() => setShowFeedbackModal(false)} className="absolute top-4 right-4 text-xmr-dim hover:text-xmr-accent transition-colors">
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-300"
+            onClick={(e) => { if (e.target === e.currentTarget) setShowFeedbackModal(false); }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="feedback-modal-title"
+              className="w-full max-w-[500px] mx-4 bg-xmr-base border border-xmr-accent/30 p-6 sm:p-8 shadow-2xl relative animate-in zoom-in-95 duration-300"
+            >
+              <button
+                type="button"
+                aria-label="Close feedback modal"
+                onClick={() => setShowFeedbackModal(false)}
+                className="absolute top-4 right-4 text-xmr-dim hover:text-xmr-accent transition-colors cursor-pointer"
+              >
                 <X size={20} />
               </button>
 
               <div className="flex items-center gap-3 mb-6">
                 <RefreshCw size={24} className="text-xmr-accent" />
                 <div>
-                  <h2 className="text-xl font-black uppercase tracking-tighter text-xmr-accent italic leading-none">Transmission_Input</h2>
+                  <h2 id="feedback-modal-title" className="text-xl font-black uppercase tracking-tighter text-xmr-accent italic leading-none">Transmission_Input</h2>
                   <p className="text-[10px] text-xmr-dim uppercase font-black tracking-widest mt-1">Found a bug? Want a feature? Report it.</p>
                 </div>
               </div>
 
               <textarea
                 autoFocus
+                aria-label="Feedback message"
                 value={feedbackText}
                 onChange={(e) => setFeedbackText(e.target.value)}
                 placeholder="TYPE_YOUR_TACTICAL_FEEDBACK_HERE..."
@@ -760,6 +847,7 @@ function MainApp() {
 
               <div className="mt-6 flex gap-4">
                 <button
+                  type="button"
                   onClick={() => {
                     const template = encodeURIComponent(`Hi @XBToshi, I have a feedback for Ripley Terminal:\n\n"${feedbackText}"\n\n#kycrip #privacy #RipleyTerminal`);
                     window.api.openExternal(`https://x.com/intent/tweet?text=${template}`);
@@ -771,6 +859,7 @@ function MainApp() {
                   <RefreshCw size={16} /> Submit_To_Uplink
                 </button>
                 <button
+                  type="button"
                   onClick={() => setShowFeedbackModal(false)}
                   className="px-6 py-4 border border-xmr-border text-xmr-dim font-black uppercase text-xs tracking-widest hover:border-xmr-green hover:text-xmr-green transition-all cursor-pointer"
                 >

@@ -14,29 +14,12 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+use crate::commands::config::CallerWebview;
 use crate::migration::{self, LanFetchedTransfer, LanSessionInfo, MigrationPreview};
 use crate::wallet::WalletState;
 
-#[cfg(target_os = "android")]
-type CallerWebview = tauri::WebviewWindow;
-#[cfg(not(target_os = "android"))]
-type CallerWebview = tauri::Webview;
-
-#[cfg(target_os = "android")]
 fn check_origin(webview: &CallerWebview) -> Result<(), String> {
-    crate::require_local(webview)
-}
-
-#[cfg(not(target_os = "android"))]
-fn check_origin(webview: &CallerWebview) -> Result<(), String> {
-    // Only main / ros webviews may invoke migration — never child embeds (ros-embed / xapp).
-    // Uses `tauri::Webview` (not `WebviewWindow`) because attaching a child embed makes
-    // `window.is_webview_window()` false in Tauri v2, which would reject `WebviewWindow` args.
-    if matches!(webview.label(), "main" | "ros") {
-        Ok(())
-    } else {
-        Err("Migration is only allowed from the primary RipleyOS window".into())
-    }
+    crate::commands::config::require_trusted_local_webview(webview, "Migration")
 }
 
 /// Mandatory OS-level user confirmation gate for sovereign migration exports & imports.
@@ -177,10 +160,18 @@ pub async fn migration_lan_stop(webview: CallerWebview) -> Result<Value, String>
 
 #[tauri::command]
 pub async fn migration_lan_fetch(
+    app: AppHandle,
     webview: CallerWebview,
     uri: String,
 ) -> Result<LanFetchedTransfer, String> {
     check_origin(&webview)?;
+    confirm_migration_dialog(
+        &app,
+        "Fetch LAN Device Migration",
+        "Connect to the scanned local network address to download an encrypted device migration bundle?\n\nOnly continue if you personally scanned this QR code from your other device.",
+        "Fetch Bundle",
+    )
+    .await?;
     migration::fetch_and_stage_lan(&uri).await
 }
 

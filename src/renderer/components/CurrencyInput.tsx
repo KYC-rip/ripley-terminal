@@ -102,10 +102,15 @@ export function CurrencyInput({
     }
   }, [animate]);
 
-  // Handle Modal Open/Close
+  // Handle Modal Open/Close + Escape key
   useEffect(() => {
     if (isModalOpen) {
       document.body.style.overflow = 'hidden';
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') setIsModalOpen(false);
+      };
+      window.addEventListener('keydown', onKeyDown);
 
       requestAnimationFrame(() => {
         setTimeout(() => {
@@ -113,6 +118,11 @@ export function CurrencyInput({
           setIsListReady(true);
         }, 10);
       });
+
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        document.body.style.overflow = '';
+      };
     } else {
       document.body.style.overflow = '';
       // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -156,15 +166,20 @@ export function CurrencyInput({
 
   const modalContent = (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-xmr-base/90 backdrop-blur-md animate-in fade-in duration-200 p-4">
-      <div className="absolute inset-0" onClick={() => setIsModalOpen(false)}></div>
+      <div className="absolute inset-0" onClick={() => setIsModalOpen(false)} aria-hidden="true"></div>
 
-      <div className="relative w-full max-w-sm bg-xmr-base border border-xmr-green/50 shadow-[0_0_50px_rgba(0,255,65,0.1)] rounded-sm overflow-hidden flex flex-col max-h-[70vh] animate-in zoom-in-95 duration-200 z-10">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="currency-select-modal-title"
+        className="relative w-full max-w-sm bg-xmr-base border border-xmr-green/50 shadow-[0_0_50px_rgba(0,255,65,0.1)] rounded-sm overflow-hidden flex flex-col max-h-[70vh] animate-in zoom-in-95 duration-200 z-10"
+      >
         {/* Header */}
         <div className="p-4 border-b border-xmr-border flex justify-between items-center bg-xmr-surface">
-          <h3 className="font-bold text-xmr-green tracking-[0.2em] text-sm flex items-center gap-2">
+          <h3 id="currency-select-modal-title" className="font-bold text-xmr-green tracking-[0.2em] text-sm flex items-center gap-2">
             <Search size={14} /> SELECT_ASSET
           </h3>
-          <button onClick={() => setIsModalOpen(false)} className="text-xmr-dim hover:text-xmr-error transition-colors">
+          <button type="button" aria-label="Close asset selector" onClick={() => setIsModalOpen(false)} className="text-xmr-dim hover:text-xmr-error transition-colors cursor-pointer">
             <X size={20} />
           </button>
         </div>
@@ -174,6 +189,7 @@ export function CurrencyInput({
           <input
             ref={searchRef}
             autoFocus
+            aria-label="Search assets"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             placeholder="SEARCH (Ticker, Name)..."
@@ -313,11 +329,13 @@ export function CurrencyInput({
         )}
       </div>
 
-      {error && (
-        <div className="text-xmr-error text-xs mt-2 pl-1 font-bold animate-pulse flex items-center gap-1">
-          !!! {error}
-        </div>
-      )}
+      <div role="alert" aria-live="polite">
+        {error && (
+          <div className="text-xmr-error text-xs mt-2 pl-1 font-bold animate-pulse flex items-center gap-1">
+            !!! {error}
+          </div>
+        )}
+      </div>
 
       {isModalOpen && createPortal(modalContent, document.body)}
     </div>

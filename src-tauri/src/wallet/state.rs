@@ -29,8 +29,8 @@ pub struct OwnedOutput {
 }
 
 /// Stable per-output identifier: "hextxid:index_in_transaction". Unique because
-/// (txid, output index) is unique on-chain. Used for spent/frozen sets and as
-/// the synthetic key image surfaced to the UI (a real key image needs output
+/// (txid, output index) is unique on-chain. Used for JSON cache serialization and
+/// as the synthetic key image surfaced to the UI (a real key image needs output
 /// private-key derivation, which monero-oxide doesn't expose).
 pub fn output_id(o: &WalletOutput) -> String {
     format!(
@@ -38,6 +38,99 @@ pub fn output_id(o: &WalletOutput) -> String {
         hex::encode(o.transaction()),
         o.index_in_transaction()
     )
+}
+
+/// Fixed-size, zero-allocation output key `(tx_hash, index_in_transaction)` for hot-path
+/// `spent` / `frozen` membership checks in `balances()` / `compute_balance()`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct OutputKey(pub [u8; 32], pub u64);
+
+impl OutputKey {
+    #[inline]
+    pub(crate) fn from_output(o: &WalletOutput) -> Self {
+        Self(o.transaction(), o.index_in_transaction() as u64)
+    }
+
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        let (hex_tx, idx_str) = id.split_once(':')?;
+        if hex_tx.len() != 64 {
+            return None;
+        }
+        let mut tx = [0u8; 32];
+        hex::decode_to_slice(hex_tx, &mut tx).ok()?;
+        let idx = idx_str.parse::<u64>().ok()?;
+        Some(Self(tx, idx))
+    }
+
+    pub(crate) fn to_id_string(self) -> String {
+        format!("{}:{}", hex::encode(self.0), self.1)
+    }
+}
+
+/// Set of output identifiers indexed by fixed-size `OutputKey` so hot-path checks
+/// (`contains_output`) perform zero heap allocations and zero hex encoding, while
+/// preserving 100% serialized JSON compatibility (including non-canonical test IDs).
+#[derive(Default, Clone, Debug)]
+struct OutputIdSet {
+    keys: HashSet<OutputKey>,
+    fallback_raw: HashSet<String>,
+}
+
+impl OutputIdSet {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn contains_output(&self, o: &WalletOutput) -> bool {
+        self.keys.contains(&OutputKey::from_output(o))
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        if let Some(k) = OutputKey::parse(id) {
+            self.keys.contains(&k)
+        } else {
+            self.fallback_raw.contains(id)
+        }
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if let Some(k) = OutputKey::parse(&id) {
+            self.keys.insert(k)
+        } else {
+            self.fallback_raw.insert(id)
+        }
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.fallback_raw.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len() + self.fallback_raw.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.fallback_raw.is_empty()
+    }
+
+    fn to_vec(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend(self.keys.iter().copied().map(OutputKey::to_id_string));
+        out.extend(self.fallback_raw.iter().cloned());
+        out
+    }
+}
+
+impl FromIterator<String> for OutputIdSet {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        let mut set = Self::new();
+        for id in iter {
+            set.insert(id);
+        }
+        set
+    }
 }
 
 /// wallet2's defaults (Monero GUI/CLI, Feather, Cake, Monerujo): watch this many
@@ -463,6 +556,9 @@ struct WalletInner {
     scanner: Option<Scanner>,
     /// True for watch-only vaults (no spend key exists; signing is impossible).
     view_only: bool,
+    /// Cached Argon2id-derived RIPA2 cache key on Android (zeroized on lock/duress/drop).
+    #[cfg(target_os = "android")]
+    ripa2_key: Option<storage::Ripa2Key>,
 
     // Subaddress tracking
     // Next unused subaddress MINOR index per account (major account index → next minor).
@@ -480,9 +576,9 @@ struct WalletInner {
     /// Output ids spent by a broadcast tx (excluded from balance/coin-control/
     /// input-selection until a rescan reconfirms). Fixes the balance over-count
     /// where spent outputs lingered in scanned_outputs.
-    spent: HashSet<String>,
+    spent: OutputIdSet,
     /// Frozen output ids (coin control), persisted.
-    frozen: HashSet<String>,
+    frozen: OutputIdSet,
     /// Broadcast transactions, for outgoing history.
     sent: Vec<storage::SentTx>,
     /// First block not yet scanned WITH the spend key (see OutputCache). Moved only by
@@ -538,13 +634,15 @@ impl WalletInner {
             mnemonic: None,
             scanner: None,
             view_only: false,
+            #[cfg(target_os = "android")]
+            ripa2_key: None,
             subaddress_next: std::collections::HashMap::from([(0u32, 1u32)]),
             subaddress_labels: vec![],
             scanned_outputs: vec![],
             #[cfg(target_os="android")] android_chain:None,
             #[cfg(target_os="android")] android_chain_verified:false,
-            spent: HashSet::new(),
-            frozen: HashSet::new(),
+            spent: OutputIdSet::new(),
+            frozen: OutputIdSet::new(),
             sent: vec![],
             spends_checked: None,
             pending_spends: HashMap::new(),
@@ -596,8 +694,8 @@ impl WalletInner {
             android_chain: None,
             scan_height: self.scan_height,
             outputs: cached_outputs,
-            spent: self.spent.iter().cloned().collect(),
-            frozen: self.frozen.iter().cloned().collect(),
+            spent: self.spent.to_vec(),
+            frozen: self.frozen.to_vec(),
             sent: self.sent.clone(),
             spends_checked_height: self.spends_checked,
         }
@@ -618,7 +716,7 @@ impl WalletInner {
         let spent_otks: HashSet<[u8; 32]> = self
             .scanned_outputs
             .iter()
-            .filter(|o| self.spent.contains(&output_id(&o.output)))
+            .filter(|o| self.spent.contains_output(&o.output))
             .map(|o| o.output.key().compress().to_bytes())
             .collect();
 
@@ -655,7 +753,7 @@ impl WalletInner {
             let spent_otks: HashSet<[u8; 32]> = self
                 .scanned_outputs
                 .iter()
-                .filter(|o| self.spent.contains(&output_id(&o.output)))
+                .filter(|o| self.spent.contains_output(&o.output))
                 .map(|o| o.output.key().compress().to_bytes())
                 .collect();
             if self.offline_staged.values().any(|e| {
@@ -728,11 +826,12 @@ impl WalletInner {
         self.scanned_outputs
             .iter()
             .filter(|o| {
-                let id = output_id(&o.output);
-                if self.spent.contains(&id)
-                    || self.frozen.contains(&id)
-                    || reserved_ids.contains(&id)
+                if self.spent.contains_output(&o.output)
+                    || self.frozen.contains_output(&o.output)
                 {
+                    return false;
+                }
+                if !reserved_ids.is_empty() && reserved_ids.contains(&output_id(&o.output)) {
                     return false;
                 }
                 if reserved_otks.contains(&o.output.key().compress().to_bytes()) {
@@ -846,13 +945,12 @@ impl WalletInner {
             if acct != account_index {
                 continue;
             }
-            let id = output_id(&o.output);
-            if self.spent.contains(&id) {
+            if self.spent.contains_output(&o.output) {
                 continue;
             }
             let amt = o.output.commitment().amount;
             total = total.saturating_add(amt);
-            if self.frozen.contains(&id) {
+            if self.frozen.contains_output(&o.output) {
                 continue;
             }
             let mature = tip >= o.height.saturating_add(10);
@@ -981,7 +1079,9 @@ impl WalletState {
       cache.sent.retain(|s|s.height<from || !s.tx_key.is_empty());
       cache.scan_height=from;
       crate::android_chain::validate_retained(from,chain.floor,chain.retained_from.ok_or("Missing retained floor")?,&chain.anchors)?;
-      storage::android_save_cache_for_network(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,w.password.as_deref().ok_or("Locked")?)?;
+      let key=w.ripa2_key.clone().or_else(||w.password.as_deref().map(storage::Ripa2Key::derive_new)).ok_or("Locked")?;
+      storage::android_save_cache_for_network_with_key(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,&key)?;
+      if w.ripa2_key.is_none(){w.ripa2_key=Some(key);}
       // Disk first, under exclusive lock: no saver can commit an older snapshot.
       w.scanned_outputs.retain(|o|o.height<from);w.spent=cache.spent.into_iter().collect();w.sent=cache.sent;
       w.android_chain=cache.android_chain;w.scan_height=from;w.android_chain_verified=true;
@@ -1024,7 +1124,9 @@ impl WalletState {
       chain.retained_from=Some(chain.anchors.first().unwrap().0);
       cache.scan_height=height.checked_add(1).ok_or("Height overflow")?;
       crate::android_chain::validate_retained(cache.scan_height,chain.floor,chain.retained_from.ok_or("Missing retained floor")?,&chain.anchors)?;
-      storage::android_save_cache_for_network(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,w.password.as_deref().ok_or("Locked")?)?;
+      let key=w.ripa2_key.clone().or_else(||w.password.as_deref().map(storage::Ripa2Key::derive_new)).ok_or("Locked")?;
+      storage::android_save_cache_for_network_with_key(&w.data_dir,w.active_identity.as_deref().ok_or("No wallet")?,w.network,&cache,&key)?;
+      if w.ripa2_key.is_none(){w.ripa2_key=Some(key);}
       let before=w.subaddress_next.clone();
       for output in fresh{if let Some(s)=output.subaddress(){note_used_index(&mut w,s.account(),s.address());}w.scanned_outputs.push(OwnedOutput{output,height,timestamp});}
       let growth=window_growth(&before,&w.subaddress_next);if let Some(s)=w.scanner.as_mut(){register_indices(s,&growth);}
@@ -1128,16 +1230,22 @@ impl WalletState {
         // Load and decrypt wallet file
         let wallet_data = storage::load_wallet(&inner.data_dir, identity_id, password)?;
         #[cfg(target_os = "android")]
-        let mut android_cache = storage::android_load_cache_for_network(&inner.data_dir, identity_id, inner.network, password)?;
+        let (mut android_cache, android_ripa2_key) =
+            storage::android_load_cache_for_network_with_key(
+                &inner.data_dir,
+                identity_id,
+                inner.network,
+                password,
+            )?;
         #[cfg(target_os = "android")]
         if let Some(cache) = android_cache.as_mut() {
             if upgrade_desktop_cache_for_android(cache, wallet_data.scan_height) {
-                storage::android_save_cache_for_network(
+                storage::android_save_cache_for_network_with_key(
                     &inner.data_dir,
                     identity_id,
                     inner.network,
                     cache,
-                    password,
+                    &android_ripa2_key,
                 )?;
             }
         }
@@ -1284,6 +1392,10 @@ impl WalletState {
         inner.is_locked = false;
         inner.active_identity = Some(identity_id.to_string());
         inner.password = Some(password.to_string());
+        #[cfg(target_os = "android")]
+        {
+            inner.ripa2_key = Some(android_ripa2_key);
+        }
         inner.scan_height = wallet_data.scan_height;
         inner.accounts = accounts;
         inner.subaddress_next = subaddress_next;
@@ -1449,10 +1561,21 @@ impl WalletState {
             .try_into()
             .map_err(|_| "Seed entropy must be 32 bytes".to_string())?;
         let (spend_key, _view_key) = keys::keys_from_entropy(&entropy)?;
+        #[cfg(target_os = "android")]
+        let ripa2_key = {
+            let pw = password.to_string();
+            tokio::task::spawn_blocking(move || storage::Ripa2Key::derive_new(&pw))
+                .await
+                .map_err(|_| "Android cache key derivation failed".to_string())?
+        };
         let mut inner = self.inner.write().await;
         inner.spend_key = Some(spend_key);
         inner.is_locked = false;
         inner.password = Some(password.to_string());
+        #[cfg(target_os = "android")]
+        {
+            inner.ripa2_key = Some(ripa2_key);
+        }
         Ok(())
     }
 
@@ -1516,6 +1639,19 @@ impl WalletState {
         storage::save_wallet(&data_dir, identity_id, &wallet_data, new_password)?;
         if inner.active_identity.as_deref() == Some(identity_id) && inner.password.is_some() {
             inner.password = Some(new_password.to_string());
+            #[cfg(target_os = "android")]
+            {
+                let new_key = storage::Ripa2Key::derive_new(new_password);
+                let cache = inner.cache_snapshot();
+                storage::android_save_cache_for_network_with_key(
+                    &data_dir,
+                    identity_id,
+                    inner.network,
+                    &cache,
+                    &new_key,
+                )?;
+                inner.ripa2_key = Some(new_key);
+            }
         }
         Ok(())
     }
@@ -1601,6 +1737,10 @@ impl WalletState {
         }
         inner.mnemonic = None;
         inner.password = None;
+        #[cfg(target_os = "android")]
+        {
+            inner.ripa2_key = None;
+        }
         log::info!("Wallet soft-locked — spend key zeroed; view-only background sync continues");
     }
 
@@ -1646,6 +1786,7 @@ impl WalletState {
         inner.inflight_spends.clear();
         #[cfg(target_os = "android")]
         {
+            inner.ripa2_key = None;
             inner.android_chain = None;
             inner.android_chain_verified = false;
         }
@@ -1699,14 +1840,13 @@ impl WalletState {
         // Dedupe by output id (txid:index). Re-scanning a block (e.g. a re-race or a
         // restart overlapping the same range) would otherwise add the same output
         // twice and inflate the balance. output_id is unique per real output.
-        let mut existing: HashSet<String> = inner
+        let mut existing: HashSet<OutputKey> = inner
             .scanned_outputs
             .iter()
-            .map(|o| output_id(&o.output))
+            .map(|o| OutputKey::from_output(&o.output))
             .collect();
         for output in outputs {
-            let id = output_id(&output);
-            if existing.insert(id) {
+            if existing.insert(OutputKey::from_output(&output)) {
                 // The real change output just arrived — drop its optimistic credit
                 // so the balance isn't double-counted (now counted via this output).
                 inner
@@ -1835,11 +1975,12 @@ impl WalletState {
             .scanned_outputs
             .iter()
             .filter(|o| {
-                let id = output_id(&o.output);
-                if inner.spent.contains(&id)
-                    || inner.frozen.contains(&id)
-                    || reserved_ids.contains(&id)
+                if inner.spent.contains_output(&o.output)
+                    || inner.frozen.contains_output(&o.output)
                 {
+                    return false;
+                }
+                if !reserved_ids.is_empty() && reserved_ids.contains(&output_id(&o.output)) {
                     return false;
                 }
                 if reserved_otks.contains(&o.output.key().compress().to_bytes()) {
@@ -1920,11 +2061,10 @@ impl WalletState {
             .scanned_outputs
             .iter()
             .map(|o| {
-                let id = output_id(&o.output);
                 (
                     o.clone(),
-                    inner.spent.contains(&id),
-                    inner.frozen.contains(&id),
+                    inner.spent.contains_output(&o.output),
+                    inner.frozen.contains_output(&o.output),
                 )
             })
             .collect()
@@ -2126,17 +2266,16 @@ impl WalletState {
         };
         let mut newly_spent = Vec::new();
         for o in &inner.scanned_outputs {
-            let id = output_id(&o.output);
-            if inner.spent.contains(&id) {
+            if inner.spent.contains_output(&o.output) {
                 continue;
             }
             if input_key_images.contains(&output_key_image(&spend_key, &o.output)) {
-                newly_spent.push(id);
+                newly_spent.push(OutputKey::from_output(&o.output));
             }
         }
         let count = newly_spent.len();
-        for id in newly_spent {
-            inner.spent.insert(id);
+        for key in newly_spent {
+            inner.spent.keys.insert(key);
         }
         count
     }
@@ -2262,7 +2401,7 @@ impl WalletState {
         inner
             .scanned_outputs
             .iter()
-            .filter(|o| !inner.spent.contains(&output_id(&o.output)))
+            .filter(|o| !inner.spent.contains_output(&o.output))
             .map(|o| {
                 (
                     output_id(&o.output),
@@ -2350,6 +2489,10 @@ impl WalletState {
         inner.scanner = None;
         inner.mnemonic = None;
         inner.password = None;
+        #[cfg(target_os = "android")]
+        {
+            inner.ripa2_key = None;
+        }
         inner.active_identity = None;
         inner.scanned_outputs.clear();
         inner.spent.clear();
@@ -2627,8 +2770,7 @@ impl WalletState {
         let mut totals: std::collections::HashMap<u32, (u64, u64)> =
             std::collections::HashMap::new();
         for o in &inner.scanned_outputs {
-            let id = output_id(&o.output);
-            if inner.spent.contains(&id) {
+            if inner.spent.contains_output(&o.output) {
                 continue;
             }
             let (acct, minor) = match o.output.subaddress() {
@@ -2647,7 +2789,7 @@ impl WalletState {
                 monero_oxide::transaction::Timelock::Block(b) => (tip as usize) >= b,
                 monero_oxide::transaction::Timelock::Time(t) => now >= t,
             };
-            if !inner.frozen.contains(&id) && mature && timelock_ok {
+            if !inner.frozen.contains_output(&o.output) && mature && timelock_ok {
                 entry.1 = entry.1.saturating_add(amt);
             }
         }
@@ -2717,24 +2859,104 @@ impl WalletState {
     }
 
     /// `save_output_cache`, reporting a failure instead of only logging it.
+    /// Snapshots under the read lock, drops it immediately, and performs encryption
+    /// + atomic fsync inside `tokio::task::spawn_blocking` (reusing the cached
+    /// Argon2id `Ripa2Key` on Android) so Tokio async workers are never blocked.
     pub async fn save_output_cache_checked(&self) -> Result<(), String> {
-        let inner = self.inner.read().await;
-        if let Some(identity_id) = &inner.active_identity {
-            let cache = inner.cache_snapshot();
-            #[cfg(not(target_os = "android"))]
-            storage::save_output_cache_for_network(&inner.data_dir, identity_id, inner.network, &cache)?;
-            #[cfg(target_os = "android")]
-            storage::android_save_cache_for_network(&inner.data_dir, identity_id, inner.network, &cache,
-                inner.password.as_deref().ok_or("Android cache is locked")?)?;
-            log::info!(
-                "Output cache saved: {} outputs at height {}",
-                cache.outputs.len(),
-                cache.scan_height
-            );
-            Ok(())
-        } else {
-            Err("no active wallet".to_string())
+        #[cfg(target_os = "android")]
+        let (data_dir, identity_id, network, cache, ripa2_key, fallback_pw) = {
+            let inner = self.inner.read().await;
+            let Some(identity_id) = inner.active_identity.clone() else {
+                return Err("no active wallet".to_string());
+            };
+            let key = inner.ripa2_key.clone();
+            let pw = if key.is_none() {
+                Some(
+                    inner
+                        .password
+                        .clone()
+                        .ok_or_else(|| "Android cache is locked".to_string())?,
+                )
+            } else {
+                None
+            };
+            (
+                inner.data_dir.clone(),
+                identity_id,
+                inner.network,
+                inner.cache_snapshot(),
+                key,
+                pw,
+            )
+        };
+        #[cfg(not(target_os = "android"))]
+        let (data_dir, identity_id, network, cache) = {
+            let inner = self.inner.read().await;
+            let Some(identity_id) = inner.active_identity.clone() else {
+                return Err("no active wallet".to_string());
+            };
+            (
+                inner.data_dir.clone(),
+                identity_id,
+                inner.network,
+                inner.cache_snapshot(),
+            )
+        };
+
+        let out_count = cache.outputs.len();
+        let scan_height = cache.scan_height;
+
+        #[cfg(not(target_os = "android"))]
+        tokio::task::spawn_blocking(move || {
+            storage::save_output_cache_for_network(&data_dir, &identity_id, network, &cache)
+        })
+        .await
+        .map_err(|_| "Output cache save worker failed".to_string())??;
+
+        #[cfg(target_os = "android")]
+        {
+            let derived_key = tokio::task::spawn_blocking(move || -> Result<Option<storage::Ripa2Key>, String> {
+                match ripa2_key {
+                    Some(k) => {
+                        storage::android_save_cache_for_network_with_key(
+                            &data_dir,
+                            &identity_id,
+                            network,
+                            &cache,
+                            &k,
+                        )?;
+                        Ok(None)
+                    }
+                    None => {
+                        let pw = fallback_pw.ok_or_else(|| "Android cache is locked".to_string())?;
+                        let k = storage::Ripa2Key::derive_new(&pw);
+                        storage::android_save_cache_for_network_with_key(
+                            &data_dir,
+                            &identity_id,
+                            network,
+                            &cache,
+                            &k,
+                        )?;
+                        Ok(Some(k))
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "Output cache save worker failed".to_string())??;
+            if let Some(k) = derived_key {
+                let mut inner = self.inner.write().await;
+                if inner.ripa2_key.is_none() && inner.password.is_some() {
+                    inner.ripa2_key = Some(k);
+                }
+            }
         }
+
+        log::info!(
+            "Output cache saved: {} outputs at height {}",
+            out_count,
+            scan_height
+        );
+        Ok(())
     }
 
     pub async fn set_subaddress_label(&self, account: u32, index: u32, label: &str) {
@@ -2763,7 +2985,7 @@ impl WalletState {
         inner
             .scanned_outputs
             .iter()
-            .filter(|o| !inner.spent.contains(&output_id(&o.output)))
+            .filter(|o| !inner.spent.contains_output(&o.output))
             .map(|o| o.output.commitment().amount)
             .sum()
     }
@@ -2778,13 +3000,12 @@ impl WalletState {
         let mut total = 0u64;
         let mut unlocked = 0u64;
         for o in &inner.scanned_outputs {
-            let id = output_id(&o.output);
-            if inner.spent.contains(&id) {
+            if inner.spent.contains_output(&o.output) {
                 continue;
             }
             let amt = o.output.commitment().amount;
             total = total.saturating_add(amt);
-            if inner.frozen.contains(&id) {
+            if inner.frozen.contains_output(&o.output) {
                 continue;
             }
             let mature = tip >= o.height.saturating_add(10);

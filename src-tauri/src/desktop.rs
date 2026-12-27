@@ -302,13 +302,17 @@ pub fn run() {
         // the ROS webviews (ros_remote / ros_local) only.
         .plugin(tauri_plugin_notification::init())
         // The ros:// protocol: the sole content source for the OTA (ros_source=ota) ROS
-        // window. Serves the in-memory, on-device-verified bundle managed as RosBundle.
-        // We attach the app CSP to HTML responses ourselves so the untrusted bundle is
+        // window. Serves the in-memory, on-device-verified bundle loaded off-thread into
+        // `BundleSlot`. We attach the app CSP to HTML responses ourselves so the bundle is
         // always sandboxed (script-src 'self', object-src 'none', …) regardless of whether
         // Tauri injects its config CSP into a manually-registered scheme.
         .register_uri_scheme_protocol("ros", |ctx, request| {
             let uri = request.uri().to_string();
-            let resp = match ctx.app_handle().try_state::<updater::protocol::RosBundle>() {
+            let resp = match ctx
+                .app_handle()
+                .try_state::<std::sync::Arc<updater::BundleSlot>>()
+                .and_then(|slot| slot.get_timeout(std::time::Duration::from_secs(30)))
+            {
                 Some(bundle) => bundle.resolve(&uri),
                 None => updater::protocol::RosResponse {
                     status: 503,
@@ -468,28 +472,29 @@ pub fn run() {
             // Dev-only ROS_URL override (always None in release) bypasses the local bundle
             // so `tauri dev` with a live Vite server works without mutating config.json.
             let window_url = if ros_override.is_none() && boot::wants_bundle(&ui_mode, &ros_source, remote_ok) {
-                // Stable path: serve the on-device VERIFIED bundle over ros://. The bundle
-                // is loaded + re-verified here (cache, else the pinned bundled fallback)
-                // and managed so the ros:// protocol handler can serve it. A None return
-                // means even the fallback failed its pinned hash (binary integrity gone) —
-                // fail closed to classic rather than load anything unverified.
-                let bundle = updater::load_bundle_at_launch(app.handle());
-                match (boot::ros_boot_target(&ui_mode, &ros_source, remote_ok, bundle.is_some()), bundle) {
-                    (boot::BootTarget::Bundle, Some(bundle)) => {
-                        app.manage(bundle);
-                        match "ros://local/index.html".parse::<tauri::Url>() {
-                            Ok(u) => {
-                                window_label = "ros";
-                                tauri::WebviewUrl::CustomProtocol(u)
-                            }
-                            Err(e) => {
-                                println!("[ota/error] bad ros:// url ({e}) — booting classic");
-                                classic_url()
-                            }
-                        }
+                // Stable path: load + SHA-256 verify + zstd-unpack the on-device bundle OFF
+                // the main thread into a `BundleSlot` (mirroring Android) so `.setup()`
+                // creates the window immediately instead of blocking the UI thread for the
+                // full 22+ MB hash and 50+ MB decompression. The `ros://` protocol handler
+                // waits bounded on the slot (and wakes immediately with 503 fail-closed if
+                // integrity verification fails).
+                let slot = std::sync::Arc::new(updater::BundleSlot::new());
+                app.manage(slot.clone());
+                let bundle_boot = app.handle().clone();
+                std::thread::spawn(move || match updater::load_bundle_at_launch(&bundle_boot) {
+                    Some(bundle) => slot.set(bundle),
+                    None => {
+                        println!("[ota/error] no loadable ROS bundle — failing ros:// closed");
+                        slot.set_failed();
                     }
-                    _ => {
-                        println!("[ota] no loadable ROS bundle — booting classic");
+                });
+                match "ros://local/index.html".parse::<tauri::Url>() {
+                    Ok(u) => {
+                        window_label = "ros";
+                        tauri::WebviewUrl::CustomProtocol(u)
+                    }
+                    Err(e) => {
+                        println!("[ota/error] bad ros:// url ({e}) — booting classic");
                         classic_url()
                     }
                 }
@@ -1239,23 +1244,41 @@ mod ipc_manifest_tests {
         assert!(extra_perm.is_empty(), "in permissions/android-terminal.toml but not registered in android.rs: {extra_perm:?}");
     }
 
-    /// F-207 / F-204 / F-405: `migration_*` commands are strictly prohibited in `ros_remote.json`,
-    /// while `duress_wipe_all` and `browser_embed_history` are granted where needed.
+    /// F-207 / F-204 / F-405 / Round 3 security invariants:
+    /// - `migration_*`, `duress_wipe_all`, and mutating `agent_gateway_*` commands are
+    ///   strictly prohibited in `ros_remote.json`.
+    /// - `default.json` must never grant `fs:default` or `shell:default`.
+    /// - `ros_local.json` retains `migration_*` and `duress_wipe_all` (gated by native OS
+    ///   confirmation dialogs in Rust).
     #[test]
     fn migration_excluded_from_remote_and_duress_plus_history_granted() {
         let remote = include_str!("../capabilities/ros_remote.json");
         let local = include_str!("../capabilities/ros_local.json");
+        let default_cap = include_str!("../capabilities/default.json");
         assert!(
             !remote.contains("allow-migration-"),
             "ros_remote.json must NEVER grant migration_* commands"
         );
         assert!(
+            !remote.contains("\"allow-duress-wipe-all\""),
+            "ros_remote.json must NEVER grant duress_wipe_all"
+        );
+        assert!(
+            !remote.contains("\"allow-agent-gateway-set-config\"")
+                && !remote.contains("\"allow-agent-gateway-rotate-key\""),
+            "ros_remote.json must NEVER grant mutating agent_gateway_* commands"
+        );
+        assert!(
+            !default_cap.contains("\"fs:default\"") && !default_cap.contains("\"shell:default\""),
+            "default.json must NEVER grant fs:default or shell:default"
+        );
+        assert!(
             local.contains("\"allow-migration-export-bundle\"")
-                && local.contains("\"allow-migration-import-bundle\""),
-            "ros_local.json must retain migration_* commands"
+                && local.contains("\"allow-migration-import-bundle\"")
+                && local.contains("\"allow-duress-wipe-all\""),
+            "ros_local.json must retain native-dialog-gated migration_* and duress_wipe_all commands"
         );
         for cap in [local, remote] {
-            assert!(cap.contains("\"allow-duress-wipe-all\""));
             assert!(cap.contains("\"allow-browser-embed-history\""));
         }
     }

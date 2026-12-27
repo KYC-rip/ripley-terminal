@@ -156,10 +156,6 @@ app.whenReady().then(async () => {
 
   electronApp.setAppUserModelId('rip.kyc.ripley');
 
-  session.defaultSession.setCertificateVerifyProc((_, callback) => {
-    callback(0); // 0 stands for net::OK, direct unconditional release
-  });
-
   mainWindow = new BrowserWindow({
     width: 1200, height: 768,
     minWidth: 1200, minHeight: 768,
@@ -168,7 +164,45 @@ app.whenReady().then(async () => {
     show: false, // Hide until ready
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  const devRendererUrl = process.env['ELECTRON_RENDERER_URL'] || 'http://localhost:5173';
+  const rawRosUrl = !app.isPackaged ? process.env['ROS_URL'] : undefined;
+  let validatedRosUrl: string | null = null;
+  if (rawRosUrl) {
+    try {
+      const parsed = new URL(rawRosUrl);
+      const isLocalDev = parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+      if (isLocalDev) {
+        validatedRosUrl = parsed.toString();
+      } else {
+        console.warn(`[Main] Rejected untrusted ROS_URL (${rawRosUrl}); only local dev origins are permitted.`);
+      }
+    } catch {
+      console.warn(`[Main] Rejected malformed ROS_URL (${rawRosUrl}).`);
+    }
+  }
+
+  const allowedOrigin = app.isPackaged
+    ? 'file://'
+    : new URL(validatedRosUrl || devRendererUrl).origin;
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      if (app.isPackaged) {
+        if (!targetUrl.startsWith('file://')) {
+          event.preventDefault();
+        }
+      } else if (new URL(targetUrl).origin !== allowedOrigin) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
     }
   });
 
@@ -684,12 +718,53 @@ app.whenReady().then(async () => {
   });
 
   // ── RipleyOS platform bridge ── general no-CORS HTTP for a hosted ROS renderer.
-  // ROS's platform/native.ts calls window.__rosNative.fetch(); we fulfil it with
-  // Electron's net.fetch (bypasses CORS → ROS can drop its api.kyc.rip proxies).
-  // Tor routing of arbitrary HTTP is a follow-up; Monero RPC already runs over Tor.
+  // Validated to prevent SSRF / local-file / private-network access.
+  const isBlockedFetchHost = (rawHost: string): boolean => {
+    const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+      return true;
+    }
+    // IPv4 literal check (including loopback, RFC1918, link-local/metadata, CGNAT, 0.0.0.0)
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      return false;
+    }
+    // IPv6 literal check (loopback, unspecified, link-local, unique-local, IPv4-mapped)
+    if (host.includes(':')) {
+      if (host === '::' || host === '::1') return true;
+      if (/^(fe[89ab]|fc|fd|::ffff:)/i.test(host)) return true;
+    }
+    return false;
+  };
+
+  const ALLOWED_FETCH_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
   ipcMain.handle('ros:native-fetch', async (_e, req: { url: string; method?: string; headers?: Record<string, string>; body?: string }) => {
     try {
-      const res = await net.fetch(req.url, { method: req.method || 'GET', headers: req.headers, body: req.body });
+      const parsed = new URL(req?.url || '');
+      const isOnionHttp = parsed.protocol === 'http:' && parsed.hostname.toLowerCase().endsWith('.onion');
+      if (parsed.protocol !== 'https:' && !isOnionHttp) {
+        return { ok: false, status: 400, headers: {}, body: 'Blocked URL scheme' };
+      }
+      if (parsed.username || parsed.password || isBlockedFetchHost(parsed.hostname)) {
+        return { ok: false, status: 403, headers: {}, body: 'Blocked target host' };
+      }
+      const method = (req?.method || 'GET').toUpperCase();
+      if (!ALLOWED_FETCH_METHODS.has(method)) {
+        return { ok: false, status: 405, headers: {}, body: 'Blocked HTTP method' };
+      }
+      const res = await net.fetch(parsed.toString(), {
+        method,
+        headers: req.headers,
+        body: req.body,
+        redirect: 'manual'
+      });
       const headers: Record<string, string> = {};
       res.headers.forEach((v, k) => { headers[k] = v; });
       return { ok: res.ok, status: res.status, headers, body: await res.text() };
@@ -698,17 +773,12 @@ app.whenReady().then(async () => {
     }
   });
 
-  // Opt-in: host RipleyOS instead of the wallet renderer — the vision where ROS
-  // becomes the desktop and this wallet becomes a ROS app. Set ROS_URL to the ros
-  // dev server (http://localhost:5174) or a built/hosted ROS URL. Default behavior
-  // (the wallet renderer) is unchanged.
-  const rosUrl = process.env['ROS_URL'];
-  if (rosUrl) {
-    mainWindow.loadURL(rosUrl);
+  if (validatedRosUrl) {
+    mainWindow.loadURL(validatedRosUrl);
   } else if (app.isPackaged) {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
   } else {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'] || 'http://localhost:5173');
+    mainWindow.loadURL(devRendererUrl);
   }
 
 

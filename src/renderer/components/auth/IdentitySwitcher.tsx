@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { PlusCircle, Check, Trash2, ChevronDown, ChevronUp, Users } from 'lucide-react';
+import { confirmDialog } from '../../utils/confirmDialog';
 
 interface Identity {
   id: string;
@@ -75,19 +76,19 @@ export function IdentitySwitcher({ identities, activeId, onSwitchIdentity, onSta
                 {/* Delete button: includes confirmation logic */}
                 <button
                   type="button"
+                  aria-label={`Purge identity ${id.name}`}
                   onClick={async (e) => {
                     e.stopPropagation();
                     // Async Tauri dialog — window.confirm() isn't reliably
                     // blocking in the webview, which would let a destructive
                     // purge proceed without real confirmation.
-                    const { ask } = await import('@tauri-apps/plugin-dialog');
-                    const ok = await ask(
+                    const ok = await confirmDialog(
                       `This will erase local keys for [${id.name}]. Continue?`,
                       { title: "⚠️ PURGE IDENTITY", kind: "warning" }
                     );
                     if (ok) onPurge(id.id);
                   }}
-                  className="px-2 border border-xmr-error/20 text-xmr-error/40 hover:border-xmr-error hover:text-xmr-error hover:bg-xmr-error/5 transition-all cursor-pointer"
+                  className="px-2 border border-xmr-error/20 text-xmr-error/70 hover:border-xmr-error hover:text-xmr-error hover:bg-xmr-error/5 transition-all cursor-pointer"
                 >
                   <Trash2 size={12} />
                 </button>

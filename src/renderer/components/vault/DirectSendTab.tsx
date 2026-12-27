@@ -4,6 +4,7 @@ import { useVault } from '../../contexts/VaultContext';
 import { useStats } from '../../hooks/useStats';
 import { WalletService } from '../../services/walletService';
 import { RpcClient } from '../../services/rpcClient';
+import { confirmDialog } from '../../utils/confirmDialog';
 
 interface ParsedDest {
   address: string;
@@ -115,6 +116,7 @@ export function DirectSendTab({
   const [isBanned, setIsBanned] = useState(false);
   const [directSent, setDirectSent] = useState(false);
   const [directTxHash, setDirectTxHash] = useState('');
+  const [sendError, setSendError] = useState<string | null>(null);
   const [priority, setPriority] = useState(0); // 0 = AUTO (Normal x4)
   const [feeEstimates, setFeeEstimates] = useState<Record<number, string>>({});
   const { stats } = useStats();
@@ -271,6 +273,7 @@ export function DirectSendTab({
     .reduce((sum: number, o: any) => sum + parseFloat(o.amount || '0'), 0);
 
   const handleExecute = () => {
+    setSendError(null);
     if (sendMode === 'single') {
       const amount = parseFloat(sendAmount);
       if (!destAddr || isNaN(amount) || amount <= 0 || isBanned) return;
@@ -278,7 +281,7 @@ export function DirectSendTab({
       // 🛡️ PROACTIVE BALANCE CHECK
       const unlocked = parseFloat(balance.unlocked);
       if (amount > unlocked) {
-        alert(`INSUFFICIENT_FUNDS: Unlocked balance is ${balance.unlocked} XMR, but you requested ${amount} XMR.`);
+        setSendError(`INSUFFICIENT_FUNDS: Unlocked balance is ${balance.unlocked} XMR, but you requested ${amount} XMR.`);
         return;
       }
 
@@ -299,7 +302,7 @@ export function DirectSendTab({
             setDirectSent(true);
           }
         } catch (err: any) {
-          // Error already logged by VaultContext
+          setSendError(`DISPATCH_ERROR: ${err?.message || 'Transaction failed'}`);
         }
       });
     } else {
@@ -308,7 +311,7 @@ export function DirectSendTab({
       // 🛡️ PROACTIVE BALANCE CHECK (MULTI)
       const unlocked = parseFloat(balance.unlocked);
       if (multiTotal > unlocked) {
-        alert(`INSUFFICIENT_FUNDS: Total amount ${multiTotal.toFixed(6)} XMR exceeds unlocked balance ${balance.unlocked} XMR.`);
+        setSendError(`INSUFFICIENT_FUNDS: Total amount ${multiTotal.toFixed(6)} XMR exceeds unlocked balance ${balance.unlocked} XMR.`);
         return;
       }
 
@@ -321,21 +324,26 @@ export function DirectSendTab({
             setDirectSent(true);
           }
         } catch (err: any) {
-          // Error already logged by VaultContext
+          setSendError(`DISPATCH_ERROR: ${err?.message || 'Transaction failed'}`);
         }
       });
     }
   };
 
-  const handleSweepAll = () => {
+  const handleSweepAll = async () => {
+    setSendError(null);
     if (!destAddr || isBanned) return;
     const unlocked = parseFloat(balance.unlocked);
     if (unlocked <= 0) {
-      alert("No unlocked funds to sweep.");
+      setSendError("No unlocked funds to sweep.");
       return;
     }
 
-    if (!confirm(`SWEEP_ALL: This will extinguish ALL funds (~${unlocked.toFixed(6)} XMR) from Account #${selectedAccountIndex} and send them to ${destAddr}. Proceed?`)) {
+    const ok = await confirmDialog(
+      `SWEEP_ALL: This will extinguish ALL funds (~${unlocked.toFixed(6)} XMR) from Account #${selectedAccountIndex} and send them to ${destAddr}. Proceed?`,
+      { title: '⚠️ SWEEP ALL FUNDS', kind: 'warning' }
+    );
+    if (!ok) {
       return;
     }
 
@@ -349,21 +357,21 @@ export function DirectSendTab({
           throw new Error("No transaction hash returned from sweep.");
         }
       } catch (err: any) {
-        alert(`SWEEP_ERROR: ${err.message}`);
+        setSendError(`SWEEP_ERROR: ${err.message}`);
       }
     });
   };
 
   if (directSent) {
     return (
-      <div className="py-12 flex flex-col items-center gap-4 text-center">
+      <div role="status" aria-live="polite" className="py-12 flex flex-col items-center gap-4 text-center">
         <CheckCircle2 size={48} className="text-xmr-green" />
         <div className="text-sm uppercase text-xmr-green font-black">Transaction Dispatched</div>
 
         {directTxHash && (
           <div className="space-y-3 flex flex-col items-center">
             <div className="bg-black/20 p-3 border border-xmr-border/30 flex items-center gap-3">
-              <div className="text-[11px] font-mono text-xmr-green break-all max-w-[280px]">
+              <div className="text-[11px] font-mono text-xmr-green break-all max-w-[280px] select-text">
                 {directTxHash}
               </div>
               <button
@@ -817,7 +825,17 @@ export function DirectSendTab({
         );
       })()}
 
+      <div role="alert" aria-live="polite">
+        {sendError && (
+          <div className="border border-xmr-error/40 bg-xmr-error/10 p-3 rounded-sm flex items-start gap-2 text-xs text-xmr-error font-black uppercase">
+            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+            <span className="break-words">{sendError}</span>
+          </div>
+        )}
+      </div>
+
       <button
+        type="button"
         disabled={
           isSending ||
           (sendMode === 'single'

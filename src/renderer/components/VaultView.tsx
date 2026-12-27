@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { RefreshCw, Key, Send, Download, Wind, Loader2, Edit2, Scissors, MoreVertical, Plus, ChevronLeft, ChevronRight } from 'lucide-react';
+import { RefreshCw, Key, Send, Download, Wind, Loader2, Edit2, Scissors, MoreVertical, Plus, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { AddressBook } from './vault/AddressBook';
 import { AddressList } from './vault/AddressList';
 import { CoinControl } from './vault/CoinControl';
@@ -12,6 +12,7 @@ import type { WalletKeys } from '../window';
 import { WalletService } from '../services/walletService';
 import { useFiatValue } from '../hooks/useFiatValue';
 import { useStats } from '../hooks/useStats';
+import { confirmDialog } from '../utils/confirmDialog';
 
 interface VaultViewProps {
   setView: (v: any) => void;
@@ -67,6 +68,7 @@ export function VaultView({ setView, vault, handleBurn, appConfig }: VaultViewPr
   const [hideZeroBalances, setHideZeroBalances] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [activePanel, setActivePanel] = useState<'send' | 'receive' | null>(null);
+  const [vaultError, setVaultError] = useState<string | null>(null);
 
   const currentAcc = accounts.find(a => a.index === selectedAccountIndex);
   const currentAccBalance = currentAcc?.balance || '0.0000';
@@ -134,7 +136,7 @@ export function VaultView({ setView, vault, handleBurn, appConfig }: VaultViewPr
           setSelectedAccountIndex(res.index);
         }
       } catch (e: any) {
-        alert(`ACCOUNT_CREATION_FAILED: ${e.message}`);
+        setVaultError(`ACCOUNT_CREATION_FAILED: ${e.message}`);
       }
     }
   };
@@ -143,8 +145,7 @@ export function VaultView({ setView, vault, handleBurn, appConfig }: VaultViewPr
     // Use Tauri's ASYNC dialog and await it. The webview's window.confirm() is
     // not reliably blocking in Tauri, so a synchronous `if (!confirm())` would
     // fall through and reveal the seed BEFORE the user confirms.
-    const { ask } = await import('@tauri-apps/plugin-dialog');
-    const ok = await ask(
+    const ok = await confirmDialog(
       "Reveal Master Seed and native keys?\nEnsure no cameras or screen recording software is active.",
       { title: "⚠️ SECURITY WARNING ⚠️", kind: "warning" }
     );
@@ -155,14 +156,15 @@ export function VaultView({ setView, vault, handleBurn, appConfig }: VaultViewPr
       // OS-level confirm on top). Watch-only vaults have no seed — keys only.
       const res = await window.api.walletAction('keys');
       if (res.success && res.keys) {
+        setVaultError(null);
         setMnemonic(res.keys.mnemonic || '');
         setWalletKeys(res.keys);
         setModals(prev => ({ ...prev, seed: true }));
       } else {
-        alert(`SEED_RETRIEVAL_FAILED: ${res.error || 'Wallet may still be syncing. Try again in a moment.'}`);
+        setVaultError(`SEED_RETRIEVAL_FAILED: ${res.error || 'Wallet may still be syncing. Try again in a moment.'}`);
       }
     } catch (e: any) {
-      alert(`RPC_ERROR: ${e.message || 'Could not retrieve wallet keys. Wallet may be busy syncing.'}`);
+      setVaultError(`RPC_ERROR: ${e.message || 'Could not retrieve wallet keys. Wallet may be busy syncing.'}`);
     }
   };
 
@@ -209,6 +211,24 @@ export function VaultView({ setView, vault, handleBurn, appConfig }: VaultViewPr
 
   return (
     <div className="max-w-6xl mx-auto space-y-6 py-2 pt-0 animate-in fade-in zoom-in-95 duration-300 font-black relative">
+
+      {vaultError && (
+        <div
+          role="alert"
+          aria-live="polite"
+          className="flex items-center justify-between gap-3 px-4 py-3 bg-xmr-error/10 border border-xmr-error/40 rounded-sm text-xs font-black text-xmr-error uppercase tracking-wider"
+        >
+          <span>{vaultError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setVaultError(null)}
+            className="p-1 opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* SYNC STATUS BANNER — only for heavy syncs (>1000 blocks behind) */}
       {isHeavySync && (

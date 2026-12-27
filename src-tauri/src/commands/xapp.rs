@@ -583,14 +583,38 @@ pub async fn xapp_bridge(app: AppHandle, webview: tauri::Webview, request: Strin
     }
 }
 
-/// RipleyOS's answer to a bridge request (JSON text, as the extension's background answers).
-#[tauri::command]
-pub fn xapp_bridge_reply(id: u64, answer: String) -> Result<(), String> {
+/// Only the primary RipleyOS view (`main` or `ros`) on a trusted local or pinned
+/// RipleyOS origin may answer a bridge request (never child views like `xapp` / `ros-embed`).
+pub fn bridge_reply_caller_ok(label: &str, url: &tauri::Url) -> bool {
+    if !matches!(label, "main" | "ros") {
+        return false;
+    }
+    if crate::commands::config::is_trusted_local_url(url) {
+        return true;
+    }
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.scheme() == "https"
+        && url.host_str() == Some("app.ros.rip")
+}
+
+fn deliver_bridge_reply(id: u64, answer: String) -> Result<(), String> {
     let tx = BRIDGE_PENDING.lock().map_err(|_| "bridge unavailable")?.remove(&id);
     let Some(tx) = tx else { return Ok(()) }; // timed out or the view closed meanwhile
     let answer = if answer.len() > BRIDGE_MAX_ANSWER { r#"{"ok":false,"error":"answer too large"}"#.to_string() } else { answer };
     let _ = tx.send(answer);
     Ok(())
+}
+
+/// RipleyOS's answer to a bridge request (JSON text, as the extension's background answers).
+#[tauri::command]
+pub fn xapp_bridge_reply(webview: tauri::Webview, id: u64, answer: String) -> Result<(), String> {
+    let url = webview.url().map_err(|e| e.to_string())?;
+    if !bridge_reply_caller_ok(webview.label(), &url) {
+        return Err("not allowed".into());
+    }
+    deliver_bridge_reply(id, answer)
 }
 
 /// The script that hands RipleyOS's state to XMRadar in X's page: the JSON travels as a JS string
@@ -717,11 +741,33 @@ mod tests {
 
     #[test]
     fn bridge_reply_for_an_unknown_id_is_harmless_and_large_answers_are_refused() {
-        assert!(xapp_bridge_reply(u64::MAX, "{}".into()).is_ok());
+        assert!(deliver_bridge_reply(u64::MAX, "{}".into()).is_ok());
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         BRIDGE_PENDING.lock().unwrap().insert(u64::MAX - 1, tx);
-        xapp_bridge_reply(u64::MAX - 1, "x".repeat(BRIDGE_MAX_ANSWER + 1)).unwrap();
+        deliver_bridge_reply(u64::MAX - 1, "x".repeat(BRIDGE_MAX_ANSWER + 1)).unwrap();
         assert_eq!(rx.try_recv().unwrap(), r#"{"ok":false,"error":"answer too large"}"#);
+    }
+
+    #[test]
+    fn bridge_reply_caller_only_allows_ros_views() {
+        for (label, url) in [
+            ("ros", "ros://local/index.html"),
+            ("main", "tauri://localhost/index.html"),
+            ("main", "https://tauri.localhost/index.html"),
+            ("main", "https://app.ros.rip/"),
+        ] {
+            assert!(bridge_reply_caller_ok(label, &u(url)), "{label} {url}");
+        }
+        for (label, url) in [
+            ("xapp", "https://x.com/home"),
+            ("xapp", "ros://local/index.html"),
+            ("ros-embed", "https://app.ros.rip/"),
+            ("main", "https://evil.example/"),
+            ("ros", "https://app.ros.rip:8443/"),
+            ("main", "http://app.ros.rip/"),
+        ] {
+            assert!(!bridge_reply_caller_ok(label, &u(url)), "{label} {url}");
+        }
     }
 
     #[test]

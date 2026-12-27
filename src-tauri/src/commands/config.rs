@@ -1,7 +1,201 @@
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::wallet::{BlockScanner, WalletState};
+
+#[cfg(target_os = "android")]
+pub(crate) type CallerWebview = tauri::WebviewWindow;
+#[cfg(not(target_os = "android"))]
+pub(crate) type CallerWebview = tauri::Webview;
+
+/// Pure URL check: true iff `url` is a trusted local application origin (NEVER
+/// `https://app.ros.rip` or any remote HTTP(S) host, and never with credentials).
+pub(crate) fn is_trusted_local_url(url: &tauri::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("");
+    let port = url.port();
+
+    #[cfg(target_os = "android")]
+    {
+        crate::android_policy::trusted_location(scheme, host, port, false)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let local_custom = port.is_none()
+            && ((scheme == "ros" && matches!(host, "local" | "localhost"))
+                || (scheme == "tauri" && host == "localhost")
+                || (matches!(scheme, "http" | "https")
+                    && matches!(host, "tauri.localhost" | "ros.localhost")));
+        #[cfg(debug_assertions)]
+        let dev_local =
+            scheme == "http" && matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        #[cfg(not(debug_assertions))]
+        let dev_local = false;
+        local_custom || dev_local
+    }
+}
+
+/// Verify BOTH the webview label AND that its current URL is a trusted local origin.
+pub(crate) fn is_trusted_local_webview(webview: &CallerWebview) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::require_local(webview).is_ok()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        matches!(webview.label(), "main" | "ros")
+            && webview
+                .url()
+                .ok()
+                .is_some_and(|u| is_trusted_local_url(&u))
+    }
+}
+
+pub(crate) fn require_trusted_local_webview(
+    webview: &CallerWebview,
+    context: &str,
+) -> Result<(), String> {
+    if is_trusted_local_webview(webview) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{context} is only allowed from a trusted local RipleyOS window"
+        ))
+    }
+}
+
+/// Mandatory OS-level user confirmation gate that renderer JavaScript cannot spoof
+/// or bypass. Runs on a blocking worker thread so the async executor is never stalled.
+pub(crate) async fn confirm_native_dialog(
+    app: &AppHandle,
+    title: &str,
+    message: &str,
+    approve_label: &str,
+) -> Result<(), String> {
+    let handle = app.clone();
+    let title_s = title.to_string();
+    let msg_s = message.to_string();
+    let approve_s = approve_label.to_string();
+    let cancel_err = format!("{title} cancelled");
+    let approved = tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .dialog()
+            .message(msg_s)
+            .title(title_s)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                approve_s,
+                "Cancel".into(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .map_err(|_| "confirmation dialog worker failed".to_string())?;
+
+    if approved {
+        Ok(())
+    } else {
+        Err(cancel_err)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoutingChange {
+    pub prev_mode: String,
+    pub next_mode: String,
+    pub prev_proxy: String,
+    pub next_proxy: String,
+    pub mode_changed: bool,
+    pub proxy_changed: bool,
+}
+
+impl RoutingChange {
+    pub fn any_changed(&self) -> bool {
+        self.mode_changed || self.proxy_changed
+    }
+
+    /// True when the change leaves Tor (e.g. `tor` -> `clearnet`/`custom`), switches
+    /// between non-Tor modes, or alters `systemProxyAddress`.
+    pub fn requires_local_confirmation(&self) -> bool {
+        (self.mode_changed && self.next_mode != "tor") || self.proxy_changed
+    }
+}
+
+pub(crate) fn validate_system_proxy_address(raw: &str) -> Result<(), String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Invalid systemProxyAddress format".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("Invalid systemProxyAddress format".into());
+    }
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        let s = scheme.to_ascii_lowercase();
+        if !matches!(s.as_str(), "socks5" | "socks5h" | "http" | "https") {
+            return Err(format!("Unsupported proxy scheme: {scheme}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn detect_routing_change(
+    on_disk: Option<&serde_json::Value>,
+    incoming: &serde_json::Value,
+) -> Result<RoutingChange, String> {
+    let prev_mode = on_disk
+        .and_then(|v| v.get("routingMode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tor")
+        .to_string();
+    let next_mode = match incoming.get("routingMode") {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| "routingMode must be a string".to_string())?
+            .to_string(),
+        None => prev_mode.clone(),
+    };
+    if !crate::wallet::scanner::known_routing_mode(&next_mode) {
+        return Err(format!(
+            "Unknown routingMode {next_mode:?}; refusing to persist a fail-open network mode"
+        ));
+    }
+
+    let prev_proxy = on_disk
+        .and_then(|v| v.get("systemProxyAddress"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let next_proxy = match incoming.get("systemProxyAddress") {
+        Some(v) if !v.is_null() => {
+            let s_raw = v
+                .as_str()
+                .ok_or_else(|| "systemProxyAddress must be a string".to_string())?;
+            validate_system_proxy_address(s_raw)?;
+            s_raw.trim().to_string()
+        }
+        Some(_) => String::new(),
+        None => prev_proxy.clone(),
+    };
+
+    let mode_changed = next_mode != prev_mode;
+    let proxy_changed = next_proxy != prev_proxy;
+    Ok(RoutingChange {
+        prev_mode,
+        next_mode,
+        prev_proxy,
+        next_proxy,
+        mode_changed,
+        proxy_changed,
+    })
+}
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
     crate::paths::data_dir(app).map(|d| d.join("config.json"))
@@ -678,7 +872,60 @@ fn persist_config_locked(
 }
 
 #[tauri::command]
-pub async fn save_config(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
+pub async fn save_config(
+    app: AppHandle,
+    webview: CallerWebview,
+    config: serde_json::Value,
+) -> Result<(), String> {
+    let is_local = is_trusted_local_webview(&webview);
+    let path = config_path(&app)?;
+
+    // Inspect routingMode / systemProxyAddress changes before persisting (lock dropped
+    // before any async OS confirmation dialog so config_lock is never held across .await).
+    let routing_change = {
+        let _guard = crate::paths::config_lock()
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        let on_disk = read_existing_config_object(&path)?;
+        detect_routing_change(on_disk.as_ref(), &config)?
+    };
+
+    if routing_change.any_changed() {
+        if !is_local {
+            return Err(
+                "Network routing and proxy changes are refused from remote origins".into(),
+            );
+        }
+        if routing_change.requires_local_confirmation() {
+            let mut details = Vec::new();
+            if routing_change.mode_changed {
+                details.push(format!(
+                    "Routing mode: {} → {}",
+                    routing_change.prev_mode, routing_change.next_mode
+                ));
+            }
+            if routing_change.proxy_changed {
+                let next_px = if routing_change.next_proxy.is_empty() {
+                    "(cleared)"
+                } else {
+                    &routing_change.next_proxy
+                };
+                details.push(format!("Proxy address: {next_px}"));
+            }
+            let warning = format!(
+                "Apply network routing change?\n\n{}\n\nSwitching off Tor or changing your proxy can expose your IP address or redirect wallet traffic. Only continue if you personally requested this change.",
+                details.join("\n")
+            );
+            confirm_native_dialog(
+                &app,
+                "Confirm Network Routing Change",
+                &warning,
+                "Apply Change",
+            )
+            .await?;
+        }
+    }
+
     let next_routing_mode = config
         .get("routingMode")
         .and_then(|v| v.as_str())
@@ -687,6 +934,14 @@ pub async fn save_config(app: AppHandle, config: serde_json::Value) -> Result<()
         let _guard = crate::paths::config_lock()
             .lock()
             .map_err(|_| "config lock poisoned".to_string())?;
+        // Re-check under the lock to close any TOCTOU window if config changed while confirming.
+        let on_disk = read_existing_config_object(&path)?;
+        let recheck = detect_routing_change(on_disk.as_ref(), &config)?;
+        if recheck.any_changed() && !is_local {
+            return Err(
+                "Network routing and proxy changes are refused from remote origins".into(),
+            );
+        }
         persist_config_locked(&app, config, true)?;
     }
     if let Some(ref mode) = next_routing_mode {
@@ -705,8 +960,12 @@ pub async fn save_config(app: AppHandle, config: serde_json::Value) -> Result<()
 /// Save config for UI-only preferences (scanlines, auto-lock, theme). Does NOT
 /// touch the network uplink — use this when nothing about routing changed.
 #[tauri::command]
-pub async fn save_config_only(app: AppHandle, config: serde_json::Value) -> Result<(), String> {
-    save_config(app, config).await
+pub async fn save_config_only(
+    app: AppHandle,
+    webview: CallerWebview,
+    config: serde_json::Value,
+) -> Result<(), String> {
+    save_config(app, webview, config).await
 }
 
 /// Read-modify-write a single boolean key in config.json under `paths::config_lock()`
@@ -842,9 +1101,10 @@ pub async fn watch_sync_set(
 #[tauri::command]
 pub async fn save_config_and_reload(
     app: AppHandle,
+    webview: CallerWebview,
     config: serde_json::Value,
 ) -> Result<(), String> {
-    save_config(app.clone(), config).await?;
+    save_config(app.clone(), webview, config).await?;
 
     let state = app.state::<WalletState>();
     let pool = app.state::<crate::wallet::SyncPool>();
@@ -1172,5 +1432,100 @@ mod reveal_guard_tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trusted_local_url_accepts_only_local_app_origins() {
+        let u = |s: &str| s.parse::<tauri::Url>().unwrap();
+        for ok in [
+            "ros://local/index.html",
+            "ros://localhost/index.html",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/index.html",
+            "https://tauri.localhost/index.html",
+            "http://ros.localhost/index.html",
+            "https://ros.localhost/index.html",
+        ] {
+            assert!(
+                super::is_trusted_local_url(&u(ok)),
+                "expected local origin to be trusted: {ok}"
+            );
+        }
+        for bad in [
+            "https://app.ros.rip/",
+            "https://app.ros.rip/wallet",
+            "https://evil.example/",
+            "https://tauri.localhost.evil/",
+            "https://ros.localhost.evil/",
+            "http://user:pass@tauri.localhost/",
+            "https://tauri.localhost:8443/",
+            "ros://local:8080/index.html",
+            "ros://evil.example/index.html",
+        ] {
+            assert!(
+                !super::is_trusted_local_url(&u(bad)),
+                "expected remote/malformed origin to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_change_detection_flags_tor_downgrade_and_proxy_edits() {
+        let on_disk = serde_json::json!({
+            "routingMode": "tor",
+            "systemProxyAddress": "127.0.0.1:9050"
+        });
+
+        // Unchanged UI-only save
+        let same = super::detect_routing_change(
+            Some(&on_disk),
+            &serde_json::json!({
+                "routingMode": "tor",
+                "systemProxyAddress": "127.0.0.1:9050",
+                "theme": "amber"
+            }),
+        )
+        .unwrap();
+        assert!(!same.any_changed());
+        assert!(!same.requires_local_confirmation());
+
+        // Downgrading Tor -> clearnet
+        let to_clearnet = super::detect_routing_change(
+            Some(&on_disk),
+            &serde_json::json!({
+                "routingMode": "clearnet",
+                "systemProxyAddress": "127.0.0.1:9050"
+            }),
+        )
+        .unwrap();
+        assert!(to_clearnet.any_changed());
+        assert!(to_clearnet.requires_local_confirmation());
+
+        // Switching clearnet -> tor without changing proxy does not weaken privacy
+        let clearnet_disk = serde_json::json!({ "routingMode": "clearnet" });
+        let upgrade_to_tor = super::detect_routing_change(
+            Some(&clearnet_disk),
+            &serde_json::json!({ "routingMode": "tor" }),
+        )
+        .unwrap();
+        assert!(upgrade_to_tor.any_changed());
+        assert!(!upgrade_to_tor.requires_local_confirmation());
+
+        // Changing systemProxyAddress
+        let proxy_edit = super::detect_routing_change(
+            Some(&on_disk),
+            &serde_json::json!({
+                "routingMode": "tor",
+                "systemProxyAddress": "socks5://10.0.0.2:9050"
+            }),
+        )
+        .unwrap();
+        assert!(proxy_edit.any_changed());
+        assert!(proxy_edit.requires_local_confirmation());
+
+        // Reject invalid proxy schemes & control chars
+        assert!(super::validate_system_proxy_address("file:///etc/passwd").is_err());
+        assert!(super::validate_system_proxy_address("127.0.0.1:9050\r\n").is_err());
+        assert!(super::validate_system_proxy_address("socks5h://127.0.0.1:9050").is_ok());
     }
 }

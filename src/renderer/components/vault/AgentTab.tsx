@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
-import { Bot, Shield, Zap, Key, RefreshCw, BarChart3, Activity, Terminal as TerminalIcon, ChevronDown, ChevronUp } from 'lucide-react';
+import { Bot, Shield, Zap, Key, RefreshCw, BarChart3, Activity, Terminal as TerminalIcon, ChevronDown, ChevronUp, X } from 'lucide-react';
 import { Card } from '../Card';
 import { useVault } from '../../hooks/useVault';
+import { confirmDialog } from '../../utils/confirmDialog';
 
 export function AgentTab() {
   const { identities, activeId, accounts } = useVault();
@@ -15,6 +16,7 @@ export function AgentTab() {
   const [activeInstallTab, setActiveInstallTab] = useState<'gemini' | 'claw' | 'claude'>('gemini');
   const [networkType, setNetworkType] = useState('mainnet');
   const [isUplinkExpanded, setIsUplinkExpanded] = useState(false);
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const blockedCount = activities.filter(a => a.status === 'fail').length;
   const managedBalance = accounts.find(a => a.index === selectedAccountIndex)?.balance || '0.0000';
@@ -66,16 +68,41 @@ export function AgentTab() {
   };
 
   const handleRegenKey = async () => {
-    if (confirm("Regenerate Agent API Key? Existing agent connections will be severed.")) {
+    const ok = await confirmDialog(
+      "Regenerate Agent API Key? Existing agent connections will be severed.",
+      { title: '⚠️ ROTATE AGENT API KEY', kind: 'warning' }
+    );
+    if (ok) {
       const newKey = "RG-" + Math.random().toString(36).substring(2, 15).toUpperCase();
       setApiKey(newKey);
       await syncConfig({ apiKey: newKey });
-      alert("NEW_KEY_GENERATED: Update your agent configuration.");
+      setNotice({ type: 'success', text: 'NEW_KEY_GENERATED: Update your agent configuration.' });
     }
   };
 
   return (
-    <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500 font-mono font-black select-none">
+    <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500 font-mono font-black">
+      {notice && (
+        <div
+          role={notice.type === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          className={`flex items-center justify-between gap-3 px-4 py-3 border text-xs font-black uppercase tracking-wider ${
+            notice.type === 'error'
+              ? 'border-xmr-error/50 bg-xmr-error/10 text-xmr-error'
+              : 'border-xmr-green/50 bg-xmr-green/10 text-xmr-green'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setNotice(null)}
+            className="p-1 opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* 1. HERO / MASCOT SECTION */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-center">

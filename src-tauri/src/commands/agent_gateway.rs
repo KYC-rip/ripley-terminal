@@ -56,7 +56,26 @@ async fn status_json(app: &AppHandle) -> serde_json::Value {
 }
 
 #[tauri::command]
-pub async fn agent_gateway_status(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn agent_gateway_status(
+    app: AppHandle,
+    webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+    if !crate::commands::config::is_trusted_local_webview(&webview) {
+        let gw = app.state::<AgentGatewayState>();
+        let cfg = gw.config().await;
+        let running = gw.is_running().await;
+        return Ok(json!({
+            "enabled": cfg.enabled,
+            "running": running,
+            "port": cfg.port,
+            "apiKeyMasked": "RESTRICTED",
+            "boundGrantId": null,
+            "accountIndex": cfg.account_index,
+            "address": null,
+            "walletId": null,
+            "walletName": null,
+        }));
+    }
     Ok(status_json(&app).await)
 }
 
@@ -65,10 +84,14 @@ pub async fn agent_gateway_status(app: AppHandle) -> Result<serde_json::Value, S
 #[tauri::command]
 pub async fn agent_gateway_set_config(
     app: AppHandle,
+    webview: tauri::Webview,
     patch: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    crate::commands::config::require_trusted_local_webview(&webview, "Agent gateway configuration")?;
+
     let gw = app.state::<AgentGatewayState>();
-    let mut cfg = gw.config().await;
+    let prev = gw.config().await;
+    let mut cfg = prev.clone();
     let old_port = cfg.port;
 
     if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
@@ -93,6 +116,47 @@ pub async fn agent_gateway_set_config(
         cfg.account_index = v as u32;
     }
 
+    let enabling = !prev.enabled && cfg.enabled;
+    let port_changing_while_enabled = cfg.enabled && old_port != cfg.port;
+    let binding_grant =
+        cfg.bound_grant_id.is_some() && cfg.bound_grant_id != prev.bound_grant_id;
+    let changing_account_with_grant =
+        cfg.bound_grant_id.is_some() && cfg.account_index != prev.account_index;
+
+    if enabling || port_changing_while_enabled || binding_grant || changing_account_with_grant {
+        let mut actions = Vec::new();
+        if enabling {
+            actions.push(format!(
+                "Start local Agent HTTP Gateway on 127.0.0.1:{}",
+                cfg.port
+            ));
+        } else if port_changing_while_enabled {
+            actions.push(format!(
+                "Move local Agent HTTP Gateway listener to 127.0.0.1:{}",
+                cfg.port
+            ));
+        }
+        if let Some(ref grant_id) = cfg.bound_grant_id {
+            if binding_grant || changing_account_with_grant {
+                actions.push(format!(
+                    "Bind spending transfer grant \"{grant_id}\" to wallet account #{}",
+                    cfg.account_index
+                ));
+            }
+        }
+        let msg = format!(
+            "Approve Agent Gateway security change?\n\n• {}\n\nAny local process holding the Agent Gateway API key can access this loopback API (and spend within the bound grant if armed). Only continue if you personally initiated this change.",
+            actions.join("\n• ")
+        );
+        crate::commands::config::confirm_native_dialog(
+            &app,
+            "Confirm Agent Gateway Change",
+            &msg,
+            "Approve",
+        )
+        .await?;
+    }
+
     gw.set_config(cfg.clone()).await;
     gateway::persist_config(&app, &cfg)?;
 
@@ -114,7 +178,19 @@ pub async fn agent_gateway_set_config(
 
 /// Mint a new access key (severs agents holding the old one). Returns the full key ONCE.
 #[tauri::command]
-pub async fn agent_gateway_rotate_key(app: AppHandle) -> Result<serde_json::Value, String> {
+pub async fn agent_gateway_rotate_key(
+    app: AppHandle,
+    webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+    crate::commands::config::require_trusted_local_webview(&webview, "Agent gateway key rotation")?;
+    crate::commands::config::confirm_native_dialog(
+        &app,
+        "Rotate Agent Gateway API Key",
+        "Generate a new Agent Gateway API key?\n\nExisting agents will be disconnected and the new plaintext API key will be displayed once. Only continue if you personally requested this rotation.",
+        "Rotate Key",
+    )
+    .await?;
+
     let gw = app.state::<AgentGatewayState>();
     let mut cfg = gw.config().await;
     cfg.api_key = gateway::gen_key();

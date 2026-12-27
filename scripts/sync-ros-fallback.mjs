@@ -77,13 +77,21 @@ function newestMtimeMs(dir) {
       if (ent.name === '.DS_Store') continue;
       const full = join(cur, ent.name);
       if (ent.isDirectory()) {
+        if (
+          full === join(dir, 'linux') ||
+          full === join(dir, 'monero')
+        ) {
+          continue;
+        }
         stack.push(full);
       } else {
         if (
-          full.includes(`${join('linux', 'toolbox.erofs')}`) ||
+          full.includes(`${join('dist', 'linux')}`) ||
           full.includes(`${join('dist', 'monero')}`) ||
           ent.name.startsWith('xmrlab') ||
           ent.name.startsWith('linuxlab') ||
+          (cur.endsWith(join('dist', 'assets')) &&
+            /^webllm(\.worker)?-.*\.js$/.test(ent.name)) ||
           (cur.endsWith(join('dist', 'm')) &&
             (ent.name.endsWith('-512.png') || ent.name.endsWith('-maskable.png') || ent.name.endsWith('.svg')))
         ) {
@@ -144,7 +152,14 @@ function compressTarZst(distDir, outPath) {
         '--exclude=./monero/*',
         '--exclude=./xmrlab*',
         '--exclude=./linuxlab*',
-        '--exclude=./linux/toolbox.erofs*',
+        // Exclude browser-only WASM Linux rootfs/kernel (~16.5 MB; loaded on demand via
+        // SHA-256-verified fallback) and browser WebLLM (~12 MB; native uses llama.cpp).
+        // Keep `./assets/react-globe.gl-*.js` (~450 KB compressed) so Network Globe works
+        // natively on `ros://local`, and keep `./assets/i18n-*.js` for offline localization.
+        '--exclude=./linux',
+        '--exclude=./linux/*',
+        '--exclude=./assets/webllm-*.js',
+        '--exclude=./assets/webllm.worker-*.js',
         '-cf',
         tarPath,
         '.',

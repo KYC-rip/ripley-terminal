@@ -3,6 +3,7 @@ import { Settings, Server, Zap, EyeOff, Check, RefreshCw, History, ShieldAlert, 
 import { Card } from './Card';
 import { useVault } from '../hooks/useVault';
 import { moneroRestoreHeightFromDate } from '../restoreHeight';
+import { confirmDialog } from '../utils/confirmDialog';
 
 
 /** mnr verified uplink helpers (optional clearnet preset — never the default). */
@@ -55,6 +56,7 @@ export function SettingsView() {
   const [mnrToken, setMnrToken] = useState('');
   const [mnrActive, setMnrActive] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [statusMessage, setStatusMessage] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [targetHeight, setTargetHeight] = useState<string>('');
   const [restoreDate, setRestoreDate] = useState<string>('');
   const [isRescanning, setIsRescanning] = useState(false);
@@ -145,7 +147,7 @@ export function SettingsView() {
 
   const handleReveal = async (path: string) => {
     const res = await window.api.openPath(path);
-    if (!res.success) alert(`Failed to open path: ${res.error}`);
+    if (!res.success) setStatusMessage({ type: 'error', text: `Failed to open path: ${res.error}` });
   };
 
   // 2. Save: One-time submission to backend
@@ -206,7 +208,7 @@ export function SettingsView() {
       setConfig(newConfig);
 
     } catch (e: any) {
-      alert(`SAVE_FAILED: ${e.message}`);
+      setStatusMessage({ type: 'error', text: `SAVE_FAILED: ${e.message}` });
       setSaveStatus('idle');
     }
   };
@@ -243,6 +245,28 @@ export function SettingsView() {
           <p className="text-xs text-xmr-dim uppercase tracking-widest">Adjust tactical parameters and cryptographic routing.</p>
         </div>
       </div>
+
+      {statusMessage && (
+        <div
+          role={statusMessage.type === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          className={`flex items-center justify-between gap-3 px-4 py-3 border text-xs font-black uppercase tracking-wider ${
+            statusMessage.type === 'error'
+              ? 'border-xmr-error/50 bg-xmr-error/10 text-xmr-error'
+              : 'border-xmr-green/50 bg-xmr-green/10 text-xmr-green'
+          }`}
+        >
+          <span>{statusMessage.text}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setStatusMessage(null)}
+            className="p-1 opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 font-black">
         {/* 🆔 Identity Section */}
@@ -643,13 +667,18 @@ export function SettingsView() {
                   <p className="text-xs text-xmr-dim uppercase font-black">Switch to the RipleyOS interface — the app relaunches. Exit anytime via RipleyOS Settings.</p>
                 </div>
                 <button
+                  type="button"
                   onClick={async () => {
-                    if (!confirm('Switch to RipleyOS (beta)? The app will relaunch. You can return via RipleyOS Settings → "Exit to classic wallet".')) return;
+                    const ok = await confirmDialog(
+                      'Switch to RipleyOS (beta)? The app will relaunch. You can return via RipleyOS Settings → "Exit to classic wallet".',
+                      { title: 'Switch to RipleyOS', kind: 'info' }
+                    );
+                    if (!ok) return;
                     try {
                       await (window.api as any).setUiMode('ros');
                       // On success the process relaunches — this line never runs.
                     } catch (e: any) {
-                      alert(`SWITCH_FAILED: ${e}`);
+                      setStatusMessage({ type: 'error', text: `SWITCH_FAILED: ${e?.message || e}` });
                     }
                   }}
                   className="px-3 py-1.5 border border-xmr-border text-[10px] uppercase font-black hover:border-xmr-green hover:text-xmr-green transition-all cursor-pointer"
@@ -690,10 +719,11 @@ export function SettingsView() {
                 <p className="text-xs text-xmr-dim uppercase font-black">Restore all dismissed 'How It Works' banners</p>
               </div>
               <button
+                type="button"
                 onClick={() => {
                   localStorage.removeItem('hide_explainer_vault_churn');
                   localStorage.removeItem('hide_explainer_vault_splinter');
-                  alert("CONTEXT_RESET: Educational banners will reappear.");
+                  setStatusMessage({ type: 'success', text: 'CONTEXT_RESET: Educational banners will reappear.' });
                 }}
                 className="px-3 py-1.5 border border-xmr-border text-[10px] uppercase font-black hover:border-xmr-green hover:text-xmr-green transition-all cursor-pointer"
               >
@@ -717,7 +747,7 @@ export function SettingsView() {
                     if (res?.success) {
                       setLocalSettings({ ...localSettings, skin_background: res.data || '' });
                     } else if (res?.error && res.error !== 'Cancelled') {
-                      alert(`Failed to load image: ${res.error}`);
+                      setStatusMessage({ type: 'error', text: `Failed to load image: ${res.error}` });
                     }
                   }}
                   className="px-4 py-2 bg-xmr-base border border-xmr-border hover:border-xmr-accent text-xmr-green text-xs font-black uppercase transition-colors cursor-pointer flex items-center gap-2"
@@ -823,9 +853,27 @@ export function SettingsView() {
         {/* ☢️ Danger Zone */}
         <section className="space-y-4 pt-4">
           <h3 className="text-xs font-black text-xmr-error flex items-center gap-2 uppercase"><ShieldAlert size={14} /> Dangerous_Sector</h3>
-          <Card noPadding={false} topGradientAccentColor='xmr-error' className="p-6 bg-xmr-error/5 border-xmr-error/30 flex items-center justify-between">
+          <Card noPadding={false} topGradientAccentColor='xmr-error' className="p-6 bg-xmr-error/5 border-xmr-error/30 flex items-center justify-between gap-4">
             <div className="space-y-1"><span className="text-xs font-black text-xmr-error uppercase">Nuclear_Burn_ID</span><p className="text-xs text-xmr-error/60 uppercase font-black">Erase local seed and vault keys forever.</p></div>
-            <button onClick={() => purgeIdentity(activeId)} className="px-4 py-2 border border-xmr-error text-xmr-error text-xs font-black hover:bg-xmr-error hover:text-white transition-all uppercase cursor-pointer">Burn_Everything</button>
+            <button
+              type="button"
+              onClick={async () => {
+                const targetName = currentIdentity?.name || activeId;
+                const ok = await confirmDialog(
+                  `PERMANENTLY ERASE local seed, keys, and vault files for [${targetName}]?\n\nThis action CANNOT be undone. Ensure you have backed up your 25-word recovery seed first.`,
+                  { title: '⚠️ BURN EVERYTHING', kind: 'warning' }
+                );
+                if (!ok) return;
+                try {
+                  await purgeIdentity(activeId, { skipConfirm: true });
+                } catch (e: any) {
+                  setStatusMessage({ type: 'error', text: `PURGE_FAILED: ${e?.message || e}` });
+                }
+              }}
+              className="px-4 py-2 border border-xmr-error text-xmr-error text-xs font-black hover:bg-xmr-error hover:text-white transition-all uppercase cursor-pointer shrink-0"
+            >
+              Burn_Everything
+            </button>
           </Card>
         </section>
       </div>

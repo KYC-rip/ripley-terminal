@@ -425,7 +425,14 @@ pub(crate) async fn load_pool_nodes(app: &AppHandle, section: &str) -> Vec<(Stri
             }
         }
     } else {
-        match reqwest::Client::new()
+        static NODES_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = NODES_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+        match client
             .get(GITHUB_NODES_URL)
             .timeout(Duration::from_secs(8))
             .send()
@@ -494,44 +501,44 @@ async fn race_nodes<C: DaemonConnector>(
 
 /// Race an explicit node list — first to connect wins (15s cap). Split out so the
 /// custom-node fallback path can race the public pool without the custom override.
+/// Uses a `JoinSet` so every losing / timed-out connect task is immediately aborted
+/// on first win instead of keeping ~19 orphaned Tor circuits dialing.
 async fn race_list<C: DaemonConnector>(
     connector: &C,
     nodes: Vec<(String, String)>,
 ) -> RaceOutcome<C::Transport> {
-    use tokio::sync::mpsc;
-    let (tx, mut rx) = mpsc::channel(1);
-    // Failures go on an unbounded channel and are sent BEFORE the task's winner sender
-    // drops, so when `rx.recv()` yields None (every task done, nobody won) every reason is
-    // already queued; the drain below cannot miss one.
-    let (ftx, mut frx) = mpsc::unbounded_channel::<(String, String)>();
-
+    let mut set = tokio::task::JoinSet::new();
     for (label, url) in nodes {
-        let tx = tx.clone();
-        let ftx = ftx.clone();
         let connector = connector.clone();
-        tokio::spawn(async move {
+        set.spawn(async move {
             match connector.connect(url.clone()).await {
-                Ok(daemon) => {
-                    let _ = tx.send((label, url, daemon)).await;
-                }
+                Ok(daemon) => Ok((label, url, daemon)),
                 Err(reason) => {
                     log::debug!("node {label} failed: {reason}");
-                    let _ = ftx.send((label, reason));
+                    Err((label, reason))
                 }
             }
         });
     }
-    drop(tx);
-    drop(ftx);
 
-    let winner = tokio::select! {
-        result = rx.recv() => result,
-        _ = sleep(Duration::from_secs(15)) => None,
-    };
+    let mut winner = None;
     let mut failures = Vec::new();
-    while let Ok(f) = frx.try_recv() {
-        failures.push(f);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+        match joined {
+            Ok(Ok(win)) => {
+                winner = Some(win);
+                break;
+            }
+            Ok(Err(failure)) => failures.push(failure),
+            Err(join_err) => {
+                if !join_err.is_cancelled() {
+                    log::debug!("node race task failed: {join_err}");
+                }
+            }
+        }
     }
+    set.abort_all();
     RaceOutcome { winner, failures }
 }
 
@@ -2557,7 +2564,17 @@ async fn pool_loop<C: DaemonConnector>(
             if scan_height >= daemon_height {
                 if persisted_height != scan_height {
                     cache.scan_height = scan_height;
-                    if storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache).is_ok() {
+                    let save_dir = data_dir.clone();
+                    let save_id = identity_id.clone();
+                    let save_cache = cache.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        storage::save_output_cache_for_network(&save_dir, &save_id, pool_network, &save_cache)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some();
+                    if saved {
                         persisted_height = scan_height;
                     }
                 }
@@ -2709,7 +2726,17 @@ async fn pool_loop<C: DaemonConnector>(
             }
             scan_height = scan_height + blocks.len() as u64;
             cache.scan_height = scan_height;
-            if storage::save_output_cache_for_network(&data_dir, &identity_id, pool_network, &cache).is_ok() {
+            let save_dir = data_dir.clone();
+            let save_id = identity_id.clone();
+            let save_cache = cache.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                storage::save_output_cache_for_network(&save_dir, &save_id, pool_network, &save_cache)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some();
+            if saved {
                 persisted_height = scan_height;
             }
             log::info!(

@@ -274,7 +274,14 @@ pub async fn fetch_price_history(app: AppHandle, pair: String) -> Result<Value, 
             Err(e) => return Ok(json!({ "success": false, "error": format!("Proxy: {}", e) })),
         }
     } else {
-        let resp = match reqwest::Client::new().get(&url).send().await {
+        static VIGIL_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = VIGIL_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+        let resp = match client.get(&url).send().await {
             Ok(r) => r,
             Err(e) => return Ok(json!({ "success": false, "error": format!("{}", e) })),
         };

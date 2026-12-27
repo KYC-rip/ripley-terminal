@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Shield, Lock, X, Zap, Bot, ExternalLink, ChevronRight, AlertCircle, Copy, Check, Users, ChevronUp, ChevronDown } from 'lucide-react';
 import { useVault } from '../../hooks/useVault';
@@ -13,6 +13,25 @@ export const XMR402Modal: React.FC = () => {
   const [copiedProof, setCopiedProof] = useState(false);
   const [showAccountSelector, setShowAccountSelector] = useState(false);
   const [paymentStep, setPaymentStep] = useState<string>('');
+
+  const handleDeny = useCallback(async () => {
+    if (!monero402Challenge) return;
+    if (monero402Challenge.type === 'agent') {
+      await window.api.authorizeXmr402(monero402Challenge.id, null);
+    }
+    clearMonero402Challenge();
+  }, [monero402Challenge, clearMonero402Challenge]);
+
+  useEffect(() => {
+    if (!monero402Challenge) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isProcessing) {
+        void handleDeny();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [monero402Challenge, isProcessing, handleDeny]);
 
   if (!monero402Challenge) return null;
 
@@ -121,13 +140,6 @@ export const XMR402Modal: React.FC = () => {
     }, 2000);
   };
 
-  const handleDeny = async () => {
-    if (type === 'agent') {
-      await window.api.authorizeXmr402(id, null);
-    }
-    clearMonero402Challenge();
-  };
-
   const activeAccount = accounts.find(a => a.index === selectedAccountIndex) || accounts[0];
 
   return (
@@ -139,6 +151,9 @@ export const XMR402Modal: React.FC = () => {
         className="fixed inset-0 z-[200] flex items-center justify-center bg-black/90 backdrop-blur-md p-6 font-mono"
       >
         <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="xmr402-modal-title"
           initial={{ scale: 0.9, opacity: 0, y: 20 }}
           animate={{ scale: 1, opacity: 1, y: 0 }}
           exit={{ scale: 0.9, opacity: 0, y: 20 }}
@@ -151,11 +166,11 @@ export const XMR402Modal: React.FC = () => {
                 <Shield size={20} className="text-xmr-accent" />
               </div>
               <div>
-                <h2 className="text-sm font-black uppercase tracking-[0.2em] text-xmr-accent italic">Authorization_Required</h2>
+                <h2 id="xmr402-modal-title" className="text-sm font-black uppercase tracking-[0.2em] text-xmr-accent italic">Authorization_Required</h2>
                 <p className="text-[10px] text-xmr-dim uppercase tracking-widest font-black">XMR402 // Tactical Execution Request</p>
               </div>
             </div>
-            <button onClick={handleDeny} className="text-xmr-dim hover:text-xmr-error transition-colors cursor-pointer">
+            <button type="button" aria-label="Deny and close authorization dialog" onClick={handleDeny} className="text-xmr-dim hover:text-xmr-error transition-colors cursor-pointer">
               <X size={20} />
             </button>
           </div>
@@ -228,7 +243,7 @@ export const XMR402Modal: React.FC = () => {
                         <span className={`text-[9px] uppercase font-black ${copiedTxid ? 'text-xmr-green' : ''}`}>{copiedTxid ? 'Copied' : 'Copy'}</span>
                       </button>
                     </div>
-                    <div className="text-[11px] text-xmr-green font-mono break-all leading-tight opacity-80 bg-xmr-base p-2 border border-xmr-border/20">
+                    <div className="text-[11px] text-xmr-green font-mono break-all leading-tight opacity-80 bg-xmr-base p-2 border border-xmr-border/20 select-text">
                       {successData.txid}
                     </div>
                   </div>
@@ -236,12 +251,12 @@ export const XMR402Modal: React.FC = () => {
                   <div className="p-4 bg-xmr-surface border border-xmr-border/40 relative">
                     <div className="flex justify-between items-center mb-1">
                       <div className="text-[10px] text-xmr-dim uppercase font-black tracking-widest">Cryptographic_Proof</div>
-                      <button onClick={() => copyToClipboard(successData.proof, 'proof')} className="text-xmr-dim hover:text-xmr-green transition-colors flex items-center gap-1 cursor-pointer">
+                      <button type="button" onClick={() => copyToClipboard(successData.proof, 'proof')} className="text-xmr-dim hover:text-xmr-green transition-colors flex items-center gap-1 cursor-pointer">
                         {copiedProof ? <Check size={12} className="text-xmr-green" /> : <Copy size={12} />}
                         <span className={`text-[9px] uppercase font-black ${copiedProof ? 'text-xmr-green' : ''}`}>{copiedProof ? 'Copied' : 'Copy'}</span>
                       </button>
                     </div>
-                    <div className="text-[11px] text-xmr-green font-mono break-all leading-tight opacity-80 bg-xmr-base p-2 border border-xmr-border/20 h-24 overflow-y-auto">
+                    <div className="text-[11px] text-xmr-green font-mono break-all leading-tight opacity-80 bg-xmr-base p-2 border border-xmr-border/20 h-24 overflow-y-auto select-text">
                       {successData.proof}
                     </div>
                   </div>
@@ -320,22 +335,25 @@ export const XMR402Modal: React.FC = () => {
                       className="w-full bg-xmr-surface border border-xmr-border p-4 pl-12 text-xs text-xmr-green font-black outline-none focus:border-xmr-green transition-all"
                     />
                   </div>
-                  {error && (
-                    <div className="flex items-center gap-2 text-xmr-error text-[10px] font-black uppercase italic animate-pulse">
-                      <AlertCircle size={12} /> {error}
-                    </div>
-                  )}
+                  <div role="alert" aria-live="polite">
+                    {error && (
+                      <div className="flex items-center gap-2 text-xmr-error text-[10px] font-black uppercase italic animate-pulse">
+                        <AlertCircle size={12} /> {error}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* Actions */}
                 <div className="pt-2 flex gap-4">
                   <button
+                      type="button"
                       disabled={!password || isProcessing || (Number(activeAccount?.unlockedBalance) < Number(amount))}
                     onClick={handleAuthorize}
                       className="flex-grow py-4 bg-xmr-green text-xmr-base border border-xmr-green font-black uppercase text-xs tracking-[0.2em] hover:bg-xmr-base hover:text-xmr-green transition-all shadow-[0_0_20px_rgba(0,255,65,0.2)] hover:shadow-[0_0_25px_rgba(0,255,65,0.4)] cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                       {isProcessing ? <RefreshCw size={16} className="animate-spin shrink-0" /> : <ChevronRight size={16} className="shrink-0" />}
-                      <span className="truncate max-w-full inline-block">
+                      <span aria-live="polite" className="truncate max-w-full inline-block">
                         {isProcessing ? (paymentStep || 'Processing...') : 'Confirm_Execution'}
                       </span>
                   </button>

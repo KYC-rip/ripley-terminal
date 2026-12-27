@@ -13,25 +13,11 @@ use std::path::Path;
 use serde_json::json;
 use tauri::{AppHandle, Manager};
 
+use crate::commands::config::CallerWebview;
 use crate::wallet::WalletState;
 
-#[cfg(target_os = "android")]
-type CallerWebview = tauri::WebviewWindow;
-#[cfg(not(target_os = "android"))]
-type CallerWebview = tauri::Webview;
-
-#[cfg(target_os = "android")]
 fn check_origin(webview: &CallerWebview) -> Result<(), String> {
-    crate::require_local(webview)
-}
-
-#[cfg(not(target_os = "android"))]
-fn check_origin(webview: &CallerWebview) -> Result<(), String> {
-    if matches!(webview.label(), "main" | "ros") {
-        Ok(())
-    } else {
-        Err("Duress wipe is only allowed from the primary RipleyOS window".into())
-    }
+    crate::commands::config::require_trusted_local_webview(webview, "Duress wipe")
 }
 
 /// Overwrite a regular file's bytes with zeros in-place (without following symlinks)
@@ -233,6 +219,18 @@ pub async fn duress_wipe_all(
 ) -> Result<(), String> {
     check_origin(&webview)?;
     let wipe_vaults = include_vaults.unwrap_or(true);
+    let confirm_msg = if wipe_vaults {
+        "Permanently shred ALL local wallets, encrypted vaults, seeds, Nostr keys, caches, and RipleyOS data on this device?\n\nThis action is irreversible and cannot be undone."
+    } else {
+        "Wipe all RipleyOS session data, Nostr keys, wallpapers, and watch-sync credentials on this device? Encrypted wallet vaults will be retained."
+    };
+    crate::commands::config::confirm_native_dialog(
+        &app,
+        "Confirm Device Wipe",
+        confirm_msg,
+        "Wipe Device",
+    )
+    .await?;
 
     // 1. Immediately zeroize WalletState RAM keys/outputs/caches, wipe TransferGrantLedger,
     //    stop SyncPool, stop LAN migration, and stop Desktop AgentGateway / LinuxNet / LocalAI.

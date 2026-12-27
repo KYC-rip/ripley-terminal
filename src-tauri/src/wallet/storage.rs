@@ -282,7 +282,7 @@ pub struct AndroidChain {
     pub spends_verified_to: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct OutputCache {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub android_chain: Option<AndroidChain>,
@@ -373,16 +373,33 @@ fn unseal_ripc1_for_dir(data_dir: &Path, data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Encrypt an `OutputCache` in Android `RIPA2` password-sealed format
-/// (`b"RIPA2" || 16B Argon2id salt || 12B nonce || ChaCha20-Poly1305 ciphertext`).
-pub fn seal_ripa2(cache: &OutputCache, password: &str) -> Result<Vec<u8>, String> {
+/// Cached Argon2id-derived key + salt for Android `RIPA2` output-cache sealing.
+/// Derived once per unlock (or password change) and zeroized on drop/lock/duress.
+/// Every `seal_ripa2_with_key` call still generates a fresh random 96-bit nonce for
+/// ChaCha20-Poly1305 AEAD, preserving full wire compatibility and AEAD security
+/// without re-running 19 MiB Argon2id every 20 blocks.
+#[derive(Clone)]
+pub struct Ripa2Key {
+    pub salt: [u8; SALT_LEN],
+    pub key: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl Ripa2Key {
+    pub fn derive_new(password: &str) -> Self {
+        let mut salt = [0u8; SALT_LEN];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let key = derive_key(password, &salt);
+        Self { salt, key }
+    }
+}
+
+/// Encrypt an `OutputCache` in Android `RIPA2` password-sealed format using a
+/// pre-derived `Ripa2Key` (`b"RIPA2" || 16B Argon2id salt || fresh 12B nonce || ciphertext`).
+pub fn seal_ripa2_with_key(cache: &OutputCache, cached: &Ripa2Key) -> Result<Vec<u8>, String> {
     let plaintext = Zeroizing::new(serde_json::to_vec(cache).map_err(|e| e.to_string())?);
-    let mut salt = [0u8; SALT_LEN];
     let mut nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
     rand::thread_rng().fill_bytes(&mut nonce);
-    let key = derive_key(password, &salt);
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let cipher = ChaCha20Poly1305::new(cached.key.as_ref().into());
     let ct = cipher
         .encrypt(
             chacha20poly1305::Nonce::from_slice(&nonce),
@@ -391,14 +408,22 @@ pub fn seal_ripa2(cache: &OutputCache, password: &str) -> Result<Vec<u8>, String
         .map_err(|_| "Android cache encryption failed".to_string())?;
     let mut data = Vec::with_capacity(RIPA2_MAGIC.len() + SALT_LEN + NONCE_LEN + ct.len());
     data.extend_from_slice(RIPA2_MAGIC);
-    data.extend_from_slice(&salt);
+    data.extend_from_slice(&cached.salt);
     data.extend_from_slice(&nonce);
     data.extend_from_slice(&ct);
     Ok(data)
 }
 
-/// Decrypt an `OutputCache` from Android `RIPA2` password-sealed bytes.
-pub fn open_ripa2(data: &[u8], password: &str) -> Result<OutputCache, String> {
+/// Encrypt an `OutputCache` in Android `RIPA2` password-sealed format
+/// (`b"RIPA2" || 16B Argon2id salt || 12B nonce || ChaCha20-Poly1305 ciphertext`).
+pub fn seal_ripa2(cache: &OutputCache, password: &str) -> Result<Vec<u8>, String> {
+    let key = Ripa2Key::derive_new(password);
+    seal_ripa2_with_key(cache, &key)
+}
+
+/// Decrypt an `OutputCache` from Android `RIPA2` password-sealed bytes and return
+/// both the cache and the derived `Ripa2Key` so subsequent saves reuse the key.
+pub fn open_ripa2_with_key(data: &[u8], password: &str) -> Result<(OutputCache, Ripa2Key), String> {
     if !data.starts_with(RIPA2_MAGIC) {
         return Err("Not a RIPA2 cache".into());
     }
@@ -416,8 +441,14 @@ pub fn open_ripa2(data: &[u8], password: &str) -> Result<OutputCache, String> {
             )
             .map_err(|_| "Android cache authentication failed; original retained".to_string())?,
     );
-    serde_json::from_slice(&pt)
-        .map_err(|_| "Android cache schema invalid; original retained".to_string())
+    let cache = serde_json::from_slice(&pt)
+        .map_err(|_| "Android cache schema invalid; original retained".to_string())?;
+    Ok((cache, Ripa2Key { salt, key }))
+}
+
+/// Decrypt an `OutputCache` from Android `RIPA2` password-sealed bytes.
+pub fn open_ripa2(data: &[u8], password: &str) -> Result<OutputCache, String> {
+    open_ripa2_with_key(data, password).map(|(cache, _)| cache)
 }
 
 fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Vec<u8> {
@@ -1007,6 +1038,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cached_ripa2_key_reuses_salt_with_fresh_nonce_and_roundtrips() {
+        let mut cache = OutputCache {
+            scan_height: 3_750_500,
+            ..Default::default()
+        };
+        let key = Ripa2Key::derive_new("cache-pass-42");
+        let blob1 = seal_ripa2_with_key(&cache, &key).unwrap();
+        cache.scan_height = 3_750_520;
+        let blob2 = seal_ripa2_with_key(&cache, &key).unwrap();
+
+        // Same salt (reused key), fresh 96-bit nonce per write.
+        assert_eq!(&blob1[5..21], &blob2[5..21]);
+        assert_ne!(&blob1[21..33], &blob2[21..33]);
+
+        let (decoded, recovered_key) = open_ripa2_with_key(&blob2, "cache-pass-42").unwrap();
+        assert_eq!(decoded.scan_height, 3_750_520);
+        assert_eq!(recovered_key.salt, key.salt);
+        assert_eq!(*recovered_key.key, *key.key);
+        assert!(open_ripa2(&blob2, "wrong-password").is_err());
+    }
+}
+
+static ANDROID_CACHE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Seal the Android cache using a pre-derived `Ripa2Key` (avoids re-running 19 MiB
+/// Argon2id on every scan batch while still using a fresh ChaCha20-Poly1305 nonce).
+pub fn android_save_cache_for_network_with_key(
+    dir: &Path,
+    id: &str,
+    network: monero_address::Network,
+    cache: &OutputCache,
+    key: &Ripa2Key,
+) -> Result<(), String> {
+    let _writer = ANDROID_CACHE_WRITER
+        .lock()
+        .map_err(|_| "Android cache writer poisoned".to_string())?;
+    let data = seal_ripa2_with_key(cache, key)?;
+    atomic_write(&output_cache_path_for_network(dir, id, network)?, &data)
 }
 
 // Seal the Android cache with the unlocked wallet password (`RIPA2`).
@@ -1018,24 +1089,22 @@ pub fn android_save_cache_for_network(
     cache: &OutputCache,
     password: &str,
 ) -> Result<(), String> {
-    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writer = WRITER
-        .lock()
-        .map_err(|_| "Android cache writer poisoned".to_string())?;
-    let data = seal_ripa2(cache, password)?;
-    atomic_write(&output_cache_path_for_network(dir, id, network)?, &data)
+    let key = Ripa2Key::derive_new(password);
+    android_save_cache_for_network_with_key(dir, id, network, cache, &key)
 }
 
-pub fn android_load_cache_for_network(
+/// Load the Android cache and return the derived `Ripa2Key` for reuse across subsequent
+/// scan-batch saves during this unlocked session.
+pub fn android_load_cache_for_network_with_key(
     dir: &Path,
     id: &str,
     network: monero_address::Network,
     password: &str,
-) -> Result<Option<OutputCache>, String> {
+) -> Result<(Option<OutputCache>, Ripa2Key), String> {
     let path = output_cache_path_for_network(dir, id, network)?;
     let data = match crate::paths::read_confined_bytes(&path) {
         Ok(d) => d,
-        Err(_) if !path.exists() => return Ok(None),
+        Err(_) if !path.exists() => return Ok((None, Ripa2Key::derive_new(password))),
         Err(e) => return Err(e),
     };
     if !data.starts_with(RIPA2_MAGIC) {
@@ -1050,8 +1119,19 @@ pub fn android_load_cache_for_network(
         };
         let cache: OutputCache = serde_json::from_slice(&plain_bytes)
             .map_err(|_| "Legacy/imported Android cache invalid; original retained".to_string())?;
-        android_save_cache_for_network(dir, id, network, &cache, password)?;
-        return Ok(Some(cache));
+        let key = Ripa2Key::derive_new(password);
+        android_save_cache_for_network_with_key(dir, id, network, &cache, &key)?;
+        return Ok((Some(cache), key));
     }
-    open_ripa2(&data, password).map(Some)
+    let (cache, key) = open_ripa2_with_key(&data, password)?;
+    Ok((Some(cache), key))
+}
+
+pub fn android_load_cache_for_network(
+    dir: &Path,
+    id: &str,
+    network: monero_address::Network,
+    password: &str,
+) -> Result<Option<OutputCache>, String> {
+    android_load_cache_for_network_with_key(dir, id, network, password).map(|(cache, _)| cache)
 }

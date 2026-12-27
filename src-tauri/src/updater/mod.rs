@@ -13,8 +13,81 @@ pub mod ota;
 pub mod protocol;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tauri::AppHandle;
+
+enum BundleState {
+    Loading,
+    Ready(Arc<protocol::RosBundle>),
+    Failed,
+}
+
+/// Deferred holder for the verified on-device ROS bundle.
+///
+/// Unpacking + SHA-256 verifying the `.tar.zst` bundle is CPU-bound. Spawning
+/// `load_bundle_at_launch()` on a background thread and publishing the result
+/// into `BundleSlot` lets `.setup()` create the WebView window immediately without
+/// blocking the UI thread; the `ros://` protocol handler waits (bounded) on the
+/// slot until ready (or wakes immediately if integrity verification failed).
+pub struct BundleSlot {
+    inner: Mutex<BundleState>,
+    cv: Condvar,
+}
+
+impl BundleSlot {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(BundleState::Loading),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn set(&self, bundle: protocol::RosBundle) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *g = BundleState::Ready(Arc::new(bundle));
+        self.cv.notify_all();
+    }
+
+    pub fn set_failed(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *g = BundleState::Failed;
+        self.cv.notify_all();
+    }
+
+    pub fn get_timeout(&self, timeout: std::time::Duration) -> Option<Arc<protocol::RosBundle>> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match &*g {
+                BundleState::Ready(b) => return Some(Arc::clone(b)),
+                BundleState::Failed => return None,
+                BundleState::Loading => {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    let (next, res) = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                    if res.timed_out() {
+                        return match &*g {
+                            BundleState::Ready(b) => Some(Arc::clone(b)),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for BundleSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Semver of the bundle actually loaded into RAM at launch (`CARGO_PKG_VERSION` for bundled
 /// fallback, or `state.version` if a cached OTA was loaded). Lets manual `check_ros_update`
@@ -377,4 +450,35 @@ pub async fn ros_channel_status(app: AppHandle) -> Result<ChannelStatus, String>
         active_version: active_version(&app),
         source: crate::commands::config::read_ros_source(&app),
     })
+}
+
+#[cfg(test)]
+mod bundle_slot_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    #[test]
+    fn bundle_slot_wakes_immediately_on_ready_and_failure() {
+        let slot = Arc::new(BundleSlot::new());
+        let writer = Arc::clone(&slot);
+        let t = std::thread::spawn(move || {
+            let mut m = HashMap::new();
+            m.insert("index.html".to_string(), b"ok".to_vec());
+            writer.set(protocol::RosBundle::from_map(m));
+        });
+        let got = slot.get_timeout(Duration::from_secs(5)).expect("bundle ready");
+        assert_eq!(got.len(), 1);
+        t.join().unwrap();
+
+        let failed = Arc::new(BundleSlot::new());
+        let fwriter = Arc::clone(&failed);
+        let t2 = std::thread::spawn(move || {
+            fwriter.set_failed();
+        });
+        let start = std::time::Instant::now();
+        assert!(failed.get_timeout(Duration::from_secs(5)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        t2.join().unwrap();
+    }
 }

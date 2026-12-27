@@ -59,7 +59,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="app.ros.rip" />
-                <data android:scheme="http" android:host="app.ros.rip" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

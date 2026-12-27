@@ -23,6 +23,14 @@ export function AddressDisplay({ address, className = '', truncate = false, leng
     copy(address);
   };
 
+  const handleCodeClick = (e: MouseEvent) => {
+    // Allow users to drag-select any part of the address or tx hash without
+    // hijacking the selection; single click still copies the full address.
+    const selected = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+    if (selected && selected.length > 0) return;
+    handleCopy(e);
+  };
+
   if (!address) return <span className="opacity-30 italic">WAITING_FOR_UPLINK...</span>;
 
   const raw = truncate ? address.substring(0, length) : address;
@@ -46,26 +54,42 @@ export function AddressDisplay({ address, className = '', truncate = false, leng
 
   return (
     <div
-      onClick={handleCopy}
-      className={`group relative items-center gap-2 cursor-pointer transition-all active:scale-95 ${className}`}
-      title="Click to Copy Full Address"
+      className={`group relative inline-flex items-center gap-1.5 max-w-full ${className}`}
     >
-      <code className={`font-mono flex flex-wrap gap-x-1 group-hover:opacity-80 transition-colors`}>
-        {copied && <div className={`absolute flex items-center gap-1 transition-all duration-300 ${copied ? 'opacity-100 translate-x-0' : 'opacity-0 -translate-x-2 pointer-events-none'}`}>
-          <span className="text-xs font-black bg-xmr-green text-xmr-base px-1 rounded-sm leading-tight">COPIED</span>
-          <Check size={10} className="text-xmr-green" />
-        </div>}
+      <code
+        onClick={handleCodeClick}
+        className="font-mono flex flex-wrap gap-x-1 select-text cursor-text hover:opacity-80 transition-colors"
+        title="Click to copy or drag to select"
+      >
         {formattedBlocks}
         {truncate && address.length > length && <span className="opacity-40">...</span>}
       </code>
 
-      {/* Hover Icon (Hidden when copied) */}
-      {!copied && showCopyIndicator && (
-        <Copy
-          size={10}
-          className="opacity-0 group-hover:opacity-100 transition-opacity text-xmr-green shrink-0 absolute top-0 right-1 -translate-y-1/2"
-        />
-      )}
+      <button
+        type="button"
+        onClick={handleCopy}
+        aria-label={copied ? 'Copied full address' : 'Copy full address'}
+        title={copied ? 'Copied' : 'Copy Full Address'}
+        className={`inline-flex items-center gap-1 shrink-0 px-1 py-0.5 rounded-sm transition-all cursor-pointer active:scale-95 ${
+          copied
+            ? 'text-xmr-green'
+            : showCopyIndicator
+              ? 'text-xmr-dim hover:text-xmr-green'
+              : 'text-xmr-dim/70 hover:text-xmr-green'
+        }`}
+      >
+        {copied ? <Check size={11} className="text-xmr-green" /> : <Copy size={11} />}
+      </button>
+
+      <span
+        role="status"
+        aria-live="polite"
+        className={`text-[10px] font-black bg-xmr-green text-xmr-base px-1 rounded-sm leading-tight shrink-0 transition-opacity duration-200 ${
+          copied ? 'opacity-100' : 'opacity-0 pointer-events-none sr-only'
+        }`}
+      >
+        {copied ? 'COPIED' : ''}
+      </span>
     </div>
   );
 }

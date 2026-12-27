@@ -5,6 +5,7 @@ import { AuthForm, type RestoreMode } from './auth/AuthForm';
 import { planAuthSubmit } from '../seedVerdict';
 import { IdentitySwitcher } from './auth/IdentitySwitcher';
 import { LogEntry } from '../contexts/VaultContext';
+import { confirmDialog } from '../utils/confirmDialog';
 
 /** Tauri-only: classic wallet ↔ RipleyOS desktop switch (Electron preload has no setUiMode). */
 function canSwitchUiMode(): boolean {
@@ -88,11 +89,13 @@ export function AuthView({ onUnlock, onImportViewOnly, isInitialSetup, identitie
   /** Relaunch into RipleyOS desktop (beta). Does not require vault unlock — ui_mode is shell config. */
   const enterRipleyOs = async () => {
     if (!canSwitchUiMode() || rosSwitching) return;
-    if (!confirm(
+    const ok = await confirmDialog(
       'Open RipleyOS desktop (beta)?\n\n'
       + 'The app will relaunch into the privacy OS UI. Your classic wallet stays on this device.\n\n'
       + 'Return anytime: RipleyOS Settings → “Exit to classic wallet”.',
-    )) return;
+      { title: 'Open RipleyOS', kind: 'info' }
+    );
+    if (!ok) return;
     setRosSwitching(true);
     setError('');
     try {

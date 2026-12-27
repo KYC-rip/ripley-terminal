@@ -105,8 +105,6 @@
     "allow-ros-kv-remove",
     "allow-ros-kv-clear",
     "allow-agent-gateway-status",
-    "allow-agent-gateway-set-config",
-    "allow-agent-gateway-rotate-key",
     "allow-agent-web-read",
     "allow-local-ai-status",
     "allow-local-ai-download",
@@ -125,7 +123,6 @@
     "allow-wallpaper-save",
     "allow-wallpaper-url",
     "allow-wallpaper-clear",
-    "allow-duress-wipe-all",
     "notification:default"
   ]
 }
