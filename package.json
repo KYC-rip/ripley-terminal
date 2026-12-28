@@ -1,7 +1,7 @@
 {
   "name": "ripley-terminal",
   "displayName": "Ripley Terminal",
-  "version": "2.1.30",
+  "version": "2.1.31",
   "description": "Tactical Monero Desktop Wallet",
   "repository": {
     "type": "git",
