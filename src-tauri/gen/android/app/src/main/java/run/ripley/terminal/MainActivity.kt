@@ -75,6 +75,7 @@ class MainActivity : TauriActivity() {
     private const val PREF_IMMERSIVE_BAR = "immersive_status_bar"
     private const val PREF_LIGHT_BARS = "light_system_bars"
     @Volatile private var currentRef: java.lang.ref.WeakReference<MainActivity>? = null
+    @Volatile private var webViewCreatedProcessWide: Boolean = false
 
     /** Live MainActivity instance. Tauri's PluginManager keeps NativeIoPlugin alive across
      *  Activity recreations (configuration/cutout/relaunch), so plugin commands must resolve
@@ -133,11 +134,13 @@ class MainActivity : TauriActivity() {
   private var webPaused = false
   private var pendingNetworkRefresh = false
   private var lastPushedDeviceStatus: String? = null
+  private var lastPushedInsetsKey: String? = null
+  private var firstPageFinished = false
   private var foregroundMonitorsRegistered = false
+  private var pendingProcessHandoff = false
   private val reapplyImmersiveRunnable = Runnable {
     if (immersiveStatusBar) {
       applyImmersiveStatusBar()
-      findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
       pushInsets()
     }
   }
@@ -174,7 +177,7 @@ class MainActivity : TauriActivity() {
   /** Re-push safe-area CSS tokens and gesture-nav flag while the ROS bundle boots (bounded, never infinite). */
   private val pump = object : Runnable {
     override fun run() {
-      pushInsets()
+      pushInsets(force = bootPumpTicks == 0)
       pushDeviceStatus()
       if (++bootPumpTicks < 12) {
         handler.postDelayed(this, 700)
@@ -207,11 +210,23 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun themeSurfaceColor(): Int =
+    if (lightSystemBars) Color.parseColor("#F4F3EF") else Color.parseColor("#08080B")
+
+  private fun syncSurfaceBackground() {
+    val bg = themeSurfaceColor()
+    web?.setBackgroundColor(bg)
+    if (firstPageFinished) {
+      window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(bg))
+    }
+  }
+
   private fun applySystemBars() {
     WindowCompat.getInsetsController(window, window.decorView).apply {
       isAppearanceLightStatusBars = lightSystemBars
       isAppearanceLightNavigationBars = lightSystemBars
     }
+    syncSurfaceBackground()
   }
 
   fun setSystemBars(light: Boolean) {
@@ -249,7 +264,6 @@ class MainActivity : TauriActivity() {
     if (!immersiveStatusBar) return
     handler.removeCallbacks(reapplyImmersiveRunnable)
     applyImmersiveStatusBar()
-    findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
     pushInsets()
     // Android 14-16 SystemUI often finishes keyguard dismissal 150-500ms after onResume/onUserPresent
     // and briefly restores the status bar; re-hide cleanly once keyguard animation settles.
@@ -1274,7 +1288,11 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    webViewCreatedProcessWide = true
     web = webView
+    // Match the active ROS surface color immediately so Chromium never flashes default opaque
+    // white (#FFFFFF) behind the DOM on initial attach or when resuming from another app.
+    webView.setBackgroundColor(themeSurfaceColor())
     // Tauri's default Android WebView can keep a desktop-ish 800x600@1x layout viewport
     // (ignoring width=device-width) even on a 448dp phone. Make the real phone viewport win.
     webView.settings.apply {
@@ -1419,6 +1437,12 @@ class MainActivity : TauriActivity() {
 
       override fun onPageFinished(view: WebView, url: String) {
         base.onPageFinished(view, url)
+        if (!firstPageFinished) {
+          firstPageFinished = true
+          // Swap the cold-boot skeleton drawable for a flat theme-matched background once
+          // the WebView has painted, so returning Home from another app never flashes it.
+          handler.postDelayed({ syncSurfaceBackground() }, 150)
+        }
         startBootPump()
       }
 
@@ -1440,10 +1464,13 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun pushInsets() {
+  private fun pushInsets(force: Boolean = false) {
     val w = web ?: return
     val d = resources.displayMetrics.density
     val nav = if (navBarModeResId > 0 && resources.getInteger(navBarModeResId) == 2) "gestures" else "buttons"
+    val key = "$insetTop,$insetBottom,$insetLeft,$insetRight,$cutoutTop,$cutoutCenterWidth,$cutoutLeftPad,$cutoutRightPad,$immersiveStatusBar,$nav"
+    if (!force && key == lastPushedInsetsKey) return
+    lastPushedInsetsKey = key
     val barAttr = if (immersiveStatusBar) {
       "r.setAttribute('data-ros-statusbar','1');"
     } else {
@@ -1660,6 +1687,44 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onCreate(state: Bundle?) {
+    // Direct .HomeLauncher alias: when transitioning between ACTIVITY_TYPE_STANDARD and
+    // ACTIVITY_TYPE_HOME (e.g. the one-time moment the user grants ROLE_HOME while RipleyOS
+    // is open as a normal app), AOSP instantiates a second MainActivity in the new root task
+    // while Wry's single ProcessLifecycleOwner-backed RustWebView stays bound to the first.
+    // Remove the superseded task and cleanly restart the process into the new root task so
+    // MainActivity owns the single live RustWebView natively inside ACTIVITY_TYPE_HOME.
+    val prior = currentRef?.get()
+    if (webViewCreatedProcessWide && (prior == null || prior !== this)) {
+      pendingProcessHandoff = true
+      super.onCreate(state)
+      val isHomeIntent = intent?.action == Intent.ACTION_MAIN &&
+        intent?.hasCategory(Intent.CATEGORY_HOME) == true
+      try { prior?.finishAndRemoveTask() } catch (_: Exception) { }
+      if (!isHomeIntent) {
+        val relaunch = Intent(intent).apply {
+          addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+              Intent.FLAG_ACTIVITY_CLEAR_TASK or
+              Intent.FLAG_ACTIVITY_NO_ANIMATION
+          )
+        }
+        try { startActivity(relaunch) } catch (_: Exception) { }
+        finish()
+      }
+      if (Build.VERSION.SDK_INT >= 34) {
+        overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+      } else {
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+      }
+      // Post past initial onResume so ActivityTaskManager sees this HOME activity as active
+      // rather than crashing during onCreate (which would trigger fallback to the prior launcher).
+      window.decorView.postDelayed({
+        android.os.Process.killProcess(android.os.Process.myPid())
+      }, 120)
+      return
+    }
     currentRef = java.lang.ref.WeakReference(this)
     // Capture cold-start SOLO shortcut / deep link BEFORE Tauri setup creates the WebView.
     handleLaunchIntent(intent, coldStart = true)
@@ -1868,12 +1933,20 @@ class MainActivity : TauriActivity() {
 
   override fun onStart() {
     super.onStart()
+    if (pendingProcessHandoff) return
+    // Hide the system status bar and sync surface color in onStart() (before onResume) so
+    // swipe-up-to-Home transitions from other apps don't flash Android's status bar over ROS.
+    applySystemBars()
+    if (immersiveStatusBar) {
+      applyImmersiveStatusBar()
+    }
     registerForegroundMonitors()
     resumeMainWebView()
   }
 
   override fun onResume() {
     super.onResume()
+    if (pendingProcessHandoff) return
     isForeground = true
     currentRef = java.lang.ref.WeakReference(this)
     suppressNextAutoLock = false
@@ -1881,7 +1954,7 @@ class MainActivity : TauriActivity() {
     registerForegroundMonitors()
     applySystemBars()
     if (immersiveStatusBar) {
-      scheduleImmersiveReapply()
+      applyImmersiveStatusBar()
     }
     LauncherIcons.applyTaskDescription(this, NativeIoPlugin.activeOrPendingIcon(this))
     resumeMainWebView()
@@ -1897,6 +1970,10 @@ class MainActivity : TauriActivity() {
     nativeResume()
   }
   override fun onPause() {
+    if (pendingProcessHandoff) {
+      super.onPause()
+      return
+    }
     isForeground = false
     handler.removeCallbacks(pump)
     handler.removeCallbacks(reapplyImmersiveRunnable)
@@ -1906,10 +1983,15 @@ class MainActivity : TauriActivity() {
     super.onPause()
   }
   override fun onStop() {
+    if (pendingProcessHandoff) {
+      super.onStop()
+      return
+    }
     isForeground = false
     unregisterForegroundMonitors()
     if (!isChangingConfigurations) {
-      pauseMainWebView()
+      // WryActivity.onPause() already pauses mWebView; reserve extra pauseMainWebView() for
+      // ACTION_SCREEN_OFF so brief local-app switches don't double-pause the compositor.
       nativeSetDormant(true)
     }
     if (!suppressNextAutoLock && !isChangingConfigurations) {

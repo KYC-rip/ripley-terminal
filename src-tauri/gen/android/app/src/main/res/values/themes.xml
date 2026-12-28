@@ -5,15 +5,4 @@
     <style name="Theme.ripley_terminal" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="android:windowBackground">@drawable/ros_boot_canvas</item>
     </style>
-
-    <!-- Translucent zero-animation theme for the optional .HomeLauncher trampoline activity. -->
-    <style name="Theme.RipleyHomeTrampoline" parent="@android:style/Theme.Translucent.NoTitleBar">
-        <item name="android:windowIsTranslucent">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
-        <item name="android:windowContentOverlay">@null</item>
-        <item name="android:windowNoTitle">true</item>
-        <item name="android:windowAnimationStyle">@null</item>
-        <item name="android:windowDisablePreview">true</item>
-        <item name="android:backgroundDimEnabled">false</item>
-    </style>
 </resources>

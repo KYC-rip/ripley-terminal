@@ -1,0 +1,6 @@
+Ripley Terminal v2.1.32
+
+- Direct Android Home Launcher: replaced trampoline HomeLauncher with a direct activity-alias to MainActivity inside ACTIVITY_TYPE_HOME for zero-cut swipe-up returns from local apps
+- Eliminated remaining swipe-up-to-Home flash: theme-matched WebView & window background, early immersive status bar in onStart, deduplicated inset updates, and smooth clip-reveal local app launch after drawer dismiss
+- Seamless Mac-to-GrapheneOS Sync: fresh native Android devices can pair directly via QR without being forced to set up a wallet first, while keeping full local Monero self-custody one tap away
+- Updated bundled RipleyOS fallback to 2319c368 (OTA v2.1.27.14)

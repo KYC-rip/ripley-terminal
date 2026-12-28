@@ -873,25 +873,24 @@
 
         <!-- Product design decision: keep .HomeLauncher disabled by default (opt-in via
              Settings -> Launcher) so installing or upgrading Ripley Terminal never triggers
-             Android's "Select a Home app" prompt for normal users. Do not flip to true. -->
-        <activity
+             Android's "Select a Home app" prompt for normal users. Do not flip to true.
+             Direct alias to .MainActivity (no trampoline) so MainActivity lives natively in
+             Android's ACTIVITY_TYPE_HOME root task and swipe-up from local apps animates
+             straight onto live RipleyOS with zero blank-frame cut. -->
+        <activity-alias
             android:name=".HomeLauncher"
+            android:targetActivity=".MainActivity"
             android:enabled="false"
             android:exported="true"
-            android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:launchMode="singleTask"
-            android:taskAffinity=":home"
             android:icon="@mipmap/ic_launcher"
             android:roundIcon="@mipmap/ic_launcher_round"
-            android:label="RipleyOS"
-            android:theme="@style/Theme.RipleyHomeTrampoline">
+            android:label="RipleyOS">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <!-- Feeds active third-party Android notifications into the RipleyOS in-shell
              bell panel + per-icon dots. Bound only after the user grants Notification

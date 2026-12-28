@@ -1453,8 +1453,30 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       val host = hostActivity()
       host.runOnUiThread {
         try {
-          host.startActivity(launch)
+          val root = host.window?.decorView
+          val opts = if (root != null && root.width > 0 && root.height > 0) {
+            val w = (root.width / 6).coerceAtLeast(64)
+            val h = (root.height / 6).coerceAtLeast(64)
+            val startX = (root.width - w) / 2
+            val startY = (root.height * 2 / 3 - h / 2).coerceIn(0, (root.height - h).coerceAtLeast(0))
+            android.app.ActivityOptions.makeClipRevealAnimation(root, startX, startY, w, h).toBundle()
+          } else null
+          // Resolve first and give WebView 2 frames (~32 ms) to dismiss DeviceAppsSheet / Start
+          // drawer cleanly before startActivity pauses it, so Android's Home surface snapshot
+          // never captures an open drawer that flashes shut when swiping back Home.
           invoke.resolve(JSObject().put("launched", true))
+          val launchNow = Runnable {
+            try {
+              if (!host.isFinishing && !host.isDestroyed) {
+                host.startActivity(launch, opts)
+              }
+            } catch (_: Exception) { }
+          }
+          if (root != null) {
+            root.postDelayed(launchNow, 32)
+          } else {
+            launchNow.run()
+          }
         } catch (e: Exception) {
           invoke.reject(e.message ?: "Could not launch app")
         }
