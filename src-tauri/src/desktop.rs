@@ -1248,8 +1248,9 @@ mod ipc_manifest_tests {
     /// - `migration_*`, `duress_wipe_all`, and mutating `agent_gateway_*` commands are
     ///   strictly prohibited in `ros_remote.json`.
     /// - `default.json` must never grant `fs:default` or `shell:default`.
-    /// - `ros_local.json` retains `migration_*` and `duress_wipe_all` (gated by native OS
-    ///   confirmation dialogs in Rust).
+    /// - `ros_local.json` retains `migration_*` (gated by native OS confirmation dialogs
+    ///   in Rust) and `duress_wipe_all` (gated by the trusted local webview origin check;
+    ///   intentionally no confirmation dialog, so a duress wipe stays silent).
     #[test]
     fn migration_excluded_from_remote_and_duress_plus_history_granted() {
         let remote = include_str!("../capabilities/ros_remote.json");
@@ -1276,7 +1277,7 @@ mod ipc_manifest_tests {
             local.contains("\"allow-migration-export-bundle\"")
                 && local.contains("\"allow-migration-import-bundle\"")
                 && local.contains("\"allow-duress-wipe-all\""),
-            "ros_local.json must retain native-dialog-gated migration_* and duress_wipe_all commands"
+            "ros_local.json must retain migration_* and duress_wipe_all commands"
         );
         for cap in [local, remote] {
             assert!(cap.contains("\"allow-browser-embed-history\""));

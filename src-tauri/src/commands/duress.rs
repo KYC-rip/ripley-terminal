@@ -219,18 +219,13 @@ pub async fn duress_wipe_all(
 ) -> Result<(), String> {
     check_origin(&webview)?;
     let wipe_vaults = include_vaults.unwrap_or(true);
-    let confirm_msg = if wipe_vaults {
-        "Permanently shred ALL local wallets, encrypted vaults, seeds, Nostr keys, caches, and RipleyOS data on this device?\n\nThis action is irreversible and cannot be undone."
-    } else {
-        "Wipe all RipleyOS session data, Nostr keys, wallpapers, and watch-sync credentials on this device? Encrypted wallet vaults will be retained."
-    };
-    crate::commands::config::confirm_native_dialog(
-        &app,
-        "Confirm Device Wipe",
-        confirm_msg,
-        "Wipe Device",
-    )
-    .await?;
+
+    // Intentionally NO native confirmation dialog here. A duress-passphrase wipe must
+    // execute silently: a "Confirm Device Wipe" modal would tip off a coercer watching
+    // the screen. RipleyOS `wipe.ts` also enforces a 4-second timeout on
+    // `duress_wipe_all`, which an interactive dialog races and can lose, leaving native
+    // vaults intact after the web data has already been cleared. The trusted local
+    // webview origin check above remains the gate for this command.
 
     // 1. Immediately zeroize WalletState RAM keys/outputs/caches, wipe TransferGrantLedger,
     //    stop SyncPool, stop LAN migration, and stop Desktop AgentGateway / LinuxNet / LocalAI.
