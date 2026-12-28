@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-request-notifications"
+description = "Enables the android_request_notifications command without any pre-configured scope."
+commands.allow = ["android_request_notifications"]
+
+[[permission]]
+identifier = "deny-android-request-notifications"
+description = "Denies the android_request_notifications command without any pre-configured scope."
+commands.deny = ["android_request_notifications"]

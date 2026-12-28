@@ -1,0 +1,7 @@
+Ripley Terminal v2.1.31
+
+- Android Background & Battery Setup Guide: dismissible startup checklist + Settings → Desktop row for unrestricted battery exemption, Android 13+ notifications, and OEM auto-start guidance
+- Android Screen-Off & Launcher Battery Savings: Arti Tor Soft Dormant mode while backgrounded/screen-off, lifecycle-bound radio/battery monitors, deferred pocket network rebuilds, and visibility-guarded ROS timers
+- Mobile UI Polish: iOS-scale 62px home / 60px dock / 58px drawer icons, crisp 128px Android app icon bitmaps, stacked mobile Settings rows, and properly proportioned pill switches
+- ROS Nostr 2-hop Web of Trust, 0ms post-launch app pre-warming, and solo-wallet mode upgrade
+- Updated bundled RipleyOS fallback to 4f78ee32 (OTA v2.1.27.13)

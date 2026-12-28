@@ -486,6 +486,22 @@ pub extern "system" fn Java_run_ripley_terminal_MainActivity_nativeBackgroundLoc
 }
 
 #[no_mangle]
+pub extern "system" fn Java_run_ripley_terminal_MainActivity_nativeSetDormant(
+    _env: JNIEnv,
+    _this: JObject,
+    dormant: jni::sys::jboolean,
+) {
+    let enter_dormant = dormant != 0;
+    if let Some(app) = ANDROID_APP.get().cloned() {
+        tauri::async_runtime::spawn(async move {
+            if let Some(tor_state) = app.try_state::<tor::TorState>() {
+                tor_state.set_dormant(enter_dormant).await;
+            }
+        });
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_run_ripley_terminal_MainActivity_nativeNetworkChanged(
     _env: JNIEnv,
     _this: JObject,
@@ -646,6 +662,7 @@ fn android_runtime_status(webview: WebviewWindow) -> Result<RuntimeStatus, Strin
             "homeLauncher": true,
             "deviceApps": true,
             "notificationListener": true,
+            "backgroundLimits": true,
             "immersiveStatusBar": true,
             "nativePreferences": true,
             "nativeClipboardText": true,
@@ -905,6 +922,53 @@ async fn android_open_notification_settings(
 ) -> Result<Value, String> {
     require_local(&webview)?;
     run_native_io(&app, "openNotificationListenerSettings", json!({})).await
+}
+
+#[tauri::command]
+async fn android_background_status(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "backgroundStatus", json!({})).await
+}
+
+#[tauri::command]
+async fn android_request_battery_unrestricted(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "requestBatteryUnrestricted", json!({})).await
+}
+
+#[tauri::command]
+async fn android_request_notifications(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "requestNotifications", json!({})).await
+}
+
+#[tauri::command]
+async fn android_open_app_settings(
+    app: AppHandle,
+    webview: WebviewWindow,
+    target: Option<String>,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    let t = match target
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("battery") => "battery",
+        Some("notifications") => "notifications",
+        _ => "app_info",
+    };
+    run_native_io(&app, "openAppSettings", json!({ "target": t })).await
 }
 
 #[tauri::command]
@@ -1761,6 +1825,10 @@ pub fn run() {
             android_cancel_device_notification,
             android_notification_listener_status,
             android_open_notification_settings,
+            android_background_status,
+            android_request_battery_unrestricted,
+            android_request_notifications,
+            android_open_app_settings,
             android_bio_status,
             android_bio_seal,
             android_bio_unseal,

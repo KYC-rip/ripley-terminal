@@ -1,7 +1,10 @@
 package run.ripley.terminal
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.role.RoleManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -17,6 +20,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.PersistableBundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
@@ -25,6 +29,8 @@ import android.util.Base64
 import android.util.Log
 import androidx.activity.result.ActivityResult
 import androidx.biometric.BiometricManager
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -41,6 +47,7 @@ import java.io.ByteArrayOutputStream
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -128,6 +135,9 @@ import javax.crypto.spec.GCMParameterSpec
 @InvokeArg class AndroidSettingsArgs {
   var target: String = "settings"
 }
+@InvokeArg class AppSettingsArgs {
+  var target: String? = null
+}
 @InvokeArg class LaunchDeviceAppArgs {
   lateinit var packageName: String
   var activityName: String? = null
@@ -141,6 +151,19 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     private const val PREFS_NAME = "ripley_keystore_watch_v1"
     private const val PREF_CT = "watch_root_ct"
     private const val PREF_IV = "watch_root_iv"
+    private const val BG_PREFS_NAME = "ripley_bg_prefs_v1"
+    private const val PREF_NOTIF_ASKED = "notif_perm_requested_v1"
+    private const val REQ_POST_NOTIFICATIONS = 0x524E
+    private val AGGRESSIVE_OEM_BRANDS = listOf(
+      "xiaomi", "redmi", "poco",
+      "huawei", "honor",
+      "oppo", "oneplus", "realme",
+      "vivo", "iqoo",
+      "samsung",
+      "meizu",
+      "asus",
+      "tecno", "infinix"
+    )
     private val XMRADAR_PACKAGES = listOf("rip.kyc.xmradar", "rip.kyc.xmradar.debug")
     private val appIconCache = ConcurrentHashMap<String, String>()
     private val activityResultInFlight = AtomicBoolean(false)
@@ -1312,7 +1335,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun drawableToDataUri(cacheKey: String, drawable: Drawable): String {
     appIconCache[cacheKey]?.let { return it }
-    val size = 48
+    val size = 128
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     drawable.setBounds(0, 0, size, size)
@@ -1502,6 +1525,230 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       }
     } catch (e: Exception) {
       invoke.reject(e.message ?: "Could not open notification access settings")
+    }
+  }
+
+  // ── Background & Battery Unlimiting Bridge ──
+
+  private fun canResolveActivity(intent: Intent): Boolean {
+    return try {
+      val pm = activity.packageManager
+      val info = if (Build.VERSION.SDK_INT >= 33) {
+        pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0))
+      } else {
+        @Suppress("DEPRECATION")
+        pm.resolveActivity(intent, 0)
+      }
+      info != null
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun appDetailsIntent(pkg: String): Intent =
+    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
+
+  private fun appNotificationsIntent(pkg: String): Intent =
+    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+      putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+    }
+
+  private fun launchFirstIntent(context: Context, intents: List<Intent>): Boolean {
+    val needsNewTask = context !is Activity
+    for (intent in intents) {
+      try {
+        if (needsNewTask) {
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return true
+      } catch (_: ActivityNotFoundException) {
+        // try next fallback
+      } catch (_: SecurityException) {
+        // try next fallback
+      } catch (_: Exception) {
+        // try next fallback
+      }
+    }
+    return false
+  }
+
+  @Command fun backgroundStatus(invoke: Invoke) {
+    try {
+      val ctx = hostActivity()
+      val pkg = ctx.packageName
+      val batteryUnrestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        try {
+          val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+          pm?.isIgnoringBatteryOptimizations(pkg) ?: false
+        } catch (_: Exception) {
+          false
+        }
+      } else {
+        true
+      }
+      val notificationsEnabled = try {
+        NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+      } catch (_: Exception) {
+        false
+      }
+      val sdkInt = Build.VERSION.SDK_INT
+      val manufacturer = (Build.MANUFACTURER ?: "").trim().lowercase(Locale.US)
+      val rawBrand = (Build.BRAND ?: "").trim()
+      val rawModel = (Build.MODEL ?: "").trim()
+      val brandLower = rawBrand.lowercase(Locale.US)
+      val deviceLabel = when {
+        rawBrand.isEmpty() -> rawModel
+        rawModel.isEmpty() -> rawBrand
+        rawModel.lowercase(Locale.US).startsWith(brandLower) -> rawModel
+        else -> "$rawBrand $rawModel"
+      }
+      val hasAggressiveOemKiller = AGGRESSIVE_OEM_BRANDS.any {
+        manufacturer.contains(it) || brandLower.contains(it)
+      }
+      val canRequestBatteryExemption = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val directIntent = Intent(
+          Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+          Uri.parse("package:$pkg")
+        )
+        canResolveActivity(directIntent) ||
+          canResolveActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+      } else {
+        false
+      }
+      invoke.resolve(
+        JSObject()
+          .put("batteryUnrestricted", batteryUnrestricted)
+          .put("notificationsEnabled", notificationsEnabled)
+          .put("sdkInt", sdkInt)
+          .put("manufacturer", manufacturer)
+          .put("deviceLabel", deviceLabel)
+          .put("hasAggressiveOemKiller", hasAggressiveOemKiller)
+          .put("canRequestBatteryExemption", canRequestBatteryExemption)
+      )
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Failed to read background status")
+    }
+  }
+
+  @SuppressLint("BatteryLife")
+  @Command fun requestBatteryUnrestricted(invoke: Invoke) {
+    try {
+      val host = hostActivity()
+      val pkg = host.packageName
+      val candidates = ArrayList<Intent>(3)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        candidates.add(
+          Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$pkg")
+          )
+        )
+        candidates.add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+      }
+      candidates.add(appDetailsIntent(pkg))
+      host.runOnUiThread {
+        mainActivity()?.suppressNextAutoLock = true
+        val launched = launchFirstIntent(host, candidates)
+        if (!launched) {
+          mainActivity()?.suppressNextAutoLock = false
+        }
+        invoke.resolve(JSObject().put("launched", launched))
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not request battery exemption")
+    }
+  }
+
+  @Command fun requestNotifications(invoke: Invoke) {
+    try {
+      val host = hostActivity()
+      val pkg = host.packageName
+      val alreadyEnabled = try {
+        NotificationManagerCompat.from(host).areNotificationsEnabled()
+      } catch (_: Exception) {
+        false
+      }
+      if (alreadyEnabled) {
+        invoke.resolve(JSObject().put("enabled", true).put("launchedSettings", false))
+        return
+      }
+      host.runOnUiThread {
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ActivityCompat.checkSelfPermission(
+              host,
+              Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+              val prefs = host.getSharedPreferences(BG_PREFS_NAME, Context.MODE_PRIVATE)
+              val alreadyAsked = prefs.getBoolean(PREF_NOTIF_ASKED, false)
+              val showRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                host,
+                Manifest.permission.POST_NOTIFICATIONS
+              )
+              val permanentlyDenied = alreadyAsked && !showRationale
+              if (!permanentlyDenied) {
+                prefs.edit().putBoolean(PREF_NOTIF_ASKED, true).apply()
+                mainActivity()?.suppressNextAutoLock = true
+                ActivityCompat.requestPermissions(
+                  host,
+                  arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                  REQ_POST_NOTIFICATIONS
+                )
+                invoke.resolve(JSObject().put("enabled", false).put("launchedSettings", false))
+                return@runOnUiThread
+              }
+            }
+          }
+          mainActivity()?.suppressNextAutoLock = true
+          val launched = launchFirstIntent(
+            host,
+            listOf(appNotificationsIntent(pkg), appDetailsIntent(pkg))
+          )
+          if (!launched) {
+            mainActivity()?.suppressNextAutoLock = false
+          }
+          invoke.resolve(JSObject().put("enabled", false).put("launchedSettings", launched))
+        } catch (e: Exception) {
+          mainActivity()?.suppressNextAutoLock = false
+          invoke.reject(e.message ?: "Could not request notification permission")
+        }
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not request notification permission")
+    }
+  }
+
+  @Command fun openAppSettings(invoke: Invoke) {
+    try {
+      val rawTarget = try {
+        invoke.parseArgs(AppSettingsArgs::class.java).target
+      } catch (_: Exception) {
+        null
+      }
+      val target = rawTarget?.trim()?.lowercase(Locale.US)
+      val host = hostActivity()
+      val pkg = host.packageName
+      val candidates = when (target) {
+        "notifications" -> listOf(appNotificationsIntent(pkg), appDetailsIntent(pkg))
+        "battery" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          listOf(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appDetailsIntent(pkg))
+        } else {
+          listOf(appDetailsIntent(pkg))
+        }
+        else -> listOf(appDetailsIntent(pkg))
+      }
+      host.runOnUiThread {
+        mainActivity()?.suppressNextAutoLock = true
+        val launched = launchFirstIntent(host, candidates)
+        if (!launched) {
+          mainActivity()?.suppressNextAutoLock = false
+        }
+        invoke.resolve(JSObject().put("launched", launched))
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not open app settings")
     }
   }
 }

@@ -92,6 +92,7 @@ class MainActivity : TauriActivity() {
   private external fun nativeLock()
   private external fun nativeBackgroundLock()
   private external fun nativeResume()
+  private external fun nativeSetDormant(dormant: Boolean)
   private external fun nativeNetworkChanged()
   private external fun nativeSetLaunchSoloApp(appPath: String)
   private external fun nativeDeepLink(uri: String)
@@ -128,6 +129,11 @@ class MainActivity : TauriActivity() {
   private var telephonyCallback: Any? = null
   private var backInvokedCb: OnBackInvokedCallback? = null
   private var hasSeenNetwork = false
+  @Volatile private var isForeground = false
+  private var webPaused = false
+  private var pendingNetworkRefresh = false
+  private var lastPushedDeviceStatus: String? = null
+  private var foregroundMonitorsRegistered = false
   private val reapplyImmersiveRunnable = Runnable {
     if (immersiveStatusBar) {
       applyImmersiveStatusBar()
@@ -273,9 +279,12 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun pushDeviceStatus() {
+  private fun pushDeviceStatus(force: Boolean = false) {
+    if (!isForeground && !force) return
     val w = web ?: return
     val payload = deviceStatusJson().toString()
+    if (!force && payload == lastPushedDeviceStatus) return
+    lastPushedDeviceStatus = payload
     val js = "(function(){try{var d=$payload;window.__rosDeviceStatus=d;window.dispatchEvent(new CustomEvent('ros:device-status',{detail:d}));}catch(e){}})()"
     runOnUiThread { w.evaluateJavascript(js, null) }
   }
@@ -313,7 +322,73 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun registerDeviceStatusMonitors() {
+  private fun pauseMainWebView() {
+    if (webPaused) return
+    val w = web ?: return
+    try {
+      w.onPause()
+      webPaused = true
+    } catch (_: Exception) { }
+  }
+
+  private fun resumeMainWebView() {
+    if (!webPaused) return
+    val w = web ?: return
+    try {
+      w.onResume()
+      webPaused = false
+    } catch (_: Exception) { }
+  }
+
+  /** Quiesce launcher rendering, radio/battery broadcasts, and Arti Tor circuits while screen is off or backgrounded. */
+  private fun enterLowPowerIdle() {
+    isForeground = false
+    handler.removeCallbacks(pump)
+    handler.removeCallbacks(reapplyImmersiveRunnable)
+    unregisterForegroundMonitors()
+    embedWeb?.onPause()
+    xappWeb?.onPause()
+    pauseMainWebView()
+    nativeSetDormant(true)
+  }
+
+  private fun registerScreenStateReceiver() {
+    if (unlockReceiver != null) return
+    try {
+      val urx = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          when (intent?.action) {
+            Intent.ACTION_SCREEN_OFF -> {
+              runOnUiThread { enterLowPowerIdle() }
+            }
+            Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
+              if (immersiveStatusBar) {
+                runOnUiThread { scheduleImmersiveReapply() }
+              }
+            }
+          }
+        }
+      }
+      unlockReceiver = urx
+      val filter = IntentFilter().apply {
+        addAction(Intent.ACTION_USER_PRESENT)
+        addAction(Intent.ACTION_SCREEN_ON)
+        addAction(Intent.ACTION_SCREEN_OFF)
+      }
+      if (Build.VERSION.SDK_INT >= 33) {
+        registerReceiver(urx, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("DEPRECATION")
+        registerReceiver(urx, filter)
+      }
+    } catch (_: Exception) { }
+  }
+
+  /** Register battery + cellular signal monitors only while foregrounded so pocket signal jitter never wakes WebView. */
+  private fun registerForegroundMonitors() {
+    if (foregroundMonitorsRegistered) return
+    foregroundMonitorsRegistered = true
+
     // 1. Battery level + charging state (zero permissions via sticky ACTION_BATTERY_CHANGED)
     try {
       val updateBattery = { intent: Intent? ->
@@ -344,28 +419,6 @@ class MainActivity : TauriActivity() {
       updateBattery(sticky)
     } catch (_: Exception) { }
 
-    // 1b. Re-apply immersive status bar as soon as Android keyguard unlock completes
-    try {
-      val urx = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context?, intent: Intent?) {
-          if (immersiveStatusBar) {
-            runOnUiThread { scheduleImmersiveReapply() }
-          }
-        }
-      }
-      unlockReceiver = urx
-      val filter = IntentFilter().apply {
-        addAction(Intent.ACTION_USER_PRESENT)
-        addAction(Intent.ACTION_SCREEN_ON)
-      }
-      if (Build.VERSION.SDK_INT >= 33) {
-        registerReceiver(urx, filter, Context.RECEIVER_NOT_EXPORTED)
-      } else {
-        @Suppress("DEPRECATION")
-        registerReceiver(urx, filter)
-      }
-    } catch (_: Exception) { }
-
     // 2. Cellular signal bars (API 31+ TelephonyCallback; graceful fallback without runtime permissions)
     try {
       val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
@@ -387,6 +440,23 @@ class MainActivity : TauriActivity() {
         }
       }
     } catch (_: Exception) { }
+  }
+
+  private fun unregisterForegroundMonitors() {
+    if (!foregroundMonitorsRegistered) return
+    foregroundMonitorsRegistered = false
+    batteryReceiver?.let { rx ->
+      try { unregisterReceiver(rx) } catch (_: Exception) { }
+    }
+    batteryReceiver = null
+    if (Build.VERSION.SDK_INT >= 31) {
+      (telephonyCallback as? TelephonyCallback)?.let { cb ->
+        try {
+          (getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager)?.unregisterTelephonyCallback(cb)
+        } catch (_: Exception) { }
+      }
+    }
+    telephonyCallback = null
   }
 
   /** True when the optional .HomeLauncher trampoline activity is enabled.
@@ -1564,7 +1634,13 @@ class MainActivity : TauriActivity() {
           updateNetworkFromCaps(cm.getNetworkCapabilities(network))
           pushDeviceStatus()
           if (hasSeenNetwork) {
-            nativeNetworkChanged()
+            if (isForeground) {
+              nativeNetworkChanged()
+            } else {
+              // Defer Tor circuit rebuild until the user returns so pocket handoffs
+              // don't spin up the radio while the screen is off.
+              pendingNetworkRefresh = true
+            }
           } else {
             hasSeenNetwork = true
           }
@@ -1678,7 +1754,8 @@ class MainActivity : TauriActivity() {
     // The boot pump is started by onPageFinished (or its fallback) — not here — so its JS
     // pushes never contend with the first-screen parse.
     registerNetworkMonitor()
-    registerDeviceStatusMonitors()
+    registerScreenStateReceiver()
+    registerForegroundMonitors()
 
     // Android Back / gesture back: embedded browser history first, then ROS shell
     // (overlays, sheets, windows, SOLO sub-routes/tabs, pager). False at root
@@ -1764,10 +1841,7 @@ class MainActivity : TauriActivity() {
       } catch (_: Exception) { }
     }
     networkCallback = null
-    batteryReceiver?.let { rx ->
-      try { unregisterReceiver(rx) } catch (_: Exception) { }
-    }
-    batteryReceiver = null
+    unregisterForegroundMonitors()
     unlockReceiver?.let { rx ->
       try { unregisterReceiver(rx) } catch (_: Exception) { }
     }
@@ -1779,14 +1853,6 @@ class MainActivity : TauriActivity() {
       }
     }
     backInvokedCb = null
-    if (Build.VERSION.SDK_INT >= 31) {
-      (telephonyCallback as? TelephonyCallback)?.let { cb ->
-        try {
-          (getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager)?.unregisterTelephonyCallback(cb)
-        } catch (_: Exception) { }
-      }
-    }
-    telephonyCallback = null
     super.onDestroy()
   }
 
@@ -1800,23 +1866,38 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    registerForegroundMonitors()
+    resumeMainWebView()
+  }
+
   override fun onResume() {
     super.onResume()
+    isForeground = true
     currentRef = java.lang.ref.WeakReference(this)
     suppressNextAutoLock = false
     finalizePendingHomeDisable()
+    registerForegroundMonitors()
     applySystemBars()
     if (immersiveStatusBar) {
       scheduleImmersiveReapply()
     }
     LauncherIcons.applyTaskDescription(this, NativeIoPlugin.activeOrPendingIcon(this))
+    resumeMainWebView()
     embedWeb?.onResume()
     xappWeb?.onResume()
+    nativeSetDormant(false)
+    if (pendingNetworkRefresh) {
+      pendingNetworkRefresh = false
+      nativeNetworkChanged()
+    }
     pushInsets()
-    pushDeviceStatus()
+    pushDeviceStatus(force = true)
     nativeResume()
   }
   override fun onPause() {
+    isForeground = false
     handler.removeCallbacks(pump)
     handler.removeCallbacks(reapplyImmersiveRunnable)
     embedWeb?.onPause()
@@ -1825,6 +1906,12 @@ class MainActivity : TauriActivity() {
     super.onPause()
   }
   override fun onStop() {
+    isForeground = false
+    unregisterForegroundMonitors()
+    if (!isChangingConfigurations) {
+      pauseMainWebView()
+      nativeSetDormant(true)
+    }
     if (!suppressNextAutoLock && !isChangingConfigurations) {
       nativeBackgroundLock()
     }

@@ -384,6 +384,23 @@ impl TorState {
         log::info!("Tor disconnected");
     }
 
+    /// Switch Arti into low-power `DormantMode::Soft` when Android is backgrounded or screen-off
+    /// (halting preemptive circuit building and idle directory traffic while still waking
+    /// transparently on demand), and back to `DormantMode::Normal` on foreground resume.
+    #[cfg(target_os = "android")]
+    pub async fn set_dormant(&self, dormant: bool) {
+        let client = self.inner.read().await.client.clone();
+        if let Some(c) = client {
+            let mode = if dormant {
+                arti_client::DormantMode::Soft
+            } else {
+                arti_client::DormantMode::Normal
+            };
+            c.set_dormant(mode);
+            log::debug!("Arti Tor dormant mode -> {mode:?}");
+        }
+    }
+
     /// Reconnect Arti cleanly after an OS network transition (e.g. Android Wi-Fi ↔ cellular)
     /// when a client was already connected or bootstrapping.
     #[cfg(target_os = "android")]

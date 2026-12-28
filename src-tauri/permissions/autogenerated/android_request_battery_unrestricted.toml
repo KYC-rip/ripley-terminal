@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-request-battery-unrestricted"
+description = "Enables the android_request_battery_unrestricted command without any pre-configured scope."
+commands.allow = ["android_request_battery_unrestricted"]
+
+[[permission]]
+identifier = "deny-android-request-battery-unrestricted"
+description = "Denies the android_request_battery_unrestricted command without any pre-configured scope."
+commands.deny = ["android_request_battery_unrestricted"]
