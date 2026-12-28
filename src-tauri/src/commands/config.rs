@@ -335,7 +335,7 @@ pub async fn get_config(app: AppHandle) -> Result<serde_json::Value, String> {
 /// Default config shape. Mirrors the controls SettingsView renders.
 pub fn default_config() -> serde_json::Value {
     serde_json::json!({
-        "ui_mode": "classic",
+        "ui_mode": "ros",
         "routingMode": "clearnet",
         "transportPolicy": {
             "v": 2,
@@ -368,24 +368,66 @@ pub fn default_config() -> serde_json::Value {
     })
 }
 
-/// The UI the shell boots into. Read at startup (before any window exists) to pick
-/// the main webview's URL: "classic" → the bundled legacy renderer, "ros" → RipleyOS.
-/// Reads config.json directly (not get_config) so it stays sync and never touches
-/// the skin side file. Unknown/missing/corrupt → "classic", the safe default.
-pub fn read_ui_mode(app: &AppHandle) -> String {
-    let stored = config_path(app)
-        .ok()
-        .and_then(|p| crate::paths::read_confined_to_string(&p).ok())
-        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
-        .and_then(|c| {
-            c.get("ui_mode")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        });
-    match stored.as_deref() {
-        Some("ros") => "ros".to_string(),
-        _ => "classic".to_string(),
+/// Upgrade a persisted legacy `"ui_mode": "classic"` (or missing/unknown `ui_mode`)
+/// config object in-place to RipleyOS Solo-Wallet Mode (`ui_mode = "ros"`, `bootApp = "wallet"`
+/// unless a valid `bootApp` is already configured). Pure helper so it's unit-testable.
+/// Returns `true` when the config object was modified.
+pub(crate) fn migrate_legacy_classic_config(config: &mut serde_json::Value) -> bool {
+    let Some(obj) = config.as_object_mut() else {
+        return false;
+    };
+    let cur_mode = obj.get("ui_mode").and_then(|v| v.as_str());
+    if cur_mode == Some("ros") {
+        return false;
     }
+    obj.insert("ui_mode".to_string(), serde_json::json!("ros"));
+    let has_boot_app = obj
+        .get("bootApp")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_boot_app {
+        obj.insert("bootApp".to_string(), serde_json::json!("wallet"));
+    }
+    true
+}
+
+/// The UI the shell boots into. The legacy Classic renderer is retired and auto-upgraded
+/// to RipleyOS Solo-Wallet Mode (`ui_mode = "ros"`, `bootApp = "wallet"`).
+pub fn read_ui_mode(_app: &AppHandle) -> String {
+    "ros".to_string()
+}
+
+/// Auto-upgrade any persisted `"ui_mode": "classic"` config on startup to RipleyOS
+/// Solo-Wallet Mode (`ui_mode = "ros"`, `bootApp = "wallet"`), preserving all wallet
+/// vaults, routing settings, and sibling config keys. Always returns `"ros"`.
+pub fn upgrade_legacy_classic_ui_mode(app: &AppHandle) -> String {
+    if let Ok(_guard) = crate::paths::config_lock().lock() {
+        if let Ok(path) = config_path(app) {
+            if let Ok(raw) = crate::paths::read_confined_to_string(&path) {
+                if let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if migrate_legacy_classic_config(&mut cfg) {
+                        normalize_portable_config(&mut cfg, crate::paths::is_portable());
+                        if let Ok(data) = serde_json::to_string_pretty(&cfg) {
+                            match crate::paths::write_atomic_confined(
+                                &path,
+                                data.as_bytes(),
+                                crate::paths::is_portable(),
+                            ) {
+                                Ok(()) => println!(
+                                    "[UI] upgraded legacy classic wallet to RipleyOS solo-wallet mode (ui_mode=ros, bootApp=wallet)"
+                                ),
+                                Err(e) => println!(
+                                    "[UI/warn] booting RipleyOS solo-wallet mode, but legacy config migration could not be saved ({e})"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "ros".to_string()
 }
 
 /// A first launch (no config.json yet) boots RipleyOS: write `{"ui_mode":"ros"}` (temp file, then rename) before the
@@ -436,16 +478,22 @@ pub fn read_ros_source(app: &AppHandle) -> String {
 
 /// Validate + set `ui_mode` on a config object. Pure (no I/O) so it's unit-testable;
 /// `set_ui_mode` owns the persistence + relaunch around it.
+///
+/// Legacy `"classic"` requests upgrade seamlessly into RipleyOS Solo-Wallet Mode
+/// (`ui_mode = "ros"`, `bootApp = "wallet"`) instead of booting the retired Classic renderer.
 fn apply_ui_mode(config: &mut serde_json::Value, mode: &str) -> Result<(), String> {
     if mode != "classic" && mode != "ros" {
         return Err(format!(
             "invalid ui_mode \"{mode}\" — expected \"classic\" or \"ros\""
         ));
     }
-    config
+    let obj = config
         .as_object_mut()
-        .ok_or_else(|| "config is not an object".to_string())?
-        .insert("ui_mode".to_string(), serde_json::json!(mode));
+        .ok_or_else(|| "config is not an object".to_string())?;
+    obj.insert("ui_mode".to_string(), serde_json::json!("ros"));
+    if mode == "classic" {
+        obj.insert("bootApp".to_string(), serde_json::json!("wallet"));
+    }
     Ok(())
 }
 
@@ -1162,22 +1210,44 @@ pub async fn save_config_and_reload(
 
 #[cfg(test)]
 mod ui_mode_tests {
-    use super::{apply_ui_mode, default_config};
+    use super::{apply_ui_mode, default_config, migrate_legacy_classic_config};
 
     #[test]
-    fn default_config_boots_classic() {
-        assert_eq!(default_config()["ui_mode"], "classic");
+    fn default_config_boots_ros() {
+        assert_eq!(default_config()["ui_mode"], "ros");
         assert_eq!(default_config()["transportPolicy"]["v"], 2);
         assert_eq!(default_config()["transportPolicy"]["vpn"], "ignore");
     }
 
     #[test]
-    fn round_trips_both_modes() {
+    fn classic_mode_upgrades_to_solo_wallet_mode() {
         let mut c = default_config();
         apply_ui_mode(&mut c, "ros").unwrap();
         assert_eq!(c["ui_mode"], "ros");
         apply_ui_mode(&mut c, "classic").unwrap();
-        assert_eq!(c["ui_mode"], "classic");
+        assert_eq!(c["ui_mode"], "ros");
+        assert_eq!(c["bootApp"], "wallet");
+    }
+
+    #[test]
+    fn migrates_persisted_legacy_classic_config_to_solo_wallet_mode() {
+        let mut legacy = serde_json::json!({
+            "ui_mode": "classic",
+            "routingMode": "tor",
+            "autoLockMinutes": 10
+        });
+        assert!(migrate_legacy_classic_config(&mut legacy));
+        assert_eq!(legacy["ui_mode"], "ros");
+        assert_eq!(legacy["bootApp"], "wallet");
+        assert_eq!(legacy["routingMode"], "tor");
+        // Idempotent once migrated
+        assert!(!migrate_legacy_classic_config(&mut legacy));
+
+        // Preserves an existing non-empty bootApp if already configured
+        let mut with_boot = serde_json::json!({ "ui_mode": "classic", "bootApp": "nostr" });
+        assert!(migrate_legacy_classic_config(&mut with_boot));
+        assert_eq!(with_boot["ui_mode"], "ros");
+        assert_eq!(with_boot["bootApp"], "nostr");
     }
 
     #[test]
@@ -1198,7 +1268,7 @@ mod ui_mode_tests {
                 apply_ui_mode(&mut c, bad).is_err(),
                 "{bad:?} should be rejected"
             );
-            assert_eq!(c["ui_mode"], "classic", "{bad:?} must not change the mode");
+            assert_eq!(c["ui_mode"], "ros", "{bad:?} must not change the mode");
         }
     }
 

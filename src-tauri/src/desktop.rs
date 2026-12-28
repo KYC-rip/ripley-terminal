@@ -428,7 +428,8 @@ pub fn run() {
             // to the wallet invoke surface (no fs/shell/dialog/core:default).
             // Built AFTER every manage() above so an early IPC call finds its state.
             let ui_mode = commands::config::seed_first_launch_ui_mode(app.handle())
-                .unwrap_or_else(|| commands::config::read_ui_mode(app.handle()));
+                .unwrap_or_else(|| commands::config::upgrade_legacy_classic_ui_mode(app.handle()));
+            let boot_app = commands::config::read_boot_app(app.handle());
             // Within ros mode, `ros_source` selects WHERE the UI comes from: "ota" =
             // on-device verified ros://local bundle + signed OTA updates (default, same
             // as Android — zero CDN trust / zero clearnet leak at launch), "beta" =
@@ -488,7 +489,11 @@ pub fn run() {
                         slot.set_failed();
                     }
                 });
-                match "ros://local/index.html".parse::<tauri::Url>() {
+                let local_boot_url = match boot_app.as_deref() {
+                    Some(app_id) => format!("ros://local/{app_id}"),
+                    None => "ros://local/index.html".to_string(),
+                };
+                match local_boot_url.parse::<tauri::Url>() {
                     Ok(u) => {
                         window_label = "ros";
                         tauri::WebviewUrl::CustomProtocol(u)
@@ -503,7 +508,11 @@ pub fn run() {
                 // local ripley-os dev server (:5174). ROS_URL overrides either.
                 let default_ros =
                     if cfg!(debug_assertions) { ROS_DEV_URL } else { ROS_REMOTE_URL };
-                let raw = ros_override.clone().unwrap_or_else(|| default_ros.to_string());
+                let raw_base = ros_override.clone().unwrap_or_else(|| default_ros.to_string());
+                let raw = match boot_app.as_deref() {
+                    Some(app_id) => format!("{}/{}", raw_base.trim_end_matches('/'), app_id),
+                    None => raw_base.clone(),
+                };
                 match raw.parse::<tauri::Url>() {
                     Ok(u) => {
                         // Any non-production origin (the dev default, or a ROS_URL
@@ -511,13 +520,13 @@ pub fn run() {
                         // re-grant the SAME permission set for that origin at runtime
                         // (parse the shipped file and swap the URL, so the two surfaces
                         // can never drift).
-                        if raw != ROS_REMOTE_URL {
-                            println!("[UI/warn] loading RipleyOS from non-production origin {raw}");
+                        if raw_base != ROS_REMOTE_URL {
+                            println!("[UI/warn] loading RipleyOS from non-production origin {raw_base}");
                             let mut cap: serde_json::Value =
                                 serde_json::from_str(include_str!("../capabilities/ros_remote.json"))
                                     .expect("ros_remote.json is valid JSON");
                             cap["identifier"] = serde_json::json!("ros-remote-override");
-                            cap["remote"]["urls"] = serde_json::json!([raw]);
+                            cap["remote"]["urls"] = serde_json::json!([raw_base]);
                             app.handle().add_capability(cap.to_string())?;
                         }
                         tauri::WebviewUrl::External(u)
