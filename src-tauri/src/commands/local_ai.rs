@@ -137,7 +137,23 @@ struct NativeRuntime {
     // Drop the model before the process-wide backend.
     model: Option<LlamaModel>,
     model_id: Option<String>,
-    backend: LlamaBackend,
+    backend: Option<LlamaBackend>,
+}
+
+impl NativeRuntime {
+    /// Lazily initialize llama.cpp (and Metal/GPU probe) on first Local AI use
+    /// instead of blocking cold app startup in `.setup()`.
+    fn ensure_backend(&mut self) -> Result<&LlamaBackend, String> {
+        if self.backend.is_none() {
+            let mut backend =
+                LlamaBackend::init().map_err(|e| format!("initialize llama.cpp: {e}"))?;
+            backend.void_logs();
+            self.backend = Some(backend);
+        }
+        self.backend
+            .as_ref()
+            .ok_or_else(|| "Local AI backend unavailable".to_string())
+    }
 }
 
 pub struct NativeLocalAiState {
@@ -147,13 +163,11 @@ pub struct NativeLocalAiState {
 
 impl NativeLocalAiState {
     pub fn new() -> Result<Self, String> {
-        let mut backend = LlamaBackend::init().map_err(|e| format!("initialize llama.cpp: {e}"))?;
-        backend.void_logs();
         Ok(Self {
             runtime: Mutex::new(NativeRuntime {
                 model: None,
                 model_id: None,
-                backend,
+                backend: None,
             }),
             download: tokio::sync::Mutex::new(()),
         })
@@ -171,6 +185,17 @@ pub struct NativeLocalAiStatus {
     downloading: bool,
     runtime: String,
     accelerated: bool,
+}
+
+fn default_runtime_label() -> (String, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        ("llama.cpp · Metal".to_string(), true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ("llama.cpp · CPU".to_string(), false)
+    }
 }
 
 fn runtime_label(backend: &LlamaBackend) -> (String, bool) {
@@ -212,7 +237,11 @@ pub async fn local_ai_status(
             .runtime
             .lock()
             .map_err(|_| "Local AI runtime lock poisoned".to_string())?;
-        let (label, accelerated) = runtime_label(&runtime.backend);
+        let (label, accelerated) = runtime
+            .backend
+            .as_ref()
+            .map(runtime_label)
+            .unwrap_or_else(default_runtime_label);
         let is_installed = installed(&path, model);
         let downloaded_bytes = if is_installed {
             model.bytes
@@ -671,11 +700,12 @@ fn ensure_loaded(
 
     runtime.model = None;
     runtime.model_id = None;
+    let backend = runtime.ensure_backend()?;
     let mut params = LlamaModelParams::default().with_use_mmap(true);
-    if runtime.backend.supports_gpu_offload() {
+    if backend.supports_gpu_offload() {
         params = params.with_n_gpu_layers(1000);
     }
-    let loaded = LlamaModel::load_from_file(&runtime.backend, &load_path, &params)
+    let loaded = LlamaModel::load_from_file(backend, &load_path, &params)
         .map_err(|e| format!("load native model: {e}"))?;
     drop(pinned_file);
     runtime.model = Some(loaded);
@@ -814,8 +844,12 @@ fn generate(
     let context_params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(CONTEXT_TOKENS))
         .with_n_batch(CONTEXT_TOKENS);
+    let backend = runtime
+        .backend
+        .as_ref()
+        .ok_or_else(|| "Local AI backend is not initialized.".to_string())?;
     let mut context = loaded
-        .new_context(&runtime.backend, context_params)
+        .new_context(backend, context_params)
         .map_err(|e| format!("create native inference context: {e}"))?;
     let mut batch = LlamaBatch::new(tokens.len().max(1), 1);
     batch

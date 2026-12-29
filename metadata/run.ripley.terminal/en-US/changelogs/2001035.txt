@@ -1,0 +1,7 @@
+Ripley Terminal v2.1.35
+
+- Android: fix blank/empty app surfaces right after Keyguard unlock by unconditionally resuming and invalidating Chromium WebView on wake/resume and dropping mobile contain: paint
+- Faster cold boot: lazy-initialize llama.cpp/Metal backend on first Local AI use, tighten beta reachability probe, and delay/cap post-launch app pre-warming
+- Smooth & Lumen mobile polish: remove desktop glass rim border and backdrop blur on full-screen phone apps
+- Mobile UI & Wallpaper fixes: fix Settings Appearance horizontal overflow, expose Rows per screen on Mobile PWA, compact single-row Nostr notification pills, and fix Wallpaper rendition ranking/portrait previews
+- Updated bundled RipleyOS fallback to 892f0197 (OTA v2.1.34.1)

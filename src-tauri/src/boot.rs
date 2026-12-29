@@ -38,13 +38,17 @@ pub fn ros_boot_target(ui_mode: &str, source: &str, remote_ok: bool, bundle_ok: 
     }
 }
 
-/// One HEAD to the remote ROS origin, 3 s budget. Only a success (2xx; redirects are followed) counts: a network
-/// failure, a timeout, or an error page (5xx, a captive portal's 4xx) boots the verified bundle instead. No new
-/// exposure: the webview contacts the same host a moment later.
+/// One HEAD to the remote ROS origin, 1.2 s budget (800 ms connect). Only a success (2xx; redirects are followed)
+/// counts: a network failure, a timeout, or an error page (5xx, a captive portal's 4xx) boots the verified bundle
+/// instead. No new exposure: the webview contacts the same host a moment later.
 pub fn remote_reachable(url: &str) -> bool {
     let url = url.to_string();
     tauri::async_runtime::block_on(async move {
-        let client = match reqwest::Client::builder().timeout(Duration::from_secs(3)).build() {
+        let client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1200))
+            .build()
+        {
             Ok(c) => c,
             Err(_) => return false,
         };

@@ -352,11 +352,16 @@ class MainActivity : TauriActivity() {
   }
 
   private fun resumeMainWebView() {
-    if (!webPaused) return
     val w = web ?: return
     try {
+      // Always call onResume/resumeTimers unconditionally: WryActivity.onPause() pauses
+      // mWebView without setting `webPaused`, so gating on `webPaused` could leave
+      // Chromium WebView suspended with blank/evicted app tiles right after Keyguard unlock.
       w.onResume()
+      w.resumeTimers()
       webPaused = false
+      w.invalidate()
+      w.postInvalidateOnAnimation()
     } catch (_: Exception) { }
   }
 
@@ -438,6 +443,13 @@ class MainActivity : TauriActivity() {
     resumeMainWebView()
     embedWeb?.onResume()
     xappWeb?.onResume()
+    // Re-invalidate once after Android's Keyguard dismiss transition finishes so
+    // Chromium re-composites all live WebView tiles instead of leaving fixed app layers blank.
+    handler.postDelayed({
+      if (isForeground && !isDestroyed && !isFinishing) {
+        resumeMainWebView()
+      }
+    }, 120)
     nativeSetDormant(false)
     if (pendingNetworkRefresh) {
       pendingNetworkRefresh = false
@@ -2107,6 +2119,13 @@ class MainActivity : TauriActivity() {
     resumeMainWebView()
     embedWeb?.onResume()
     xappWeb?.onResume()
+    // Re-invalidate once after Android's Keyguard dismiss transition finishes so
+    // Chromium re-composites all live WebView tiles instead of leaving fixed app layers blank.
+    handler.postDelayed({
+      if (isForeground && !isDestroyed && !isFinishing) {
+        resumeMainWebView()
+      }
+    }, 120)
     nativeSetDormant(false)
     if (pendingNetworkRefresh) {
       pendingNetworkRefresh = false
@@ -2127,6 +2146,8 @@ class MainActivity : TauriActivity() {
     embedWeb?.onPause()
     xappWeb?.onPause()
     nativeLock()
+    // WryActivity.onPause() pauses mWebView; mirror that in `webPaused`.
+    webPaused = true
     super.onPause()
   }
   override fun onStop() {
