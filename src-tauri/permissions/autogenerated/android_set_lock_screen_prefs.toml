@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-set-lock-screen-prefs"
+description = "Enables the android_set_lock_screen_prefs command without any pre-configured scope."
+commands.allow = ["android_set_lock_screen_prefs"]
+
+[[permission]]
+identifier = "deny-android-set-lock-screen-prefs"
+description = "Denies the android_set_lock_screen_prefs command without any pre-configured scope."
+commands.deny = ["android_set_lock_screen_prefs"]

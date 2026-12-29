@@ -1,0 +1,6 @@
+Ripley Terminal v2.1.33
+
+- Android lock-screen takeover (setShowWhenLocked) when RipleyOS is Default Home with a passcode, plus automatic biometric prompt on screen wake and unlocked keyguard dismissal
+- Fixed Android 14+ system broadcast registration (ACTION_SCREEN_OFF / ACTION_USER_PRESENT) so screen-off locking and post-unlock wake never get stuck
+- Mobile UI polish: 1-tap Identity switcher & collapsible posture alerts, reorganized Ghost Mail mobile header & account sheet across Pro/Ops/Disposable, and crisp inline 9+ status-bar badge
+- Updated bundled RipleyOS fallback to 9ab68947 (OTA v2.1.27.15)

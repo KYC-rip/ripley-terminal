@@ -142,6 +142,10 @@ import javax.crypto.spec.GCMParameterSpec
   lateinit var packageName: String
   var activityName: String? = null
 }
+@InvokeArg class LockScreenPrefsArgs {
+  var takeover: Boolean = false
+  var relyOnAndroidLock: Boolean = true
+}
 
 @TauriPlugin
 class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
@@ -170,6 +174,23 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var pendingIconTarget: LauncherIcons.Entry? = null
+
+    @Volatile
+    private var activeBioCancel: CancellationSignal? = null
+
+    @Volatile
+    private var activeBioFinish: ((JSObject) -> Unit)? = null
+
+    /** Cancel any in-flight BiometricPrompt when MainActivity stops/destroys so Lock.tsx
+     *  never stays stuck in bioBusy after an interrupted Keyguard/app transition. */
+    fun cancelActiveBiometric() {
+      val c = activeBioCancel
+      val f = activeBioFinish
+      activeBioCancel = null
+      activeBioFinish = null
+      try { c?.cancel() } catch (_: Exception) { }
+      try { f?.invoke(JSObject().put("status", "cancelled")) } catch (_: Exception) { }
+    }
 
     fun activeOrPendingIcon(context: Context): LauncherIcons.Entry =
       pendingIconTarget ?: LauncherIcons.currentActiveEntry(context)
@@ -851,17 +872,43 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       }
       val settled = AtomicBoolean(false)
       val finish = { obj: JSObject ->
+        activeBioCancel = null
+        activeBioFinish = null
         mainActivity()?.suppressNextAutoLock = false
         if (settled.compareAndSet(false, true)) invoke.resolve(obj)
       }
       val host = hostActivity()
-      host.runOnUiThread {
+      fun startPrompt(attempt: Int) {
+        if (settled.get()) return
+        if (host.isFinishing || host.isDestroyed) {
+          finish(JSObject().put("status", "cancelled"))
+          return
+        }
+        val ma = mainActivity()
+        if (ma != null && !ma.isScreenInteractive()) {
+          finish(JSObject().put("status", "cancelled"))
+          return
+        }
+        // Wait for Android Keyguard teardown + window focus so BiometricPrompt never collides
+        // with GrapheneOS/AOSP fingerprint Keyguard dismissal and hangs bioBusy in Lock.tsx.
+        val keyguardStillUp = ma?.isKeyguardLocked() == true && ma.lockScreenTakeover == false
+        if (keyguardStillUp || !host.hasWindowFocus()) {
+          if (attempt < 5) {
+            host.window?.decorView?.postDelayed({ startPrompt(attempt + 1) }, 180)
+              ?: finish(JSObject().put("status", "cancelled"))
+          } else {
+            finish(JSObject().put("status", "cancelled"))
+          }
+          return
+        }
         try {
-          mainActivity()?.suppressNextAutoLock = true
+          ma?.suppressNextAutoLock = true
           if (Build.VERSION.SDK_INT >= 28) {
             // Pure AOSP framework BiometricPrompt (API 28+): zero FragmentManager / ViewModel / R8 dependency.
             val exec = ContextCompat.getMainExecutor(host)
             val cancel = CancellationSignal()
+            activeBioCancel = cancel
+            activeBioFinish = finish
             val builder = android.hardware.biometrics.BiometricPrompt.Builder(host)
               .setTitle(a.title.ifBlank { "Unlock" })
               .apply { a.subtitle?.takeIf { it.isNotBlank() }?.let { setSubtitle(it) } }
@@ -910,6 +957,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
           finish(JSObject().put("status", "cancelled").put("message", e.message ?: "Biometric prompt error"))
         }
       }
+      host.runOnUiThread { startPrompt(0) }
     } catch (e: Exception) {
       Log.w("RipleyBio", "bioUnseal outer failed: ${e.javaClass.simpleName}: ${e.message}")
       invoke.resolve(JSObject().put("status", "gone").put("message", e.message ?: "Biometric error"))
@@ -1184,11 +1232,40 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun homeStatusObject(): JSObject {
     val enabled = isHomeAliasEnabled()
-    val isDefault = enabled && mainActivity()?.isDefaultHomeLauncher() == true
+    val ma = mainActivity()
+    val isDefault = enabled && ma?.isDefaultHomeLauncher() == true
     return JSObject()
       .put("supported", isHomeRoleSupported())
       .put("enabled", enabled)
       .put("isDefault", isDefault)
+      .put("takeoverLockScreen", ma?.lockScreenTakeover == true)
+      .put("relyOnAndroidLock", ma?.relyOnAndroidLock != false)
+      .put("keyguardSecure", ma?.isKeyguardSecure() == true)
+  }
+
+  @Command fun setLockScreenPrefs(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(LockScreenPrefsArgs::class.java)
+      val ma = mainActivity()
+      ma?.setLockScreenPrefs(a.takeover, a.relyOnAndroidLock)
+      invoke.resolve(
+        JSObject()
+          .put("takeoverLockScreen", a.takeover)
+          .put("relyOnAndroidLock", a.relyOnAndroidLock)
+          .put("keyguardSecure", ma?.isKeyguardSecure() == true)
+      )
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Failed to update lock screen preferences")
+    }
+  }
+
+  @Command fun dismissKeyguard(invoke: Invoke) {
+    try {
+      mainActivity()?.dismissKeyguardIfNeeded()
+      invoke.resolve(JSObject().put("ok", true))
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Failed to dismiss keyguard")
+    }
   }
 
   @Command fun getHomeLauncherStatus(invoke: Invoke) {
@@ -1313,6 +1390,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         "home" -> Settings.ACTION_HOME_SETTINGS
         "wifi" -> Settings.ACTION_WIFI_SETTINGS
         "network" -> Settings.ACTION_WIRELESS_SETTINGS
+        "security" -> Settings.ACTION_SECURITY_SETTINGS
         else -> Settings.ACTION_SETTINGS
       }
       val resolved = resolveSystemIntent(Intent(action))

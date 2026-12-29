@@ -213,6 +213,8 @@ const ANDROID_COMMANDS: &[&str] = &[
     "android_home_launcher_status",
     "android_set_home_launcher",
     "android_open_settings",
+    "android_set_lock_screen_prefs",
+    "android_dismiss_keyguard",
     "android_list_device_apps",
     "android_launch_device_app",
     "android_list_device_notifications",

@@ -840,9 +840,38 @@ async fn android_open_settings(
         Some("home") => "home",
         Some("wifi") => "wifi",
         Some("network") => "network",
+        Some("security") => "security",
         _ => "settings",
     };
     run_native_io(&app, "openAndroidSettings", json!({ "target": t })).await
+}
+
+#[tauri::command]
+async fn android_set_lock_screen_prefs(
+    app: AppHandle,
+    webview: WebviewWindow,
+    takeover: bool,
+    rely_on_android_lock: Option<bool>,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(
+        &app,
+        "setLockScreenPrefs",
+        json!({
+            "takeover": takeover,
+            "relyOnAndroidLock": rely_on_android_lock.unwrap_or(true),
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn android_dismiss_keyguard(
+    app: AppHandle,
+    webview: WebviewWindow,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    run_native_io(&app, "dismissKeyguard", json!({})).await
 }
 
 #[tauri::command]
@@ -1819,6 +1848,8 @@ pub fn run() {
             android_home_launcher_status,
             android_set_home_launcher,
             android_open_settings,
+            android_set_lock_screen_prefs,
+            android_dismiss_keyguard,
             android_list_device_apps,
             android_launch_device_app,
             android_list_device_notifications,

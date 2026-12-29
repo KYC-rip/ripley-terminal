@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-android-dismiss-keyguard"
+description = "Enables the android_dismiss_keyguard command without any pre-configured scope."
+commands.allow = ["android_dismiss_keyguard"]
+
+[[permission]]
+identifier = "deny-android-dismiss-keyguard"
+description = "Denies the android_dismiss_keyguard command without any pre-configured scope."
+commands.deny = ["android_dismiss_keyguard"]

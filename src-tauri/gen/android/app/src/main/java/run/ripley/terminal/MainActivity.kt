@@ -2,7 +2,9 @@ package run.ripley.terminal
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.role.RoleManager
+import android.os.PowerManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -74,6 +76,8 @@ class MainActivity : TauriActivity() {
     private const val UI_BARS_PREFS = "ripley_ui_bars_v1"
     private const val PREF_IMMERSIVE_BAR = "immersive_status_bar"
     private const val PREF_LIGHT_BARS = "light_system_bars"
+    private const val PREF_LOCK_TAKEOVER = "lock_screen_takeover"
+    private const val PREF_RELY_ANDROID_LOCK = "rely_on_android_lock"
     @Volatile private var currentRef: java.lang.ref.WeakReference<MainActivity>? = null
     @Volatile private var webViewCreatedProcessWide: Boolean = false
 
@@ -113,6 +117,8 @@ class MainActivity : TauriActivity() {
   private var insetRight = 0
   private var immersiveStatusBar = true
   private var lightSystemBars = false
+  @Volatile var lockScreenTakeover = false
+  @Volatile var relyOnAndroidLock = true
   private var cutoutTop = 0
   private var cutoutCenterWidth = 0
   private var cutoutLeftPad = 0
@@ -354,6 +360,103 @@ class MainActivity : TauriActivity() {
     } catch (_: Exception) { }
   }
 
+  fun isKeyguardSecure(): Boolean {
+    return try {
+      (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardSecure == true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun isKeyguardLocked(): Boolean {
+    return try {
+      (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun isScreenInteractive(): Boolean {
+    return try {
+      (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+    } catch (_: Exception) {
+      true
+    }
+  }
+
+  private fun applyLockScreenTakeover() {
+    val active = lockScreenTakeover && isDefaultHomeLauncher()
+    if (Build.VERSION.SDK_INT >= 27) {
+      setShowWhenLocked(active)
+    } else {
+      @Suppress("DEPRECATION")
+      if (active) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+      } else {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+      }
+    }
+  }
+
+  fun setLockScreenPrefs(takeover: Boolean, rely: Boolean) {
+    runOnUiThread {
+      lockScreenTakeover = takeover
+      relyOnAndroidLock = rely
+      try {
+        getSharedPreferences(UI_BARS_PREFS, Context.MODE_PRIVATE)
+          .edit()
+          .putBoolean(PREF_LOCK_TAKEOVER, takeover)
+          .putBoolean(PREF_RELY_ANDROID_LOCK, rely)
+          .apply()
+      } catch (_: Exception) { }
+      applyLockScreenTakeover()
+    }
+  }
+
+  fun dismissKeyguardIfNeeded() {
+    runOnUiThread {
+      if (Build.VERSION.SDK_INT >= 26) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return@runOnUiThread
+        if (km.isKeyguardLocked) {
+          try {
+            km.requestDismissKeyguard(this, null)
+          } catch (_: Exception) { }
+        }
+      }
+    }
+  }
+
+  private fun wakeInteractiveSurface(userPresent: Boolean) {
+    if (isDestroyed || isFinishing) return
+    isForeground = true
+    currentRef = java.lang.ref.WeakReference(this)
+    registerForegroundMonitors()
+    applySystemBars()
+    if (immersiveStatusBar) {
+      scheduleImmersiveReapply()
+    }
+    resumeMainWebView()
+    embedWeb?.onResume()
+    xappWeb?.onResume()
+    nativeSetDormant(false)
+    if (pendingNetworkRefresh) {
+      pendingNetworkRefresh = false
+      nativeNetworkChanged()
+    }
+    pushDeviceStatus(force = true)
+    if (userPresent) {
+      web?.evaluateJavascript(
+        "(function(){try{window.__rosScreenOffAt=0;window.dispatchEvent(new CustomEvent('ros:android-user-present'));}catch(e){}})()",
+        null
+      )
+    } else {
+      web?.evaluateJavascript(
+        "(function(){try{window.__rosScreenOffAt=0;window.dispatchEvent(new CustomEvent('ros:android-screen-on'));}catch(e){}})()",
+        null
+      )
+    }
+  }
+
   /** Quiesce launcher rendering, radio/battery broadcasts, and Arti Tor circuits while screen is off or backgrounded. */
   private fun enterLowPowerIdle() {
     isForeground = false
@@ -373,11 +476,45 @@ class MainActivity : TauriActivity() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
           when (intent?.action) {
             Intent.ACTION_SCREEN_OFF -> {
-              runOnUiThread { enterLowPowerIdle() }
+              runOnUiThread {
+                // Guard against late-delivered SCREEN_OFF after the screen is already awake,
+                // which otherwise leaves Chromium WebView frozen in onPause() after unlock.
+                if (isScreenInteractive()) return@runOnUiThread
+                if (lockScreenTakeover && isDefaultHomeLauncher()) {
+                  // Lock ROS immediately while WebView is still awake so the Lock screen is
+                  // already painted before pausing Chromium for screen-off battery savings.
+                  // Stamp __rosScreenOffAt so Lock.tsx stays armed for wake instead of firing
+                  // BiometricPrompt into a turning-off screen.
+                  web?.evaluateJavascript(
+                    "(function(){try{window.__rosScreenOffAt=Date.now();window.dispatchEvent(new CustomEvent('ros:android-screen-off'));}catch(e){}})()",
+                    null
+                  )
+                  handler.postDelayed({
+                    if (!isScreenInteractive()) enterLowPowerIdle()
+                  }, 100)
+                } else {
+                  web?.evaluateJavascript(
+                    "(function(){try{window.__rosScreenOffAt=Date.now();window.dispatchEvent(new CustomEvent('ros:android-screen-off'));}catch(e){}})()",
+                    null
+                  )
+                  enterLowPowerIdle()
+                }
+              }
             }
-            Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
-              if (immersiveStatusBar) {
-                runOnUiThread { scheduleImmersiveReapply() }
+            Intent.ACTION_SCREEN_ON -> {
+              runOnUiThread {
+                if (lockScreenTakeover && isDefaultHomeLauncher()) {
+                  wakeInteractiveSurface(userPresent = false)
+                } else if (immersiveStatusBar) {
+                  scheduleImmersiveReapply()
+                }
+              }
+            }
+            Intent.ACTION_USER_PRESENT -> {
+              runOnUiThread {
+                // Always wake WebView + clear dormant on Keyguard unlock so a Home activity
+                // resumed behind Keyguard never gets stuck with a paused WebView or dormant Tor.
+                wakeInteractiveSurface(userPresent = true)
               }
             }
           }
@@ -390,7 +527,9 @@ class MainActivity : TauriActivity() {
         addAction(Intent.ACTION_SCREEN_OFF)
       }
       if (Build.VERSION.SDK_INT >= 33) {
-        registerReceiver(urx, filter, Context.RECEIVER_NOT_EXPORTED)
+        // Protected system broadcasts (SCREEN_OFF/SCREEN_ON/USER_PRESENT) require RECEIVER_EXPORTED
+        // on Android 14+ to be delivered from system_server; non-system apps cannot spoof them.
+        registerReceiver(urx, filter, Context.RECEIVER_EXPORTED)
       } else {
         @Suppress("DEPRECATION")
         registerReceiver(urx, filter)
@@ -425,7 +564,7 @@ class MainActivity : TauriActivity() {
       }
       batteryReceiver = rx
       val sticky = if (Build.VERSION.SDK_INT >= 33) {
-        registerReceiver(rx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_NOT_EXPORTED)
+        registerReceiver(rx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_EXPORTED)
       } else {
         @Suppress("DEPRECATION")
         registerReceiver(rx, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -1738,10 +1877,15 @@ class MainActivity : TauriActivity() {
       val uiPrefs = getSharedPreferences(UI_BARS_PREFS, Context.MODE_PRIVATE)
       immersiveStatusBar = uiPrefs.getBoolean(PREF_IMMERSIVE_BAR, true)
       lightSystemBars = uiPrefs.getBoolean(PREF_LIGHT_BARS, defaultLightBars)
+      lockScreenTakeover = uiPrefs.getBoolean(PREF_LOCK_TAKEOVER, false)
+      relyOnAndroidLock = uiPrefs.getBoolean(PREF_RELY_ANDROID_LOCK, true)
     } catch (_: Exception) {
       immersiveStatusBar = true
       lightSystemBars = defaultLightBars
+      lockScreenTakeover = false
+      relyOnAndroidLock = true
     }
+    applyLockScreenTakeover()
     // Edge-to-edge: the WebView reaches the screen edges; system bar insets go to ROS as
     // --sa-*, while IME (soft keyboard) pads the root bottom so composers never hide behind the keyboard.
     WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -1890,6 +2034,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    NativeIoPlugin.cancelActiveBiometric()
     if (currentRef?.get() === this) {
       currentRef = null
     }
@@ -1924,6 +2069,7 @@ class MainActivity : TauriActivity() {
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     if (hasFocus) {
+      resumeMainWebView()
       applySystemBars()
       if (immersiveStatusBar) {
         scheduleImmersiveReapply()
@@ -1951,6 +2097,7 @@ class MainActivity : TauriActivity() {
     currentRef = java.lang.ref.WeakReference(this)
     suppressNextAutoLock = false
     finalizePendingHomeDisable()
+    applyLockScreenTakeover()
     registerForegroundMonitors()
     applySystemBars()
     if (immersiveStatusBar) {
@@ -1988,13 +2135,15 @@ class MainActivity : TauriActivity() {
       return
     }
     isForeground = false
+    NativeIoPlugin.cancelActiveBiometric()
     unregisterForegroundMonitors()
     if (!isChangingConfigurations) {
       // WryActivity.onPause() already pauses mWebView; reserve extra pauseMainWebView() for
       // ACTION_SCREEN_OFF so brief local-app switches don't double-pause the compositor.
       nativeSetDormant(true)
     }
-    if (!suppressNextAutoLock && !isChangingConfigurations) {
+    val skipAppSwitchLock = isDefaultHomeLauncher() && relyOnAndroidLock && !lockScreenTakeover && isScreenInteractive()
+    if (!suppressNextAutoLock && !isChangingConfigurations && !skipAppSwitchLock) {
       nativeBackgroundLock()
     }
     if (!isChangingConfigurations) {
