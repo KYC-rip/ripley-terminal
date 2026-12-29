@@ -1,0 +1,6 @@
+Ripley Terminal v2.1.34
+
+- Android Home Launcher: skip the inner full-screen lock when RipleyOS is Default Home with Android lock enabled, gating sensitive apps (wallets, vault, mail, chat, Nostr, identity) on demand
+- Keyless wallet cleanup (iOS/browser): replace 24-word seed verification with device-passcode erase and optional encrypted ciphertext backup export
+- Wallpaper app: unified multi-source catalog & feed (4kwallpapers, Bing, Wikimedia Commons, Wallhaven, Nekos.best, Pandora) with 4k thumbnail and detail-view fixes
+- Updated bundled RipleyOS fallback to deb7f56c (OTA v2.1.27.16)
