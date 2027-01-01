@@ -1,0 +1,5 @@
+Ripley Terminal v2.1.37
+
+- Fix Tor routing: preserve Arti readiness across Clearnet saves, re-bind SOCKS5 listeners on Tor switch, allow enabling Tor in Beta UI, and isolate circuits per Browser tab
+- Native Browser: real per-tab child WebViews (0ms switch without reload), titlebar tabs, and vertical sidebar tabs
+- Privacy & Duress: unified widget/app score, dedicated Duress setup, and ROS fallback 61649823 (OTA v2.1.36.1)
