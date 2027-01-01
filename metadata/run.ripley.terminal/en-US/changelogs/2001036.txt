@@ -1,0 +1,5 @@
+Ripley Terminal v2.1.36
+
+- Native Browser overhaul: multi-tab strip, popup/target=_blank & Cmd/middle-click routing to new Tor-routed tabs on Desktop & Android, native right-click context menu, SPA URL/title sync, Find in Page, Stop loading, bookmarks, history, Clear Browsing Data, and Portable-safe downloads
+- Nostr & Smooth theme: centered X-style 3-zone desktop layout with discovery rail and mobile notification filter fix
+- Updated bundled RipleyOS fallback to d005d562 (OTA v2.1.35.9)
