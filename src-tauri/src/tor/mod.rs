@@ -11,8 +11,9 @@ use zeroize::Zeroizing;
 mod socks;
 #[allow(unused_imports)]
 pub use socks::{
-    auth_socks_port, is_tor_ready, set_browser_win_domain, set_embed_domain, socks_port,
-    stop_all_listeners as stop_all_socks_listeners, stop_webview_listener, webview_socks_port,
+    auth_socks_port, is_tor_ready, set_browser_win_domain, set_embed_domain, set_embed_tab_domain,
+    socks_port, stop_all_embed_webview_listeners, stop_all_listeners as stop_all_socks_listeners,
+    stop_webview_listener, webview_socks_port,
 };
 mod transport;
 pub use transport::{
@@ -374,7 +375,30 @@ impl TorState {
         self.inner.write().await.get_or_create_scoped_client(scope)
     }
 
+    /// Re-bind the authenticated loopback SOCKS5 listener (and Android's WebView listener)
+    /// whenever Arti is already connected. Needed when switching `routingMode` from
+    /// `"clearnet"`/`"custom"` back to `"tor"` without tearing down the live `TorClient`.
+    pub async fn ensure_socks_listeners_if_connected(&self) -> bool {
+        let connected = {
+            let inner = self.inner.read().await;
+            matches!(inner.status, TorStatus::Connected) && inner.client.is_some()
+        };
+        if !connected {
+            return false;
+        }
+        socks::set_tor_ready(true);
+        if let Err(e) = socks::ensure_auth_listener(self.inner.clone()) {
+            log::warn!("[tor-socks] auth proxy re-bind failed: {e}");
+        }
+        #[cfg(target_os = "android")]
+        if let Err(e) = socks::ensure_webview_listener(self.inner.clone(), "android-webview") {
+            log::warn!("[tor-socks] android webview proxy re-bind failed: {e}");
+        }
+        true
+    }
+
     pub async fn disconnect(&self) {
+        socks::set_tor_ready(false);
         socks::stop_all_listeners(true);
         let mut inner = self.inner.write().await;
         inner.client = None;

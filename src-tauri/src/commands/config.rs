@@ -55,6 +55,36 @@ pub(crate) fn is_trusted_local_webview(webview: &CallerWebview) -> bool {
     }
 }
 
+/// Pure URL check for `save_config` routing changes: accepts trusted local origins AND the
+/// pinned primary `https://app.ros.rip` host used when `ros_source == "beta"` (never arbitrary
+/// remote origins, credentials, or non-standard ports). Any downgrade off Tor or proxy change
+/// is STILL gated behind the unspoofable OS-native `confirm_native_dialog`.
+pub(crate) fn is_authorized_routing_url(url: &tauri::Url) -> bool {
+    if is_trusted_local_url(url) {
+        return true;
+    }
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.scheme() == "https"
+        && url.host_str() == Some("app.ros.rip")
+}
+
+pub(crate) fn is_authorized_routing_webview(webview: &CallerWebview) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::require_local(webview).is_ok()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        matches!(webview.label(), "main" | "ros")
+            && webview
+                .url()
+                .ok()
+                .is_some_and(|u| is_authorized_routing_url(&u))
+    }
+}
+
 pub(crate) fn require_trusted_local_webview(
     webview: &CallerWebview,
     context: &str,
@@ -925,7 +955,7 @@ pub async fn save_config(
     webview: CallerWebview,
     config: serde_json::Value,
 ) -> Result<(), String> {
-    let is_local = is_trusted_local_webview(&webview);
+    let can_route = is_authorized_routing_webview(&webview);
     let path = config_path(&app)?;
 
     // Inspect routingMode / systemProxyAddress changes before persisting (lock dropped
@@ -939,9 +969,9 @@ pub async fn save_config(
     };
 
     if routing_change.any_changed() {
-        if !is_local {
+        if !can_route {
             return Err(
-                "Network routing and proxy changes are refused from remote origins".into(),
+                "Network routing and proxy changes are refused from untrusted origins".into(),
             );
         }
         if routing_change.requires_local_confirmation() {
@@ -978,22 +1008,34 @@ pub async fn save_config(
         .get("routingMode")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    {
+    let mode_actually_changed = {
         let _guard = crate::paths::config_lock()
             .lock()
             .map_err(|_| "config lock poisoned".to_string())?;
         // Re-check under the lock to close any TOCTOU window if config changed while confirming.
         let on_disk = read_existing_config_object(&path)?;
         let recheck = detect_routing_change(on_disk.as_ref(), &config)?;
-        if recheck.any_changed() && !is_local {
+        if recheck.any_changed() && !can_route {
             return Err(
-                "Network routing and proxy changes are refused from remote origins".into(),
+                "Network routing and proxy changes are refused from untrusted origins".into(),
             );
         }
         persist_config_locked(&app, config, true)?;
-    }
+        recheck.mode_changed
+    };
     if let Some(ref mode) = next_routing_mode {
-        if mode != "tor" {
+        if mode == "tor" {
+            let ready = app
+                .state::<crate::tor::TorState>()
+                .ensure_socks_listeners_if_connected()
+                .await;
+            if !ready {
+                let boot_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::wallet::scanner::ensure_tor(&boot_app).await;
+                });
+            }
+        } else if mode_actually_changed {
             crate::tor::stop_all_socks_listeners(false);
         }
     }
@@ -1535,6 +1577,24 @@ mod reveal_guard_tests {
             assert!(
                 !super::is_trusted_local_url(&u(bad)),
                 "expected remote/malformed origin to be rejected: {bad}"
+            );
+        }
+
+        // Authorized routing URLs accept trusted local origins PLUS the pinned beta shell
+        // origin https://app.ros.rip (no custom port, no credentials, never http://).
+        assert!(super::is_authorized_routing_url(&u("ros://local/index.html")));
+        assert!(super::is_authorized_routing_url(&u("https://app.ros.rip/")));
+        assert!(super::is_authorized_routing_url(&u("https://app.ros.rip/settings")));
+        for bad_route in [
+            "http://app.ros.rip/",
+            "https://app.ros.rip:8443/",
+            "https://user:pass@app.ros.rip/",
+            "https://app.ros.rip.evil.example/",
+            "https://evil.example/",
+        ] {
+            assert!(
+                !super::is_authorized_routing_url(&u(bad_route)),
+                "expected unauthorized routing origin to be rejected: {bad_route}"
             );
         }
     }

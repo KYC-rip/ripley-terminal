@@ -109,7 +109,10 @@ class MainActivity : TauriActivity() {
   @Volatile var pendingDisableHomeAlias: Boolean = false
   private val shareIoExecutor = Executors.newSingleThreadExecutor()
   private var web: WebView? = null
-  private var embedWeb: WebView? = null
+  private val embedTabs = LinkedHashMap<String, WebView>()
+  private var activeEmbedTabKey: String = "default"
+  private val embedWeb: WebView?
+    get() = embedTabs[activeEmbedTabKey]
   private var xappWeb: WebView? = null
   private var insetTop = 0
   private var insetBottom = 0
@@ -441,7 +444,7 @@ class MainActivity : TauriActivity() {
       scheduleImmersiveReapply()
     }
     resumeMainWebView()
-    embedWeb?.onResume()
+    embedTabs.values.forEach { it.onResume() }
     xappWeb?.onResume()
     // Re-invalidate once after Android's Keyguard dismiss transition finishes so
     // Chromium re-composites all live WebView tiles instead of leaving fixed app layers blank.
@@ -475,7 +478,7 @@ class MainActivity : TauriActivity() {
     handler.removeCallbacks(pump)
     handler.removeCallbacks(reapplyImmersiveRunnable)
     unregisterForegroundMonitors()
-    embedWeb?.onPause()
+    embedTabs.values.forEach { it.onPause() }
     xappWeb?.onPause()
     pauseMainWebView()
     nativeSetDormant(true)
@@ -911,18 +914,43 @@ class MainActivity : TauriActivity() {
   }
 
   @SuppressLint("SetJavaScriptEnabled")
-  fun embedOpen(url: String, x: Double, y: Double, w: Double, h: Double, bg: String?, zoom: Double?, allowOnion: Boolean, onDone: (Result<Unit>) -> Unit) {
+  private fun sanitizeTabKey(tabId: String?): String {
+    val raw = tabId?.trim() ?: ""
+    if (raw.isEmpty() || raw == "default") return "default"
+    val clean = raw.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(32)
+    return clean.ifEmpty { "default" }
+  }
+
+  private fun destroyEmbedChild(child: WebView) {
+    try {
+      child.stopLoading()
+      child.clearCache(true)
+      child.webViewClient = WebViewClient()
+      child.webChromeClient = null
+      child.loadUrl("about:blank")
+      (child.parent as? ViewGroup)?.removeView(child)
+      child.destroy()
+    } catch (_: Exception) { }
+  }
+
+  fun embedOpen(url: String, x: Double, y: Double, w: Double, h: Double, bg: String?, zoom: Double?, allowOnion: Boolean, tabId: String? = null, onDone: (Result<Unit>) -> Unit) {
     if (!isSafeBrowserUrl(url, allowOnion)) {
       onDone(Result.failure(IllegalArgumentException("Blocked URL for embedded browser")))
       return
     }
+    val tabKey = sanitizeTabKey(tabId)
     runOnUiThread {
       try {
         val root = findViewById<FrameLayout>(android.R.id.content)
-        embedWeb?.let { old ->
-          (old.parent as? ViewGroup)?.removeView(old)
-          old.destroy()
+        embedTabs.remove(tabKey)?.let { destroyEmbedChild(it) }
+        if (embedTabs.size >= 6) {
+          val evictKey = embedTabs.keys.firstOrNull { it != tabKey }
+          if (evictKey != null) {
+            embedTabs.remove(evictKey)?.let { destroyEmbedChild(it) }
+            nativeBrowserEvent("BROWSER_TAB_HIBERNATED", evictKey)
+          }
         }
+        embedTabs.values.forEach { it.visibility = View.GONE }
         val child = WebView(this).apply {
           settings.javaScriptEnabled = true
           settings.domStorageEnabled = true
@@ -988,7 +1016,7 @@ class MainActivity : TauriActivity() {
               super.onReceivedTitle(view, title)
               val u = view?.url ?: ""
               if (u.isNotBlank() || !title.isNullOrBlank()) {
-                val payload = JSONObject().put("url", u).put("title", title ?: "").toString()
+                val payload = JSONObject().put("tabId", tabKey).put("url", u).put("title", title ?: "").toString()
                 nativeBrowserEvent("BROWSER_META", payload)
               }
             }
@@ -1014,18 +1042,23 @@ class MainActivity : TauriActivity() {
             }
           }
           webViewClient = object : WebViewClient() {
+            private fun emitLoad(phase: String, u: String?) {
+              if (u.isNullOrBlank()) return
+              val msg = if (tabKey == "default") "$phase|$u" else "@$tabKey|$phase|$u"
+              nativeBrowserEvent("BROWSER_LOAD", msg)
+            }
             override fun onPageStarted(view: WebView?, u: String?, favicon: android.graphics.Bitmap?) {
-              if (!u.isNullOrBlank()) nativeBrowserEvent("BROWSER_LOAD", "start|$u")
+              emitLoad("start", u)
             }
             override fun onPageFinished(view: WebView?, u: String?) {
-              if (!u.isNullOrBlank()) nativeBrowserEvent("BROWSER_LOAD", "end|$u")
+              emitLoad("end", u)
               scheduleThemeSample(view, "BROWSER_THEME")
             }
             override fun doUpdateVisitedHistory(view: WebView?, u: String?, isReload: Boolean) {
               super.doUpdateVisitedHistory(view, u, isReload)
               if (!u.isNullOrBlank()) {
-                nativeBrowserEvent("BROWSER_LOAD", "end|$u")
-                val payload = JSONObject().put("url", u).put("title", view?.title ?: "").toString()
+                emitLoad("end", u)
+                val payload = JSONObject().put("tabId", tabKey).put("url", u).put("title", view?.title ?: "").toString()
                 nativeBrowserEvent("BROWSER_META", payload)
               }
               scheduleThemeSample(view, "BROWSER_THEME")
@@ -1038,10 +1071,6 @@ class MainActivity : TauriActivity() {
                 }
                 return true
               }
-              // A link back into RipleyOS itself is an OS navigation, not a page: forward
-              // it (real clicks and server redirects from clicked links in the top-level
-              // page; never background iframes) and cancel so the embed never hosts a
-              // second copy of the OS.
               if (isSelfAppLink(target)) {
                 if (request.isForMainFrame && (request.hasGesture() || request.isRedirect)) {
                   nativeBrowserEvent("DEEP_LINK", target)
@@ -1070,8 +1099,9 @@ class MainActivity : TauriActivity() {
           topMargin = (y * d).toInt().coerceAtLeast(0)
         }
         root.addView(child, lp)
-        embedWeb = child
-        attachEmbedGestureListener(child) // #3911 native-half gesture forward
+        embedTabs[tabKey] = child
+        activeEmbedTabKey = tabKey
+        attachEmbedGestureListener(child)
         child.loadUrl(url)
         onDone(Result.success(Unit))
       } catch (e: Exception) {
@@ -1080,26 +1110,33 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  fun embedBounds(x: Double, y: Double, w: Double, h: Double) {
+  private fun resolveEmbedTab(tabId: String?): WebView? {
+    val key = if (tabId.isNullOrBlank()) activeEmbedTabKey else sanitizeTabKey(tabId)
+    return embedTabs[key]
+  }
+
+  fun embedBounds(x: Double, y: Double, w: Double, h: Double, tabId: String? = null) {
     runOnUiThread {
-      val child = embedWeb ?: return@runOnUiThread
+      val targets = if (tabId.isNullOrBlank()) embedTabs.values.toList() else listOfNotNull(resolveEmbedTab(tabId))
       val d = resources.displayMetrics.density
-      val lp = (child.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(1, 1)
-      lp.width = (w * d).toInt().coerceAtLeast(1)
-      lp.height = (h * d).toInt().coerceAtLeast(1)
-      lp.leftMargin = (x * d).toInt().coerceAtLeast(0)
-      lp.topMargin = (y * d).toInt().coerceAtLeast(0)
-      child.layoutParams = lp
+      for (child in targets) {
+        val lp = (child.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(1, 1)
+        lp.width = (w * d).toInt().coerceAtLeast(1)
+        lp.height = (h * d).toInt().coerceAtLeast(1)
+        lp.leftMargin = (x * d).toInt().coerceAtLeast(0)
+        lp.topMargin = (y * d).toInt().coerceAtLeast(0)
+        child.layoutParams = lp
+      }
     }
   }
 
-  fun embedNavigate(url: String, allowOnion: Boolean, onDone: (Result<Unit>) -> Unit) {
+  fun embedNavigate(url: String, allowOnion: Boolean, tabId: String? = null, onDone: (Result<Unit>) -> Unit) {
     if (!isSafeBrowserUrl(url, allowOnion)) {
       onDone(Result.failure(IllegalArgumentException("Blocked URL for embedded browser")))
       return
     }
     runOnUiThread {
-      val child = embedWeb
+      val child = resolveEmbedTab(tabId)
       if (child == null) {
         onDone(Result.failure(IllegalStateException("Embedded browser not open")))
       } else {
@@ -1109,21 +1146,42 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  fun embedVisible(visible: Boolean) {
+  fun embedVisible(visible: Boolean, tabId: String? = null) {
     runOnUiThread {
-      embedWeb?.visibility = if (visible) View.VISIBLE else View.GONE
+      if (tabId.isNullOrBlank()) {
+        if (!visible) {
+          embedTabs.values.forEach { it.visibility = View.GONE }
+        } else {
+          embedWeb?.visibility = View.VISIBLE
+        }
+        return@runOnUiThread
+      }
+      val key = sanitizeTabKey(tabId)
+      val target = embedTabs[key] ?: return@runOnUiThread
+      if (visible) {
+        embedTabs.forEach { (k, wv) ->
+          wv.visibility = if (k == key) View.VISIBLE else View.GONE
+        }
+        embedTabs.remove(key)
+        embedTabs[key] = target
+        activeEmbedTabKey = key
+      } else {
+        target.visibility = View.GONE
+      }
     }
   }
 
-  fun embedZoom(zoom: Double) {
+  fun embedZoom(zoom: Double, tabId: String? = null) {
     runOnUiThread {
-      embedWeb?.settings?.textZoom = (zoom * 100.0).toInt().coerceIn(50, 250)
+      val targets = if (tabId.isNullOrBlank()) embedTabs.values.toList() else listOfNotNull(resolveEmbedTab(tabId))
+      val pct = (zoom * 100.0).toInt().coerceIn(50, 250)
+      targets.forEach { it.settings.textZoom = pct }
     }
   }
 
-  fun embedHistory(action: String, onDone: (Boolean) -> Unit) {
+  fun embedHistory(action: String, tabId: String? = null, onDone: (Boolean) -> Unit) {
     runOnUiThread {
-      val child = embedWeb
+      val child = resolveEmbedTab(tabId)
       if (child == null) {
         onDone(false)
         return@runOnUiThread
@@ -1138,15 +1196,15 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  fun embedStop() {
+  fun embedStop(tabId: String? = null) {
     runOnUiThread {
-      embedWeb?.stopLoading()
+      resolveEmbedTab(tabId)?.stopLoading()
     }
   }
 
-  fun embedFind(query: String, backwards: Boolean) {
+  fun embedFind(query: String, backwards: Boolean, tabId: String? = null) {
     runOnUiThread {
-      val child = embedWeb ?: return@runOnUiThread
+      val child = resolveEmbedTab(tabId) ?: return@runOnUiThread
       if (query.isEmpty()) {
         child.clearMatches()
       } else {
@@ -1158,30 +1216,29 @@ class MainActivity : TauriActivity() {
 
   fun embedClearData() {
     runOnUiThread {
-      embedWeb?.let { child ->
+      embedTabs.values.forEach { child ->
         child.stopLoading()
         child.clearCache(true)
         child.clearHistory()
         child.clearFormData()
       }
-      embedClose()
+      embedClose(null)
     }
   }
 
-  fun embedClose() {
+  fun embedClose(tabId: String? = null) {
     runOnUiThread {
+      if (!tabId.isNullOrBlank()) {
+        val key = sanitizeTabKey(tabId)
+        embedTabs.remove(key)?.let { destroyEmbedChild(it) }
+        return@runOnUiThread
+      }
       pendingEmbedFileChooser?.onReceiveValue(null)
       pendingEmbedFileChooser = null
-      embedWeb?.let { child ->
-        child.stopLoading()
-        child.clearCache(true)
-        child.webViewClient = WebViewClient()
-        child.webChromeClient = null
-        child.loadUrl("about:blank")
-        (child.parent as? ViewGroup)?.removeView(child)
-        child.destroy()
-      }
-      embedWeb = null
+      val all = embedTabs.values.toList()
+      embedTabs.clear()
+      all.forEach { destroyEmbedChild(it) }
+      activeEmbedTabKey = "default"
     }
   }
 
@@ -2158,7 +2215,7 @@ class MainActivity : TauriActivity() {
     }
     LauncherIcons.applyTaskDescription(this, NativeIoPlugin.activeOrPendingIcon(this))
     resumeMainWebView()
-    embedWeb?.onResume()
+    embedTabs.values.forEach { it.onResume() }
     xappWeb?.onResume()
     // Re-invalidate once after Android's Keyguard dismiss transition finishes so
     // Chromium re-composites all live WebView tiles instead of leaving fixed app layers blank.
@@ -2184,7 +2241,7 @@ class MainActivity : TauriActivity() {
     isForeground = false
     handler.removeCallbacks(pump)
     handler.removeCallbacks(reapplyImmersiveRunnable)
-    embedWeb?.onPause()
+    embedTabs.values.forEach { it.onPause() }
     xappWeb?.onPause()
     nativeLock()
     // WryActivity.onPause() pauses mWebView; mirror that in `webPaused`.

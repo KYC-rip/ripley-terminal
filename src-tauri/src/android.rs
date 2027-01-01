@@ -586,6 +586,7 @@ pub extern "system" fn Java_run_ripley_terminal_MainActivity_nativeBrowserEvent(
                 | "BROWSER_NEW_TAB"
                 | "BROWSER_META"
                 | "BROWSER_DOWNLOAD"
+                | "BROWSER_TAB_HIBERNATED"
                 | "DEEP_LINK"
                 | "XAPP_LOAD"
                 | "XAPP_URI"
@@ -1201,6 +1202,7 @@ async fn open_native_browser(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn browser_embed_open(
     app: AppHandle,
     webview: WebviewWindow,
@@ -1213,7 +1215,8 @@ async fn browser_embed_open(
     h: f64,
     bg: Option<String>,
     zoom: Option<f64>,
-) -> Result<(), String> {
+    tab_id: Option<String>,
+) -> Result<bool, String> {
     require_local(&webview)?;
     let allow_onion = allow_onion_for_browser(&app, mode.as_deref())?;
     run_native_io(
@@ -1228,10 +1231,11 @@ async fn browser_embed_open(
             "bg": bg,
             "zoom": zoom,
             "allowOnion": allow_onion,
+            "tabId": tab_id,
         }),
     )
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1242,9 +1246,15 @@ async fn browser_embed_bounds(
     y: f64,
     w: f64,
     h: f64,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
     require_local(&webview)?;
-    run_native_io(&app, "embedBounds", json!({ "x": x, "y": y, "w": w, "h": h })).await?;
+    run_native_io(
+        &app,
+        "embedBounds",
+        json!({ "x": x, "y": y, "w": w, "h": h, "tabId": tab_id }),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1253,13 +1263,14 @@ async fn browser_embed_navigate(
     app: AppHandle,
     webview: WebviewWindow,
     url: String,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
     require_local(&webview)?;
     let allow_onion = allow_onion_for_browser(&app, None)?;
     run_native_io(
         &app,
         "embedNavigate",
-        json!({ "url": url, "allowOnion": allow_onion }),
+        json!({ "url": url, "allowOnion": allow_onion, "tabId": tab_id }),
     )
     .await?;
     Ok(())
@@ -1270,9 +1281,10 @@ async fn browser_embed_visible(
     app: AppHandle,
     webview: WebviewWindow,
     visible: bool,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
     require_local(&webview)?;
-    run_native_io(&app, "embedVisible", json!({ "visible": visible })).await?;
+    run_native_io(&app, "embedVisible", json!({ "visible": visible, "tabId": tab_id })).await?;
     Ok(())
 }
 
@@ -1281,9 +1293,10 @@ async fn browser_embed_zoom(
     app: AppHandle,
     webview: WebviewWindow,
     zoom: f64,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
     require_local(&webview)?;
-    run_native_io(&app, "embedZoom", json!({ "zoom": zoom })).await?;
+    run_native_io(&app, "embedZoom", json!({ "zoom": zoom, "tabId": tab_id })).await?;
     Ok(())
 }
 
@@ -1293,6 +1306,7 @@ async fn browser_embed_history(
     webview: WebviewWindow,
     direction: Option<String>,
     action: Option<String>,
+    tab_id: Option<String>,
 ) -> Result<bool, String> {
     require_local(&webview)?;
     let act = direction
@@ -1302,14 +1316,18 @@ async fn browser_embed_history(
         return Err("unknown history direction".into());
     }
     let _ = allow_onion_for_browser(&app, None)?;
-    let res = run_native_io(&app, "embedHistory", json!({ "action": act })).await?;
+    let res = run_native_io(&app, "embedHistory", json!({ "action": act, "tabId": tab_id })).await?;
     Ok(res["navigated"].as_bool().unwrap_or(false))
 }
 
 #[tauri::command]
-async fn browser_embed_stop(app: AppHandle, webview: WebviewWindow) -> Result<(), String> {
+async fn browser_embed_stop(
+    app: AppHandle,
+    webview: WebviewWindow,
+    tab_id: Option<String>,
+) -> Result<(), String> {
     require_local(&webview)?;
-    run_native_io(&app, "embedStop", json!({})).await?;
+    run_native_io(&app, "embedStop", json!({ "tabId": tab_id })).await?;
     Ok(())
 }
 
@@ -1319,12 +1337,13 @@ async fn browser_embed_find(
     webview: WebviewWindow,
     query: String,
     backwards: Option<bool>,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
     require_local(&webview)?;
     run_native_io(
         &app,
         "embedFind",
-        json!({ "query": query, "backwards": backwards.unwrap_or(false) }),
+        json!({ "query": query, "backwards": backwards.unwrap_or(false), "tabId": tab_id }),
     )
     .await?;
     Ok(())
@@ -1338,9 +1357,13 @@ async fn browser_embed_clear_data(app: AppHandle, webview: WebviewWindow) -> Res
 }
 
 #[tauri::command]
-async fn browser_embed_close(app: AppHandle, webview: WebviewWindow) -> Result<(), String> {
+async fn browser_embed_close(
+    app: AppHandle,
+    webview: WebviewWindow,
+    tab_id: Option<String>,
+) -> Result<(), String> {
     require_local(&webview)?;
-    run_native_io(&app, "embedClose", json!({})).await?;
+    run_native_io(&app, "embedClose", json!({ "tabId": tab_id })).await?;
     Ok(())
 }
 

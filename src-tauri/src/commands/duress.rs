@@ -256,7 +256,7 @@ pub async fn duress_wipe_all(
     // 2. Close child/auxiliary WebViews & purge persistent WebView / Keystore / NIP-55 data.
     #[cfg(not(target_os = "android"))]
     {
-        let _ = crate::commands::system::browser_embed_close(app.clone());
+        let _ = crate::commands::system::browser_embed_close(app.clone(), None);
         let _ = crate::commands::xapp::xapp_close(app.clone());
         for (label, win) in app.windows() {
             if label.starts_with("ros-browser") {

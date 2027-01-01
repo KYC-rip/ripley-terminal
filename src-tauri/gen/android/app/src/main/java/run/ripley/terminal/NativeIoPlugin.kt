@@ -79,22 +79,39 @@ import javax.crypto.spec.GCMParameterSpec
   var bg: String? = null
   var zoom: Double? = null
   var allowOnion: Boolean = false
+  var tabId: String? = null
 }
 @InvokeArg class EmbedBoundsArgs {
   var x: Double = 0.0
   var y: Double = 0.0
   var w: Double = 360.0
   var h: Double = 600.0
+  var tabId: String? = null
 }
 @InvokeArg class EmbedNavArgs {
   lateinit var url: String
   var allowOnion: Boolean = false
+  var tabId: String? = null
 }
-@InvokeArg class EmbedVisibleArgs { var visible: Boolean = true }
-@InvokeArg class EmbedZoomArgs { var zoom: Double = 1.0 }
+@InvokeArg class EmbedVisibleArgs {
+  var visible: Boolean = true
+  var tabId: String? = null
+}
+@InvokeArg class EmbedZoomArgs {
+  var zoom: Double = 1.0
+  var tabId: String? = null
+}
 @InvokeArg class EmbedFindArgs {
   var query: String = ""
   var backwards: Boolean = false
+  var tabId: String? = null
+}
+@InvokeArg class EmbedTabArg {
+  var tabId: String? = null
+}
+@InvokeArg class EmbedHistoryArgs {
+  lateinit var action: String
+  var tabId: String? = null
 }
 @InvokeArg class XappOpenArgs {
   lateinit var url: String
@@ -528,7 +545,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       val a = invoke.parseArgs(EmbedOpenArgs::class.java)
       val host = mainActivity() ?: return invoke.reject("MainActivity unavailable")
-      host.embedOpen(a.url, a.x, a.y, a.w, a.h, a.bg, a.zoom, a.allowOnion) { res ->
+      host.embedOpen(a.url, a.x, a.y, a.w, a.h, a.bg, a.zoom, a.allowOnion, a.tabId) { res ->
         res.onSuccess { invoke.resolve(JSObject().put("opened", true)) }
           .onFailure { invoke.reject(it.message ?: "Embedded browser open failed") }
       }
@@ -538,7 +555,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   @Command fun embedBounds(invoke: Invoke) {
     try {
       val a = invoke.parseArgs(EmbedBoundsArgs::class.java)
-      mainActivity()?.embedBounds(a.x, a.y, a.w, a.h)
+      mainActivity()?.embedBounds(a.x, a.y, a.w, a.h, a.tabId)
       invoke.resolve(JSObject().put("ok", true))
     } catch (e: Exception) { invoke.reject(e.message ?: "Bounds update failed") }
   }
@@ -547,7 +564,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       val a = invoke.parseArgs(EmbedNavArgs::class.java)
       val host = mainActivity() ?: return invoke.reject("MainActivity unavailable")
-      host.embedNavigate(a.url, a.allowOnion) { res ->
+      host.embedNavigate(a.url, a.allowOnion, a.tabId) { res ->
         res.onSuccess { invoke.resolve(JSObject().put("ok", true)) }
           .onFailure { invoke.reject(it.message ?: "Navigate failed") }
       }
@@ -557,7 +574,7 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   @Command fun embedVisible(invoke: Invoke) {
     try {
       val a = invoke.parseArgs(EmbedVisibleArgs::class.java)
-      mainActivity()?.embedVisible(a.visible)
+      mainActivity()?.embedVisible(a.visible, a.tabId)
       invoke.resolve(JSObject().put("ok", true))
     } catch (e: Exception) { invoke.reject(e.message ?: "Visible update failed") }
   }
@@ -565,34 +582,35 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   @Command fun embedZoom(invoke: Invoke) {
     try {
       val a = invoke.parseArgs(EmbedZoomArgs::class.java)
-      mainActivity()?.embedZoom(a.zoom)
+      mainActivity()?.embedZoom(a.zoom, a.tabId)
       invoke.resolve(JSObject().put("ok", true))
     } catch (e: Exception) { invoke.reject(e.message ?: "Zoom update failed") }
   }
 
   @Command fun embedHistory(invoke: Invoke) {
     try {
-      val a = invoke.parseArgs(XappHistoryArgs::class.java)
+      val a = invoke.parseArgs(EmbedHistoryArgs::class.java)
       val host = mainActivity()
       if (host == null) {
         invoke.resolve(JSObject().put("ok", true).put("navigated", false))
         return
       }
-      host.embedHistory(a.action) { moved ->
+      host.embedHistory(a.action, a.tabId) { moved ->
         invoke.resolve(JSObject().put("ok", true).put("navigated", moved))
       }
     } catch (e: Exception) { invoke.reject(e.message ?: "Browser history failed") }
   }
 
   @Command fun embedStop(invoke: Invoke) {
-    mainActivity()?.embedStop()
+    val a = try { invoke.parseArgs(EmbedTabArg::class.java) } catch (_: Exception) { EmbedTabArg() }
+    mainActivity()?.embedStop(a.tabId)
     invoke.resolve(JSObject().put("ok", true))
   }
 
   @Command fun embedFind(invoke: Invoke) {
     try {
       val a = invoke.parseArgs(EmbedFindArgs::class.java)
-      mainActivity()?.embedFind(a.query, a.backwards)
+      mainActivity()?.embedFind(a.query, a.backwards, a.tabId)
       invoke.resolve(JSObject().put("ok", true))
     } catch (e: Exception) { invoke.reject(e.message ?: "Browser find failed") }
   }
@@ -603,7 +621,8 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command fun embedClose(invoke: Invoke) {
-    mainActivity()?.embedClose()
+    val a = try { invoke.parseArgs(EmbedTabArg::class.java) } catch (_: Exception) { EmbedTabArg() }
+    mainActivity()?.embedClose(a.tabId)
     invoke.resolve(JSObject().put("closed", true))
   }
 

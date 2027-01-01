@@ -1162,6 +1162,58 @@ mod external_url_tests {
 // px. Native child webviews always float above HTML, so the ROS side hides it when
 // the Browser window isn't the topmost (covered / behind another window / minimized).
 const EMBED_LABEL: &str = "ros-embed";
+const MAX_EMBED_TABS: usize = 6;
+
+#[derive(Clone, Debug)]
+struct EmbedTabRecord {
+    label: String,
+    mode: String,
+    url: String,
+    seq: u64,
+}
+
+static EMBED_TABS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, EmbedTabRecord>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static EMBED_ACTIVE_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static EMBED_TAB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn sanitize_embed_tab_key(tab_id: Option<&str>) -> String {
+    match tab_id.map(str::trim).filter(|s| !s.is_empty() && *s != "default") {
+        Some(raw) => {
+            let clean: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(32)
+                .collect();
+            if clean.is_empty() {
+                "default".to_string()
+            } else {
+                clean
+            }
+        }
+        None => "default".to_string(),
+    }
+}
+
+pub(crate) fn embed_label_for_tab(tab_key: &str) -> String {
+    if tab_key == "default" {
+        EMBED_LABEL.to_string()
+    } else {
+        format!("{EMBED_LABEL}-{tab_key}")
+    }
+}
+
+fn resolve_active_or_given_tab_key(tab_id: Option<&str>) -> String {
+    if tab_id.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return sanitize_embed_tab_key(tab_id);
+    }
+    EMBED_ACTIVE_KEY
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "default".to_string())
+}
 
 /// The routing mode the current embed webview was CREATED under. Its proxy is fixed
 /// at creation, so if the user later switches routing (e.g. clearnet → Tor) the embed
@@ -1280,7 +1332,11 @@ pub(crate) fn resolve_scoped_browser_proxy(
 /// is already fixed) and only have the target URL + the current routing config —
 /// mirrors `resolve_browser_proxy`'s rules so an embed can't be pointed at a leaky
 /// target while Tor is down or at an onion outside Tor/Custom-SOCKS5 mode.
-fn guard_browser_target(app: &AppHandle, url: &tauri::Url) -> Result<(), String> {
+fn guard_browser_target_for_tab(
+    app: &AppHandle,
+    tab_key: &str,
+    url: &tauri::Url,
+) -> Result<(), String> {
     let mode = crate::wallet::scanner::read_routing_mode(app);
     let tor_ready = crate::tor::socks_port() != 0;
     if mode == "tor" && !tor_ready {
@@ -1297,11 +1353,12 @@ fn guard_browser_target(app: &AppHandle, url: &tauri::Url) -> Result<(), String>
     if onion && !((mode == "tor" && tor_ready) || custom_socks_ready) {
         return Err("This is a .onion address — switch routing to Tor to open it.".into());
     }
-    // The embed's proxy is frozen at creation. If routing changed since (e.g. the user
-    // switched clearnet → Tor), navigating the stale-mode embed would use the OLD
-    // transport — an IP leak. Refuse and make the caller reopen (which recreates the
-    // webview under the current mode).
-    if let Some(created) = EMBED_MODE.lock().ok().and_then(|g| g.clone()) {
+    let created_opt = EMBED_TABS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(tab_key).map(|r| r.mode.clone()))
+        .or_else(|| EMBED_MODE.lock().ok().and_then(|g| g.clone()));
+    if let Some(created) = created_opt {
         if created != mode {
             return Err(
                 "Routing mode changed since this page was opened — reopen the browser to apply it."
@@ -1310,6 +1367,11 @@ fn guard_browser_target(app: &AppHandle, url: &tauri::Url) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+fn guard_browser_target(app: &AppHandle, url: &tauri::Url) -> Result<(), String> {
+    let key = resolve_active_or_given_tab_key(None);
+    guard_browser_target_for_tab(app, &key, url)
 }
 
 /// Parse "r,g,b" (from the ROS theme's computed bg) into a webview background color,
@@ -1412,6 +1474,8 @@ pub(crate) fn embed_new_window_route(url: &tauri::Url) -> Option<&'static str> {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct EmbedContextHit {
     #[serde(default)]
+    tab_key: String,
+    #[serde(default)]
     link: String,
     #[serde(default)]
     sel: String,
@@ -1425,6 +1489,7 @@ static EMBED_CTX_HIT: std::sync::Mutex<Option<EmbedContextHit>> = std::sync::Mut
 pub(crate) enum EmbedTitleSignal {
     ContextMenu(String),
     NewTab(String),
+    Spa { url: String, title: String },
     Title(String),
     Ignore,
 }
@@ -1442,6 +1507,26 @@ pub(crate) fn parse_embed_title_signal(raw: &str, nonce: &str) -> EmbedTitleSign
         if let Some((given, target)) = rest.split_once(':') {
             if !nonce.is_empty() && given == nonce && target.len() <= 4096 {
                 return EmbedTitleSignal::NewTab(target.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}RSPA:") {
+        if let Some((given, payload)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && payload.len() <= 8192 {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+                    let u = v.get("url").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+                    let t = v
+                        .get("title")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .replace('\u{200b}', "")
+                        .trim()
+                        .to_string();
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        return EmbedTitleSignal::Spa { url: u, title: t };
+                    }
+                }
             }
         }
         return EmbedTitleSignal::Ignore;
@@ -1522,7 +1607,7 @@ pub(crate) fn unique_download_path(dir: &std::path::Path, safe_name: &str) -> st
     dir.join(format!("{stem}-{}", rand::random::<u32>()))
 }
 
-fn popup_embed_context_menu(app: &AppHandle, raw_json: &str) {
+fn popup_embed_context_menu(app: &AppHandle, tab_key: &str, raw_json: &str) {
     use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
 
     let Ok(hit) = serde_json::from_str::<EmbedContextHit>(raw_json) else {
@@ -1535,6 +1620,7 @@ fn popup_embed_context_menu(app: &AppHandle, raw_json: &str) {
     let sel_trimmed = hit.sel.trim().to_string();
     if let Ok(mut g) = EMBED_CTX_HIT.lock() {
         *g = Some(EmbedContextHit {
+            tab_key: tab_key.to_string(),
             link: valid_link.clone().unwrap_or_default(),
             sel: sel_trimmed.clone(),
             edit: hit.edit,
@@ -1618,12 +1704,18 @@ pub(crate) fn handle_browser_context_menu_event(app: &AppHandle, id: &str) -> bo
         return false;
     }
     let hit = EMBED_CTX_HIT.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    let tab_key = if hit.tab_key.is_empty() {
+        resolve_active_or_given_tab_key(None)
+    } else {
+        hit.tab_key.clone()
+    };
+    let label = embed_label_for_tab(&tab_key);
     match id {
         "br-ctx-open-tab" => {
             if let Ok(u) = tauri::Url::parse(&hit.link) {
                 if is_self_app_link(&u) {
                     crate::emit_log(app, "DEEP_LINK", "info", u.as_str());
-                } else if guard_browser_target(app, &u).is_ok() {
+                } else if guard_browser_target_for_tab(app, &tab_key, &u).is_ok() {
                     crate::emit_log(app, "BROWSER_NEW_TAB", "info", u.as_str());
                 }
             }
@@ -1642,7 +1734,7 @@ pub(crate) fn handle_browser_context_menu_event(app: &AppHandle, id: &str) -> bo
             let q = hit.sel.trim();
             if !q.is_empty() {
                 if let Ok(u) = tauri::Url::parse_with_params("https://duckduckgo.com/", &[("q", q)]) {
-                    if guard_browser_target(app, &u).is_ok() {
+                    if guard_browser_target_for_tab(app, &tab_key, &u).is_ok() {
                         crate::emit_log(app, "BROWSER_NEW_TAB", "info", u.as_str());
                     }
                 }
@@ -1650,25 +1742,28 @@ pub(crate) fn handle_browser_context_menu_event(app: &AppHandle, id: &str) -> bo
         }
         "br-ctx-back" => {
             let app2 = app.clone();
+            let tk = tab_key.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = browser_embed_history(app2, Some("back".into()), None).await;
+                let _ = browser_embed_history(app2, Some("back".into()), None, Some(tk)).await;
             });
         }
         "br-ctx-fwd" => {
             let app2 = app.clone();
+            let tk = tab_key.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = browser_embed_history(app2, Some("forward".into()), None).await;
+                let _ = browser_embed_history(app2, Some("forward".into()), None, Some(tk)).await;
             });
         }
         "br-ctx-reload" => {
-            if let Some(wv) = app.get_webview(EMBED_LABEL) {
+            if let Some(wv) = app.get_webview(&label) {
                 let _ = wv.eval("location.reload()");
             }
         }
         "br-ctx-copy-page" => {
-            let cur = app
-                .get_webview(EMBED_LABEL)
-                .and_then(|wv| wv.url().ok().map(|u| u.to_string()))
+            let cur = EMBED_TABS
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tab_key).map(|r| r.url.clone()))
                 .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
                 .unwrap_or_default();
             if !cur.is_empty() && cur != "about:blank" {
@@ -1762,10 +1857,7 @@ const EMBED_ENHANCE_SCRIPT: &str = r#"(function(){
       lastHref = location.href;
       var cur = document.title || '';
       if (cur.indexOf('\u2063') === 0) return;
-      document.title = cur + '\u200b';
-      requestAnimationFrame(function(){
-        if (document.title === cur + '\u200b') document.title = cur;
-      });
+      sendTitleSignal('RSPA', JSON.stringify({ url: location.href, title: cur }));
     }, 25);
   }
   ['pushState', 'replaceState'].forEach(function(fn){
@@ -1783,6 +1875,7 @@ const EMBED_ENHANCE_SCRIPT: &str = r#"(function(){
 })();"#;
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn browser_embed_open(
     app: AppHandle,
     url: String,
@@ -1794,21 +1887,23 @@ pub async fn browser_embed_open(
     h: f64,
     bg: Option<String>,
     zoom: Option<f64>,
-) -> Result<(), String> {
+    tab_id: Option<String>,
+) -> Result<bool, String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("invalid url: {e}"))?;
+    let tab_key = sanitize_embed_tab_key(tab_id.as_deref());
+    let label = embed_label_for_tab(&tab_key);
     let effective_mode =
         Some(mode.clone().unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app)));
     let effective_proxy =
         proxy.or_else(|| Some(crate::wallet::scanner::read_proxy_address(&app)));
-    crate::tor::set_embed_domain(parsed.host_str());
-    // Refuse (rather than embed a direct/leaky webview) when Tor isn't ready or the
-    // target is an onion outside Tor/Custom-SOCKS5 mode — see resolve_browser_proxy.
+    crate::tor::set_embed_tab_domain(&tab_key, parsed.host_str());
+    let embed_scope = format!("browser-embed:{tab_key}");
     let proxy_url = resolve_scoped_browser_proxy(
         &app,
         &parsed,
         &effective_mode,
         &effective_proxy,
-        "browser-embed",
+        &embed_scope,
     )?;
     let via = proxy_url
         .as_ref()
@@ -1819,31 +1914,61 @@ pub async fn browser_embed_open(
         "BROWSER",
         "info",
         &format!(
-            "embed {} · mode={} · via {}",
+            "embed[{}] {} · mode={} · via {}",
+            tab_key,
             parsed.host_str().unwrap_or("?"),
             effective_mode.as_deref().unwrap_or("?"),
             via
         ),
     );
-    // The proxy is fixed at creation → recreate on open (mode may have changed).
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
+    // Recreate this tab's webview if it already exists, or evict the oldest inactive tab
+    // when exceeding MAX_EMBED_TABS, and hide all other open tabs so only this tab shows.
+    if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
-    // The primary window is "main" in classic/beta modes but "ros" in OTA mode (distinct
-    // label for capability isolation — see lib.rs) — accept either.
+    let mut evicted_tab: Option<(String, String)> = None;
+    let other_labels: Vec<String> = if let Ok(mut map) = EMBED_TABS.lock() {
+        if !map.contains_key(&tab_key) && map.len() >= MAX_EMBED_TABS {
+            if let Some((old_key, old_rec)) = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != tab_key)
+                .min_by_key(|(_, r)| r.seq)
+                .map(|(k, r)| (k.clone(), r.clone()))
+            {
+                map.remove(&old_key);
+                evicted_tab = Some((old_key, old_rec.label));
+            }
+        }
+        map.iter()
+            .filter(|(k, _)| k.as_str() != tab_key)
+            .map(|(_, r)| r.label.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some((ev_key, ev_label)) = evicted_tab {
+        if let Some(wv) = app.get_webview(&ev_label) {
+            let _ = wv.close();
+        }
+        crate::tor::stop_webview_listener(&format!("browser-embed:{ev_key}"));
+        crate::emit_log(&app, "BROWSER_TAB_HIBERNATED", "info", &ev_key);
+    }
+    for other_lbl in other_labels {
+        if let Some(wv) = app.get_webview(&other_lbl) {
+            let _ = wv.hide();
+        }
+    }
+
     let win = app
         .get_window("main")
         .or_else(|| app.get_window("ros"))
         .ok_or_else(|| "no main window".to_string())?;
-    // Diagnostic: compare the bounds ROS sends against the window's logical content
-    // size, so a coverage gap (webview smaller than the frame) is measurable.
     if let (Ok(sz), Ok(sf)) = (win.inner_size(), win.scale_factor()) {
         let (lw, lh) = (sz.width as f64 / sf, sz.height as f64 / sf);
         crate::emit_log(&app, "BROWSER", "info", &format!(
-            "embed recv x={:.0} y={:.0} w={:.0} h={:.0} | win {:.0}x{:.0} @{:.2}x | right-gap={:.0} bottom-gap={:.0}",
-            x, y, w, h, lw, lh, sf, lw - (x + w), lh - (y + h)));
+            "embed[{}] recv x={:.0} y={:.0} w={:.0} h={:.0} | win {:.0}x{:.0} @{:.2}x | right-gap={:.0} bottom-gap={:.0}",
+            tab_key, x, y, w, h, lw, lh, sf, lw - (x + w), lh - (y + h)));
     }
-    // Page-load progress → the ROS address-bar loading bar (via the core-log channel).
     let app_ev = app.clone();
     let app_nav = app.clone();
     let app_new = app.clone();
@@ -1855,23 +1980,20 @@ pub async fn browser_embed_open(
         hex::encode(b)
     };
     let title_nonce = nonce.clone();
-    // OS text-scale (os.css zooms .ros; this separate webview can't inherit it) — ROS
-    // passes the matching factor, default 100%.
+    let tk_new = tab_key.clone();
+    let tk_title = tab_key.clone();
+    let tk_dl = tab_key.clone();
+    let tk_load = tab_key.clone();
     let z = zoom.unwrap_or(1.0);
     let mut b =
-        tauri::WebviewBuilder::new(EMBED_LABEL, tauri::WebviewUrl::External(parsed.clone()))
+        tauri::WebviewBuilder::new(&label, tauri::WebviewUrl::External(parsed.clone()))
             .initialization_script(EMBED_ENHANCE_SCRIPT.replace("__RIPLEY_NONCE__", &nonce))
             .on_navigation(move |url| match embed_navigation_route(url) {
                 EmbedNav::Load => true,
-                // Ripley's own links: cancel here and let ROS route them (an App Link to
-                // app.ros.rip opens the app/route; a wallet URI opens its flow). The
-                // webview stays on the current page.
                 EmbedNav::Forward(source) => {
                     crate::emit_log(&app_nav, source, "info", url.as_str());
                     false
                 }
-                // Ripley's own and local schemes never load in the Browser view: a ros://
-                // page there would run with local-context permissions (plans/x-app-xmradar.md R7).
                 EmbedNav::Refuse => {
                     crate::emit_log(
                         &app_nav,
@@ -1882,15 +2004,13 @@ pub async fn browser_embed_open(
                     false
                 }
             })
-            // Route target=_blank / window.open http(s) targets to a new Browser tab in ROS
-            // (after checking routing continuity) while keeping OS popups denied.
             .on_new_window(move |url, _features| {
                 match embed_new_window_route(&url) {
                     Some("DEEP_LINK") => {
                         crate::emit_log(&app_new, "DEEP_LINK", "info", url.as_str());
                     }
                     Some("BROWSER_NEW_TAB") => {
-                        if guard_browser_target(&app_new, &url).is_ok() {
+                        if guard_browser_target_for_tab(&app_new, &tk_new, &url).is_ok() {
                             crate::emit_log(&app_new, "BROWSER_NEW_TAB", "info", url.as_str());
                         }
                     }
@@ -1898,35 +2018,56 @@ pub async fn browser_embed_open(
                 }
                 tauri::webview::NewWindowResponse::Deny
             })
-            .on_document_title_changed(move |wv, raw_title| {
+            .on_document_title_changed(move |_wv, raw_title| {
                 match parse_embed_title_signal(&raw_title, &title_nonce) {
                     EmbedTitleSignal::ContextMenu(raw_json) => {
-                        popup_embed_context_menu(&app_title, &raw_json);
+                        popup_embed_context_menu(&app_title, &tk_title, &raw_json);
                     }
                     EmbedTitleSignal::NewTab(raw_url) => {
                         if let Ok(u) = tauri::Url::parse(raw_url.trim()) {
                             if is_self_app_link(&u) {
                                 crate::emit_log(&app_title, "DEEP_LINK", "info", u.as_str());
                             } else if matches!(u.scheme(), "http" | "https")
-                                && guard_browser_target(&app_title, &u).is_ok()
+                                && guard_browser_target_for_tab(&app_title, &tk_title, &u).is_ok()
                             {
                                 crate::emit_log(&app_title, "BROWSER_NEW_TAB", "info", u.as_str());
                             }
                         }
                     }
-                    EmbedTitleSignal::Title(clean_title) => {
-                        let cur_url = wv
-                            .url()
+                    EmbedTitleSignal::Spa { url: spa_url, title: clean_title } => {
+                        if let Ok(mut map) = EMBED_TABS.lock() {
+                            if let Some(rec) = map.get_mut(&tk_title) {
+                                rec.url = spa_url.clone();
+                            }
+                        }
+                        if EMBED_ACTIVE_KEY
+                            .lock()
                             .ok()
-                            .map(|u| u.to_string())
-                            .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
-                            .unwrap_or_default();
-                        if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
+                            .and_then(|g| g.clone())
+                            .as_deref()
+                            == Some(tk_title.as_str())
+                        {
                             if let Ok(mut g) = EMBED_URL.lock() {
-                                *g = Some(cur_url.clone());
+                                *g = Some(spa_url.clone());
                             }
                         }
                         let payload = serde_json::json!({
+                            "tabId": tk_title,
+                            "url": spa_url,
+                            "title": clean_title,
+                        });
+                        crate::emit_log(&app_title, "BROWSER_META", "info", &payload.to_string());
+                    }
+                    EmbedTitleSignal::Title(clean_title) => {
+                        // Never call `wv.url()` here (WKWebView nil-URL panic hazard); read our tracked tab URL.
+                        let cur_url = EMBED_TABS
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&tk_title).map(|r| r.url.clone()))
+                            .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
+                            .unwrap_or_default();
+                        let payload = serde_json::json!({
+                            "tabId": tk_title,
                             "url": cur_url,
                             "title": clean_title,
                         });
@@ -1938,7 +2079,7 @@ pub async fn browser_embed_open(
             .on_download(move |_wv, ev| match ev {
                 tauri::webview::DownloadEvent::Requested { url, destination } => {
                     if matches!(url.scheme(), "http" | "https")
-                        && guard_browser_target(&app_dl, &url).is_err()
+                        && guard_browser_target_for_tab(&app_dl, &tk_dl, &url).is_err()
                     {
                         let payload = serde_json::json!({
                             "phase": "fail",
@@ -1993,25 +2134,35 @@ pub async fn browser_embed_open(
                     tauri::webview::PageLoadEvent::Started => "start",
                     _ => "end",
                 };
-                // Re-pin zoom once the page has finished loading: values set at creation are
-                // applied before the first navigation and can be reset when a page actually
-                // loads. Only on "end" — touching zoom mid-load can blank the webview.
                 if phase == "start" {
-                    crate::tor::set_embed_domain(payload.url().host_str());
+                    crate::tor::set_embed_tab_domain(&tk_load, payload.url().host_str());
                 }
                 if phase == "end" {
                     embed_pin_zoom(&app_ev, &wv, z);
                 }
-                // "phase|url" — the url lets ROS sync its address bar to in-webview navigation.
-                if let Ok(mut g) = EMBED_URL.lock() {
-                    *g = Some(payload.url().to_string());
+                let u_str = payload.url().to_string();
+                if let Ok(mut map) = EMBED_TABS.lock() {
+                    if let Some(rec) = map.get_mut(&tk_load) {
+                        rec.url = u_str.clone();
+                    }
                 }
-                crate::emit_log(
-                    &app_ev,
-                    "BROWSER_LOAD",
-                    "info",
-                    &format!("{}|{}", phase, payload.url()),
-                );
+                if EMBED_ACTIVE_KEY
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .as_deref()
+                    == Some(tk_load.as_str())
+                {
+                    if let Ok(mut g) = EMBED_URL.lock() {
+                        *g = Some(u_str.clone());
+                    }
+                }
+                let msg = if tk_load == "default" {
+                    format!("{phase}|{u_str}")
+                } else {
+                    format!("@{tk_load}|{phase}|{u_str}")
+                };
+                crate::emit_log(&app_ev, "BROWSER_LOAD", "info", &msg);
             });
     #[cfg(target_os = "macos")]
     {
@@ -2045,62 +2196,97 @@ pub async fn browser_embed_open(
             tauri::LogicalSize::new(w, h),
         )
         .map_err(|e| e.to_string())?;
-    // Zoom is deliberately NOT applied here: poking pageZoom before the first
-    // navigation commits can break WKWebView's first paint (blank page). The
-    // on_page_load "end" hook pins it once the page is actually up.
     let _ = &wv;
-    // Record the mode this embed was created under so a later navigate can refuse if
-    // routing has since changed (its proxy is frozen at creation — see guard_browser_target).
     let created_mode = mode
         .clone()
         .unwrap_or_else(|| crate::wallet::scanner::read_routing_mode(&app));
+    let seq = EMBED_TAB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut map) = EMBED_TABS.lock() {
+        map.insert(
+            tab_key.clone(),
+            EmbedTabRecord {
+                label,
+                mode: created_mode.clone(),
+                url: parsed.to_string(),
+                seq,
+            },
+        );
+    }
+    if let Ok(mut g) = EMBED_ACTIVE_KEY.lock() {
+        *g = Some(tab_key);
+    }
     if let Ok(mut g) = EMBED_MODE.lock() {
         *g = Some(created_mode);
     }
     if let Ok(mut g) = EMBED_URL.lock() {
         *g = Some(parsed.to_string());
     }
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
-pub fn browser_embed_bounds(app: AppHandle, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
-        wv.set_position(tauri::LogicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        wv.set_size(tauri::LogicalSize::new(w, h))
-            .map_err(|e| e.to_string())?;
+pub fn browser_embed_bounds(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    tab_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(raw) = tab_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let key = sanitize_embed_tab_key(Some(raw));
+        let label = embed_label_for_tab(&key);
+        if let Some(wv) = app.get_webview(&label) {
+            wv.set_position(tauri::LogicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
+            wv.set_size(tauri::LogicalSize::new(w, h))
+                .map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let labels: Vec<String> = EMBED_TABS
+        .lock()
+        .ok()
+        .map(|m| m.values().map(|r| r.label.clone()).collect())
+        .unwrap_or_else(|| vec![EMBED_LABEL.to_string()]);
+    for lbl in labels {
+        if let Some(wv) = app.get_webview(&lbl) {
+            wv.set_position(tauri::LogicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
+            wv.set_size(tauri::LogicalSize::new(w, h))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn browser_embed_navigate(app: AppHandle, url: String) -> Result<(), String> {
+pub fn browser_embed_navigate(
+    app: AppHandle,
+    url: String,
+    tab_id: Option<String>,
+) -> Result<(), String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("invalid url: {e}"))?;
-    // The existing embed's proxy is fixed at creation; refuse to point it at a leaky
-    // target (Tor down, or an onion outside Tor/Custom-SOCKS5 mode) rather than navigate + leak.
-    guard_browser_target(&app, &parsed)?;
-    crate::tor::set_embed_domain(parsed.host_str());
-    match app.get_webview(EMBED_LABEL) {
+    let key = resolve_active_or_given_tab_key(tab_id.as_deref());
+    let label = embed_label_for_tab(&key);
+    guard_browser_target_for_tab(&app, &key, &parsed)?;
+    crate::tor::set_embed_tab_domain(&key, parsed.host_str());
+    match app.get_webview(&label) {
         Some(wv) => {
             crate::emit_log(
                 &app,
                 "BROWSER",
                 "info",
-                &format!("embed navigate {}", parsed.host_str().unwrap_or("?")),
+                &format!("embed[{}] navigate {}", key, parsed.host_str().unwrap_or("?")),
             );
-            // A navigation that only changes the QUERY of the current document (same
-            // scheme+host+path) is treated as a no-op by WKWebView — so an xmr402 callback
-            // like `.../?xmr402_txid=…&xmr402_proof=…` landing back on the challenge page
-            // wouldn't reload, and the page's param-reading logic never re-runs. In that
-            // case drive `location.replace` from inside the page (which always reloads on a
-            // query change). Same webview → same fixed proxy, so no routing/leak change; the
-            // target was already vetted by guard_browser_target above. URL is JSON-escaped
-            // so it can't break out of the JS string literal.
-            let same_doc_query_change = EMBED_URL
+            let prev_url = EMBED_TABS
                 .lock()
                 .ok()
-                .and_then(|g| g.as_deref().and_then(|s| s.parse::<tauri::Url>().ok()))
+                .and_then(|m| m.get(&key).map(|r| r.url.clone()))
+                .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()));
+            let same_doc_query_change = prev_url
+                .as_deref()
+                .and_then(|s| s.parse::<tauri::Url>().ok())
                 .is_some_and(|cur| {
                     cur.scheme() == parsed.scheme()
                         && cur.host_str() == parsed.host_str()
@@ -2117,6 +2303,11 @@ pub fn browser_embed_navigate(app: AppHandle, url: String) -> Result<(), String>
             } else {
                 wv.navigate(parsed.clone()).map_err(|e| e.to_string())?;
             }
+            if let Ok(mut map) = EMBED_TABS.lock() {
+                if let Some(rec) = map.get_mut(&key) {
+                    rec.url = parsed.to_string();
+                }
+            }
             if let Ok(mut g) = EMBED_URL.lock() {
                 *g = Some(parsed.to_string());
             }
@@ -2125,39 +2316,159 @@ pub fn browser_embed_navigate(app: AppHandle, url: String) -> Result<(), String>
             &app,
             "BROWSER",
             "warn",
-            "embed navigate: no ros-embed webview",
+            &format!("embed[{key}] navigate: no webview"),
         ),
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn browser_embed_zoom(app: AppHandle, zoom: f64) -> Result<(), String> {
-    // Live-track the OS text-scale on an already-open embed (no-op if none is open).
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
-        embed_pin_zoom(&app, &wv, zoom);
+pub fn browser_embed_zoom(
+    app: AppHandle,
+    zoom: f64,
+    tab_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(raw) = tab_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let label = embed_label_for_tab(&sanitize_embed_tab_key(Some(raw)));
+        if let Some(wv) = app.get_webview(&label) {
+            embed_pin_zoom(&app, &wv, zoom);
+        }
+        return Ok(());
     }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn browser_embed_visible(app: AppHandle, visible: bool) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
-        if visible {
-            wv.show().map_err(|e| e.to_string())?;
-        } else {
-            wv.hide().map_err(|e| e.to_string())?;
+    let labels: Vec<String> = EMBED_TABS
+        .lock()
+        .ok()
+        .map(|m| m.values().map(|r| r.label.clone()).collect())
+        .unwrap_or_else(|| vec![EMBED_LABEL.to_string()]);
+    for lbl in labels {
+        if let Some(wv) = app.get_webview(&lbl) {
+            embed_pin_zoom(&app, &wv, zoom);
         }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn browser_embed_close(app: AppHandle) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
-        let _ = wv.close();
+pub fn browser_embed_visible(
+    app: AppHandle,
+    visible: bool,
+    tab_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(raw) = tab_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let key = sanitize_embed_tab_key(Some(raw));
+        let label = embed_label_for_tab(&key);
+        if visible {
+            let mut other_labels = Vec::new();
+            let mut active_mode_url = None;
+            let seq = EMBED_TAB_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut map) = EMBED_TABS.lock() {
+                for (k, rec) in map.iter_mut() {
+                    if k == &key {
+                        rec.seq = seq;
+                        active_mode_url = Some((rec.mode.clone(), rec.url.clone()));
+                    } else {
+                        other_labels.push(rec.label.clone());
+                    }
+                }
+            }
+            for other_lbl in other_labels {
+                if let Some(wv) = app.get_webview(&other_lbl) {
+                    let _ = wv.hide();
+                }
+            }
+            if let Ok(mut g) = EMBED_ACTIVE_KEY.lock() {
+                *g = Some(key);
+            }
+            if let Some((m, u)) = active_mode_url {
+                if let Ok(mut g) = EMBED_MODE.lock() {
+                    *g = Some(m);
+                }
+                if let Ok(mut g) = EMBED_URL.lock() {
+                    *g = Some(u);
+                }
+            }
+            if let Some(wv) = app.get_webview(&label) {
+                wv.show().map_err(|e| e.to_string())?;
+            }
+        } else if let Some(wv) = app.get_webview(&label) {
+            wv.hide().map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
-    crate::tor::stop_webview_listener("browser-embed");
+
+    if !visible {
+        let mut labels: Vec<String> = EMBED_TABS
+            .lock()
+            .ok()
+            .map(|m| m.values().map(|r| r.label.clone()).collect())
+            .unwrap_or_default();
+        if !labels.iter().any(|l| l == EMBED_LABEL) {
+            labels.push(EMBED_LABEL.to_string());
+        }
+        for lbl in labels {
+            if let Some(wv) = app.get_webview(&lbl) {
+                let _ = wv.hide();
+            }
+        }
+    } else {
+        let active_key = resolve_active_or_given_tab_key(None);
+        let label = embed_label_for_tab(&active_key);
+        if let Some(wv) = app.get_webview(&label) {
+            wv.show().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn browser_embed_close(app: AppHandle, tab_id: Option<String>) -> Result<(), String> {
+    if let Some(raw) = tab_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let key = sanitize_embed_tab_key(Some(raw));
+        let label = embed_label_for_tab(&key);
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.close();
+        }
+        let empty = if let Ok(mut map) = EMBED_TABS.lock() {
+            map.remove(&key);
+            map.is_empty()
+        } else {
+            false
+        };
+        crate::tor::stop_webview_listener(&format!("browser-embed:{key}"));
+        if empty {
+            crate::tor::stop_all_embed_webview_listeners();
+            if let Ok(mut g) = EMBED_ACTIVE_KEY.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = EMBED_MODE.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = EMBED_URL.lock() {
+                *g = None;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut labels: Vec<String> = if let Ok(mut map) = EMBED_TABS.lock() {
+        let out = map.values().map(|r| r.label.clone()).collect();
+        map.clear();
+        out
+    } else {
+        Vec::new()
+    };
+    if !labels.iter().any(|l| l == EMBED_LABEL) {
+        labels.push(EMBED_LABEL.to_string());
+    }
+    for lbl in labels {
+        if let Some(wv) = app.get_webview(&lbl) {
+            let _ = wv.close();
+        }
+    }
+    crate::tor::stop_all_embed_webview_listeners();
+    if let Ok(mut g) = EMBED_ACTIVE_KEY.lock() {
+        *g = None;
+    }
     if let Ok(mut g) = EMBED_MODE.lock() {
         *g = None;
     }
@@ -2168,14 +2479,12 @@ pub fn browser_embed_close(app: AppHandle) -> Result<(), String> {
 }
 
 /// Navigate the embedded Browser's in-page session history (`"back"`, `"forward"`, or `"reload"`).
-/// Accepts either `direction` or `action` argument naming, enforces routing-mode continuity,
-/// and returns `Ok(true)` when history navigation was dispatched (`Ok(false)` when at stack end
-/// or no embed is open).
 #[tauri::command]
 pub async fn browser_embed_history(
     app: AppHandle,
     direction: Option<String>,
     action: Option<String>,
+    tab_id: Option<String>,
 ) -> Result<bool, String> {
     let dir = direction
         .or(action)
@@ -2183,11 +2492,18 @@ pub async fn browser_embed_history(
     if !matches!(dir.as_str(), "back" | "forward" | "reload") {
         return Err("unknown history direction".into());
     }
+    let key = resolve_active_or_given_tab_key(tab_id.as_deref());
+    let label = embed_label_for_tab(&key);
     let mode = crate::wallet::scanner::read_routing_mode(&app);
     if mode == "tor" && crate::tor::socks_port() == 0 {
         return Err("Tor is still connecting — try again in a moment.".into());
     }
-    if let Some(created) = EMBED_MODE.lock().ok().and_then(|g| g.clone()) {
+    let created_opt = EMBED_TABS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).map(|r| r.mode.clone()))
+        .or_else(|| EMBED_MODE.lock().ok().and_then(|g| g.clone()));
+    if let Some(created) = created_opt {
         if created != mode {
             return Err(
                 "Routing mode changed since this page was opened — reopen the browser to apply it."
@@ -2195,7 +2511,7 @@ pub async fn browser_embed_history(
             );
         }
     }
-    let Some(wv) = app.get_webview(EMBED_LABEL) else {
+    let Some(wv) = app.get_webview(&label) else {
         return Ok(false);
     };
     if dir == "reload" {
@@ -2246,21 +2562,15 @@ pub async fn browser_embed_history(
     }
 }
 
-/// Hand an XMR402 payment proof back to the page currently loaded in the embed by
-/// dispatching a `window` CustomEvent INSIDE the webview — WITHOUT navigating. The WS
-/// relay channel depends on the merchant page keeping its live WebSocket open; the
-/// URL-param callback (a navigation) would reload the page and destroy that socket, and
-/// the reloaded page would then verify a WS-nonce proof against the HTTP endpoint's
-/// different nonce and fail. Delivering in-page lets the page route the proof itself
-/// (send PAYMENT_PROOF over the open socket, or re-fetch the HTTP resource). txid/proof
-/// are JSON-encoded so they can't break out of the JS object literal.
 #[tauri::command]
 pub fn browser_embed_deliver_xmr402(
     app: AppHandle,
     txid: String,
     proof: String,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
-    match app.get_webview(EMBED_LABEL) {
+    let label = embed_label_for_tab(&resolve_active_or_given_tab_key(tab_id.as_deref()));
+    match app.get_webview(&label) {
         Some(wv) => {
             let detail = serde_json::json!({ "txid": txid, "proof": proof });
             let js = format!(
@@ -2280,23 +2590,26 @@ pub fn browser_embed_deliver_xmr402(
     }
 }
 
-/// Stop an in-flight navigation inside `ros-embed` (`window.stop()`).
+/// Stop an in-flight navigation inside the active or specified tab webview (`window.stop()`).
 #[tauri::command]
-pub fn browser_embed_stop(app: AppHandle) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
+pub fn browser_embed_stop(app: AppHandle, tab_id: Option<String>) -> Result<(), String> {
+    let label = embed_label_for_tab(&resolve_active_or_given_tab_key(tab_id.as_deref()));
+    if let Some(wv) = app.get_webview(&label) {
         wv.eval("window.stop()").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-/// Highlight and jump to matches inside `ros-embed` (`window.find`), or clear selection when empty.
+/// Highlight and jump to matches inside the active or specified tab webview (`window.find`).
 #[tauri::command]
 pub fn browser_embed_find(
     app: AppHandle,
     query: String,
     backwards: Option<bool>,
+    tab_id: Option<String>,
 ) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
+    let label = embed_label_for_tab(&resolve_active_or_given_tab_key(tab_id.as_deref()));
+    if let Some(wv) = app.get_webview(&label) {
         let js = if query.is_empty() {
             "try{var s=window.getSelection&&window.getSelection();if(s)s.removeAllRanges();}catch(_){}".to_string()
         } else {
@@ -2314,11 +2627,26 @@ pub fn browser_embed_find(
 /// Wipe cookies, cache, IndexedDB, and site storage for the Browser's isolated webview data store.
 #[tauri::command]
 pub async fn browser_embed_clear_data(app: AppHandle) -> Result<(), String> {
-    if let Some(wv) = app.get_webview(EMBED_LABEL) {
-        let _ = wv.clear_all_browsing_data();
-        let _ = wv.close();
+    let mut labels: Vec<String> = if let Ok(mut map) = EMBED_TABS.lock() {
+        let out = map.values().map(|r| r.label.clone()).collect();
+        map.clear();
+        out
+    } else {
+        Vec::new()
+    };
+    if !labels.iter().any(|l| l == EMBED_LABEL) {
+        labels.push(EMBED_LABEL.to_string());
+    }
+    for lbl in labels {
+        if let Some(wv) = app.get_webview(&lbl) {
+            let _ = wv.clear_all_browsing_data();
+            let _ = wv.close();
+        }
     }
     crate::tor::stop_webview_listener("browser-embed");
+    if let Ok(mut g) = EMBED_ACTIVE_KEY.lock() {
+        *g = None;
+    }
     if let Ok(mut g) = EMBED_MODE.lock() {
         *g = None;
     }
@@ -2380,12 +2708,12 @@ fn version_gt(a: &str, b: &str) -> bool {
     #[cfg(test)]
 mod tests {
     use super::{
-        decode_fetch_body, embed_navigation_route, embed_new_window_route, is_onion,
-        normalize_socks5h_proxy, parse_embed_title_signal, resolve_browser_proxy,
+        decode_fetch_body, embed_label_for_tab, embed_navigation_route, embed_new_window_route,
+        is_onion, normalize_socks5h_proxy, parse_embed_title_signal, resolve_browser_proxy,
         resolve_fetch_route, rewrite_kyc_api_to_onion, sanitize_download_filename,
-        target_matches_configured_origin, unique_download_path, validate_agent_web_url,
-        validate_non_onion_host, version_gt, EmbedNav, EmbedTitleSignal, RosFetchReq,
-        KYC_API_ONION,
+        sanitize_embed_tab_key, target_matches_configured_origin, unique_download_path,
+        validate_agent_web_url, validate_non_onion_host, version_gt, EmbedNav, EmbedTitleSignal,
+        RosFetchReq, KYC_API_ONION,
     };
 
     #[test]
@@ -2556,6 +2884,23 @@ mod tests {
             parse_embed_title_signal("Monero Docs\u{200b}", nonce),
             EmbedTitleSignal::Title("Monero Docs".into())
         );
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!(
+                    "\u{2063}RSPA:{nonce}:{{\"url\":\"https://getmonero.org/resources/\",\"title\":\"Resources\"}}"
+                ),
+                nonce
+            ),
+            EmbedTitleSignal::Spa {
+                url: "https://getmonero.org/resources/".into(),
+                title: "Resources".into()
+            }
+        );
+        assert_eq!(sanitize_embed_tab_key(None), "default");
+        assert_eq!(sanitize_embed_tab_key(Some("btab-12_a")), "btab-12_a");
+        assert_eq!(sanitize_embed_tab_key(Some("../evil/..")), "evil");
+        assert_eq!(embed_label_for_tab("default"), "ros-embed");
+        assert_eq!(embed_label_for_tab("btab-1"), "ros-embed-btab-1");
     }
 
     #[test]

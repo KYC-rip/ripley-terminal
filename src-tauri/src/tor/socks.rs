@@ -51,6 +51,8 @@ static AUTH_LISTENER: LazyLock<Mutex<Option<ListenerHandle>>> =
 static WEBVIEW_LISTENERS: LazyLock<Mutex<HashMap<String, ListenerHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static EMBED_DOMAIN: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static EMBED_TAB_DOMAINS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static WIN_BROWSER_DOMAIN: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Constant-time byte comparison for the per-launch 128-bit SOCKS5 auth token.
@@ -93,6 +95,25 @@ pub fn set_embed_domain(host: Option<&str>) {
     }
 }
 
+/// Record the active top-level domain for a specific embedded Browser tab (`browser-embed:<tab_key>`).
+pub fn set_embed_tab_domain(tab_key: &str, host: Option<&str>) {
+    set_embed_domain(host);
+    let clean_key = sanitize_scope(tab_key);
+    let clean_host = host
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty());
+    if let Ok(mut map) = EMBED_TAB_DOMAINS.lock() {
+        match clean_host {
+            Some(h) => {
+                map.insert(clean_key, h);
+            }
+            None => {
+                map.remove(&clean_key);
+            }
+        }
+    }
+}
+
 /// Record the active top-level domain for the standalone native Browser window.
 pub fn set_browser_win_domain(host: Option<&str>) {
     if let Ok(mut g) = WIN_BROWSER_DOMAIN.lock() {
@@ -103,6 +124,15 @@ pub fn set_browser_win_domain(host: Option<&str>) {
 }
 
 fn effective_webview_isolation_key(listener_scope: &str) -> String {
+    if let Some(tab_key) = listener_scope.strip_prefix("browser-embed:") {
+        let clean_tab = sanitize_scope(tab_key);
+        let dom = EMBED_TAB_DOMAINS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&clean_tab).cloned())
+            .unwrap_or_else(|| "default".to_string());
+        return format!("browser:{clean_tab}:{}", sanitize_scope(&dom));
+    }
     match listener_scope {
         "browser-embed" => {
             let dom = EMBED_DOMAIN
@@ -306,6 +336,10 @@ pub fn stop_webview_listener(scope: &str) {
     let key = sanitize_scope(scope);
     if key == "browser-embed" {
         set_embed_domain(None);
+    } else if let Some(tab_key) = key.strip_prefix("browser-embed:") {
+        if let Ok(mut map) = EMBED_TAB_DOMAINS.lock() {
+            map.remove(tab_key);
+        }
     } else if key == "browser-win" {
         set_browser_win_domain(None);
     }
@@ -322,11 +356,35 @@ pub fn stop_webview_listener(scope: &str) {
     }
 }
 
+/// Tear down all per-tab embedded Browser WebView SOCKS5 listeners (`browser-embed` + `browser-embed:*`).
+pub fn stop_all_embed_webview_listeners() {
+    set_embed_domain(None);
+    if let Ok(mut map) = EMBED_TAB_DOMAINS.lock() {
+        map.clear();
+    }
+    if let Ok(mut guard) = WEBVIEW_LISTENERS.lock() {
+        let keys: Vec<String> = guard
+            .keys()
+            .filter(|k| k.as_str() == "browser-embed" || k.starts_with("browser-embed:"))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(mut handle) = guard.remove(&k) {
+                if let Some(tx) = handle.shutdown_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+}
+
 /// Stop all loopback Tor SOCKS5 listeners (called when Tor disconnects or `routingMode != "tor"`).
+/// Does NOT clear `TOR_READY`: `TOR_READY` tracks Arti bootstrap connectivity (owned by
+/// `TorState::connect`/`disconnect`), whereas listeners may be paused while `routingMode != "tor"`
+/// and re-bound via `TorState::ensure_socks_listeners_if_connected` when switching back to `"tor"`.
 /// When `keep_main` is true, keeps `"main"` bound so Desktop's primary window retains its startup
 /// fail-closed proxy endpoint across a Tor restart.
 pub fn stop_all_listeners(keep_main: bool) {
-    set_tor_ready(false);
     AUTH_SOCKS_PORT.store(0, Ordering::SeqCst);
     if let Ok(mut g) = AUTH_LISTENER.lock() {
         if let Some(mut h) = g.take() {
@@ -350,6 +408,9 @@ pub fn stop_all_listeners(keep_main: bool) {
         }
     }
     set_embed_domain(None);
+    if let Ok(mut map) = EMBED_TAB_DOMAINS.lock() {
+        map.clear();
+    }
     set_browser_win_domain(None);
 }
 
@@ -763,5 +824,35 @@ mod tests {
             "kycripxmrmlmkfaqf4hwchilhtrp36nu6vyjoh3e7rmsgmyylxfm25ad.onion",
             80
         ));
+    }
+
+    #[test]
+    fn stop_all_listeners_preserves_tor_ready_and_isolates_per_tab_domains() {
+        set_tor_ready(true);
+        set_embed_tab_domain("tab-1", Some("duckduckgo.com"));
+        set_embed_tab_domain("tab-2", Some("xmr.club"));
+        assert_eq!(
+            effective_webview_isolation_key("browser-embed:tab-1"),
+            "browser:tab-1:duckduckgo.com"
+        );
+        assert_eq!(
+            effective_webview_isolation_key("browser-embed:tab-2"),
+            "browser:tab-2:xmr.club"
+        );
+
+        stop_webview_listener("browser-embed:tab-1");
+        assert_eq!(
+            effective_webview_isolation_key("browser-embed:tab-1"),
+            "browser:tab-1:default"
+        );
+        assert_eq!(
+            effective_webview_isolation_key("browser-embed:tab-2"),
+            "browser:tab-2:xmr.club"
+        );
+
+        // Stopping SOCKS listeners when leaving Tor mode must NOT mark Arti disconnected.
+        stop_all_listeners(false);
+        assert!(is_tor_ready());
+        set_tor_ready(false);
     }
 }
