@@ -1395,6 +1395,393 @@ pub(crate) fn embed_navigation_route(url: &tauri::Url) -> EmbedNav {
     }
 }
 
+/// Route `target="_blank"` / `window.open` requests inside `ros-embed`.
+/// Never spawns an unproxied native popup window: App Links forward to `DEEP_LINK`,
+/// valid `http(s)` URLs open a new Browser tab (`BROWSER_NEW_TAB`), and everything else
+/// (including scripted payment URIs without a direct user click) is refused.
+pub(crate) fn embed_new_window_route(url: &tauri::Url) -> Option<&'static str> {
+    if is_self_app_link(url) {
+        return Some("DEEP_LINK");
+    }
+    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
+        return Some("BROWSER_NEW_TAB");
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct EmbedContextHit {
+    #[serde(default)]
+    link: String,
+    #[serde(default)]
+    sel: String,
+    #[serde(default)]
+    edit: bool,
+}
+
+static EMBED_CTX_HIT: std::sync::Mutex<Option<EmbedContextHit>> = std::sync::Mutex::new(None);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EmbedTitleSignal {
+    ContextMenu(String),
+    NewTab(String),
+    Title(String),
+    Ignore,
+}
+
+pub(crate) fn parse_embed_title_signal(raw: &str, nonce: &str) -> EmbedTitleSignal {
+    if let Some(rest) = raw.strip_prefix("\u{2063}RCTX:") {
+        if let Some((given, payload)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && payload.len() <= 8192 {
+                return EmbedTitleSignal::ContextMenu(payload.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}RNEWTAB:") {
+        if let Some((given, target)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && target.len() <= 4096 {
+                return EmbedTitleSignal::NewTab(target.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if raw.starts_with('\u{2063}') {
+        return EmbedTitleSignal::Ignore;
+    }
+    EmbedTitleSignal::Title(raw.replace('\u{200b}', "").trim().to_string())
+}
+
+/// Sanitize a download filename from untrusted URL / Content-Disposition path into a single
+/// safe leaf filename (no path separators, traversal, leading dots, or Windows reserved names).
+pub(crate) fn sanitize_download_filename(candidate: &std::path::Path, url: &tauri::Url) -> String {
+    let raw_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            url.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "download".to_string());
+
+    let mut cleaned: String = raw_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        cleaned = "download".to_string();
+    }
+    let stem_upper = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        cleaned = format!("_{cleaned}");
+    }
+    if cleaned.chars().count() > 180 {
+        cleaned = cleaned.chars().take(180).collect();
+    }
+    cleaned
+}
+
+pub(crate) fn unique_download_path(dir: &std::path::Path, safe_name: &str) -> std::path::PathBuf {
+    let direct = dir.join(safe_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let p = std::path::Path::new(safe_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = p.extension().and_then(|e| e.to_str());
+    for i in 1..10_000u32 {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+            _ => format!("{stem} ({i})"),
+        };
+        let cand = dir.join(candidate_name);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{stem}-{}", rand::random::<u32>()))
+}
+
+fn popup_embed_context_menu(app: &AppHandle, raw_json: &str) {
+    use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
+
+    let Ok(hit) = serde_json::from_str::<EmbedContextHit>(raw_json) else {
+        return;
+    };
+    let valid_link = tauri::Url::parse(hit.link.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .map(|u| u.to_string());
+    let sel_trimmed = hit.sel.trim().to_string();
+    if let Ok(mut g) = EMBED_CTX_HIT.lock() {
+        *g = Some(EmbedContextHit {
+            link: valid_link.clone().unwrap_or_default(),
+            sel: sel_trimmed.clone(),
+            edit: hit.edit,
+        });
+    }
+
+    let Some(win) = app.get_window("main").or_else(|| app.get_window("ros")) else {
+        return;
+    };
+
+    let mut mb = MenuBuilder::new(app);
+    if valid_link.is_some() {
+        if let Ok(i) = MenuItem::with_id(app, "br-ctx-open-tab", "Open Link in New Tab", true, None::<&str>) {
+            mb = mb.item(&i);
+        }
+        if let Ok(i) = MenuItem::with_id(app, "br-ctx-copy-link", "Copy Link Address", true, None::<&str>) {
+            mb = mb.item(&i);
+        }
+        if let Ok(i) = MenuItem::with_id(app, "br-ctx-open-ext", "Open Link in External Browser", true, None::<&str>) {
+            mb = mb.item(&i);
+        }
+        if let Ok(sep) = PredefinedMenuItem::separator(app) {
+            mb = mb.item(&sep);
+        }
+    }
+    if hit.edit {
+        if let Ok(i) = PredefinedMenuItem::cut(app, None) {
+            mb = mb.item(&i);
+        }
+        if let Ok(i) = PredefinedMenuItem::copy(app, None) {
+            mb = mb.item(&i);
+        }
+        if let Ok(i) = PredefinedMenuItem::paste(app, None) {
+            mb = mb.item(&i);
+        }
+        if let Ok(i) = PredefinedMenuItem::select_all(app, None) {
+            mb = mb.item(&i);
+        }
+        if let Ok(sep) = PredefinedMenuItem::separator(app) {
+            mb = mb.item(&sep);
+        }
+    } else if !sel_trimmed.is_empty() {
+        if let Ok(i) = PredefinedMenuItem::copy(app, None) {
+            mb = mb.item(&i);
+        }
+        let preview: String = sel_trimmed.chars().take(26).collect();
+        let ellipsis = if sel_trimmed.chars().count() > 26 { "…" } else { "" };
+        let label = format!("Search DuckDuckGo for \"{preview}{ellipsis}\"");
+        if let Ok(i) = MenuItem::with_id(app, "br-ctx-search-sel", label, true, None::<&str>) {
+            mb = mb.item(&i);
+        }
+        if let Ok(sep) = PredefinedMenuItem::separator(app) {
+            mb = mb.item(&sep);
+        }
+    }
+    if let Ok(i) = MenuItem::with_id(app, "br-ctx-back", "Back", true, None::<&str>) {
+        mb = mb.item(&i);
+    }
+    if let Ok(i) = MenuItem::with_id(app, "br-ctx-fwd", "Forward", true, None::<&str>) {
+        mb = mb.item(&i);
+    }
+    if let Ok(i) = MenuItem::with_id(app, "br-ctx-reload", "Reload", true, None::<&str>) {
+        mb = mb.item(&i);
+    }
+    if let Ok(sep) = PredefinedMenuItem::separator(app) {
+        mb = mb.item(&sep);
+    }
+    if let Ok(i) = MenuItem::with_id(app, "br-ctx-copy-page", "Copy Page URL", true, None::<&str>) {
+        mb = mb.item(&i);
+    }
+
+    if let Ok(menu) = mb.build() {
+        let _ = win.popup_menu(&menu);
+    }
+}
+
+pub(crate) fn handle_browser_context_menu_event(app: &AppHandle, id: &str) -> bool {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+
+    if !id.starts_with("br-ctx-") {
+        return false;
+    }
+    let hit = EMBED_CTX_HIT.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    match id {
+        "br-ctx-open-tab" => {
+            if let Ok(u) = tauri::Url::parse(&hit.link) {
+                if is_self_app_link(&u) {
+                    crate::emit_log(app, "DEEP_LINK", "info", u.as_str());
+                } else if guard_browser_target(app, &u).is_ok() {
+                    crate::emit_log(app, "BROWSER_NEW_TAB", "info", u.as_str());
+                }
+            }
+        }
+        "br-ctx-copy-link" => {
+            if !hit.link.is_empty() {
+                let _ = app.clipboard().write_text(hit.link);
+            }
+        }
+        "br-ctx-open-ext" => {
+            if let Ok(parsed) = validate_external_url(&hit.link) {
+                let _ = open::that(parsed.as_str());
+            }
+        }
+        "br-ctx-search-sel" => {
+            let q = hit.sel.trim();
+            if !q.is_empty() {
+                if let Ok(u) = tauri::Url::parse_with_params("https://duckduckgo.com/", &[("q", q)]) {
+                    if guard_browser_target(app, &u).is_ok() {
+                        crate::emit_log(app, "BROWSER_NEW_TAB", "info", u.as_str());
+                    }
+                }
+            }
+        }
+        "br-ctx-back" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = browser_embed_history(app2, Some("back".into()), None).await;
+            });
+        }
+        "br-ctx-fwd" => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = browser_embed_history(app2, Some("forward".into()), None).await;
+            });
+        }
+        "br-ctx-reload" => {
+            if let Some(wv) = app.get_webview(EMBED_LABEL) {
+                let _ = wv.eval("location.reload()");
+            }
+        }
+        "br-ctx-copy-page" => {
+            let cur = app
+                .get_webview(EMBED_LABEL)
+                .and_then(|wv| wv.url().ok().map(|u| u.to_string()))
+                .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
+                .unwrap_or_default();
+            if !cur.is_empty() && cur != "about:blank" {
+                let _ = app.clipboard().write_text(cur);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Main-frame enhancement script for `ros-embed` (zero Tauri IPC exposed to remote pages):
+/// 1. Suppresses the raw WebView Inspect menu and signals a native OS context menu via per-view nonce.
+/// 2. Routes trusted Cmd/Ctrl-click and middle-click on `<a href>` into a new Browser tab.
+/// 3. Tracks SPA `history.pushState` / `replaceState` / `popstate` / `hashchange` so the URL bar and
+///    tab title stay live without aborting active WebSockets or violating site CSP.
+const EMBED_ENHANCE_SCRIPT: &str = r#"(function(){
+  var NONCE = '__RIPLEY_NONCE__';
+  if (window.top !== window) {
+    document.addEventListener('contextmenu', function(e){ e.preventDefault(); }, true);
+    return;
+  }
+  if (window.__ripleyEmbedInit) return;
+  window.__ripleyEmbedInit = true;
+
+  function findLink(e) {
+    var path = e.composedPath ? e.composedPath() : [e.target];
+    for (var i = 0; i < path.length; i++) {
+      var n = path[i];
+      if (n && n.tagName === 'A' && n.hasAttribute('href')) {
+        try {
+          var u = new URL(n.href, location.href);
+          if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+        } catch (_) {}
+        return '';
+      }
+    }
+    return '';
+  }
+
+  function isEditable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    var tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;
+    if (tag === 'INPUT') {
+      var t = (el.type || 'text').toLowerCase();
+      return !el.readOnly && !el.disabled && !/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/.test(t);
+    }
+    return false;
+  }
+
+  function sendTitleSignal(prefix, body) {
+    var prev = document.title || '';
+    document.title = '\u2063' + prefix + ':' + NONCE + ':' + body;
+    setTimeout(function(){
+      if ((document.title || '').indexOf('\u2063') === 0) document.title = prev;
+    }, 16);
+  }
+
+  document.addEventListener('contextmenu', function(e){
+    e.preventDefault();
+    if (!e.isTrusted) return;
+    var link = findLink(e);
+    var sel = '';
+    try { sel = String(window.getSelection ? window.getSelection() : '').trim().slice(0, 600); } catch (_) {}
+    var edit = isEditable(e.target);
+    sendTitleSignal('RCTX', JSON.stringify({ link: link, sel: sel, edit: edit }));
+  }, true);
+
+  function onModifiedLinkClick(e, isAux) {
+    if (!e.isTrusted || e.defaultPrevented) return;
+    if (isAux ? e.button !== 1 : (e.button !== 0 || !(e.metaKey || e.ctrlKey))) return;
+    var link = findLink(e);
+    if (!link) return;
+    e.preventDefault();
+    e.stopPropagation();
+    sendTitleSignal('RNEWTAB', link);
+  }
+  document.addEventListener('click', function(e){ onModifiedLinkClick(e, false); }, true);
+  document.addEventListener('auxclick', function(e){ onModifiedLinkClick(e, true); }, true);
+
+  var lastHref = location.href;
+  var syncScheduled = false;
+  function notifySpaRoute() {
+    if (syncScheduled) return;
+    syncScheduled = true;
+    setTimeout(function(){
+      syncScheduled = false;
+      if (location.href === lastHref) return;
+      lastHref = location.href;
+      var cur = document.title || '';
+      if (cur.indexOf('\u2063') === 0) return;
+      document.title = cur + '\u200b';
+      requestAnimationFrame(function(){
+        if (document.title === cur + '\u200b') document.title = cur;
+      });
+    }, 25);
+  }
+  ['pushState', 'replaceState'].forEach(function(fn){
+    var orig = history[fn];
+    if (typeof orig === 'function') {
+      history[fn] = function(){
+        var r = orig.apply(this, arguments);
+        notifySpaRoute();
+        return r;
+      };
+    }
+  });
+  window.addEventListener('popstate', notifySpaRoute);
+  window.addEventListener('hashchange', notifySpaRoute);
+})();"#;
+
 #[tauri::command]
 pub async fn browser_embed_open(
     app: AppHandle,
@@ -1460,18 +1847,20 @@ pub async fn browser_embed_open(
     let app_ev = app.clone();
     let app_nav = app.clone();
     let app_new = app.clone();
+    let app_title = app.clone();
+    let app_dl = app.clone();
+    let nonce = {
+        use rand::Rng;
+        let b: [u8; 16] = rand::thread_rng().gen();
+        hex::encode(b)
+    };
+    let title_nonce = nonce.clone();
     // OS text-scale (os.css zooms .ros; this separate webview can't inherit it) — ROS
     // passes the matching factor, default 100%.
     let z = zoom.unwrap_or(1.0);
     let mut b =
         tauri::WebviewBuilder::new(EMBED_LABEL, tauri::WebviewUrl::External(parsed.clone()))
-            // Suppress the webview's native right-click menu (Inspect / Reload / Back) on
-            // every browsed page, matching the rest of the app. Runs in the page at
-            // document-start on each navigation; capture-phase preventDefault wins even if
-            // a page adds its own contextmenu handler.
-            .initialization_script(
-                "document.addEventListener('contextmenu',function(e){e.preventDefault();},true);",
-            )
+            .initialization_script(EMBED_ENHANCE_SCRIPT.replace("__RIPLEY_NONCE__", &nonce))
             .on_navigation(move |url| match embed_navigation_route(url) {
                 EmbedNav::Load => true,
                 // Ripley's own links: cancel here and let ROS route them (an App Link to
@@ -1493,16 +1882,111 @@ pub async fn browser_embed_open(
                     false
                 }
             })
-            // A target=_blank / window.open to an App Link is still an OS navigation.
-            // Only App Links are forwarded here: a script (or a hostile frame) can open a
-            // payment URI without a gesture, so wallet URIs stay refused in new windows,
-            // exactly as they are in the X view. Popups remain denied — never a second
-            // native window.
+            // Route target=_blank / window.open http(s) targets to a new Browser tab in ROS
+            // (after checking routing continuity) while keeping OS popups denied.
             .on_new_window(move |url, _features| {
-                if is_self_app_link(&url) {
-                    crate::emit_log(&app_new, "DEEP_LINK", "info", url.as_str());
+                match embed_new_window_route(&url) {
+                    Some("DEEP_LINK") => {
+                        crate::emit_log(&app_new, "DEEP_LINK", "info", url.as_str());
+                    }
+                    Some("BROWSER_NEW_TAB") => {
+                        if guard_browser_target(&app_new, &url).is_ok() {
+                            crate::emit_log(&app_new, "BROWSER_NEW_TAB", "info", url.as_str());
+                        }
+                    }
+                    _ => {}
                 }
                 tauri::webview::NewWindowResponse::Deny
+            })
+            .on_document_title_changed(move |wv, raw_title| {
+                match parse_embed_title_signal(&raw_title, &title_nonce) {
+                    EmbedTitleSignal::ContextMenu(raw_json) => {
+                        popup_embed_context_menu(&app_title, &raw_json);
+                    }
+                    EmbedTitleSignal::NewTab(raw_url) => {
+                        if let Ok(u) = tauri::Url::parse(raw_url.trim()) {
+                            if is_self_app_link(&u) {
+                                crate::emit_log(&app_title, "DEEP_LINK", "info", u.as_str());
+                            } else if matches!(u.scheme(), "http" | "https")
+                                && guard_browser_target(&app_title, &u).is_ok()
+                            {
+                                crate::emit_log(&app_title, "BROWSER_NEW_TAB", "info", u.as_str());
+                            }
+                        }
+                    }
+                    EmbedTitleSignal::Title(clean_title) => {
+                        let cur_url = wv
+                            .url()
+                            .ok()
+                            .map(|u| u.to_string())
+                            .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
+                            .unwrap_or_default();
+                        if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
+                            if let Ok(mut g) = EMBED_URL.lock() {
+                                *g = Some(cur_url.clone());
+                            }
+                        }
+                        let payload = serde_json::json!({
+                            "url": cur_url,
+                            "title": clean_title,
+                        });
+                        crate::emit_log(&app_title, "BROWSER_META", "info", &payload.to_string());
+                    }
+                    EmbedTitleSignal::Ignore => {}
+                }
+            })
+            .on_download(move |_wv, ev| match ev {
+                tauri::webview::DownloadEvent::Requested { url, destination } => {
+                    if matches!(url.scheme(), "http" | "https")
+                        && guard_browser_target(&app_dl, &url).is_err()
+                    {
+                        let payload = serde_json::json!({
+                            "phase": "fail",
+                            "error": "Download blocked due to routing mode change",
+                        });
+                        crate::emit_log(&app_dl, "BROWSER_DOWNLOAD", "warn", &payload.to_string());
+                        return false;
+                    }
+                    let dir = match crate::paths::download_dir(&app_dl) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let payload = serde_json::json!({ "phase": "fail", "error": err });
+                            crate::emit_log(
+                                &app_dl,
+                                "BROWSER_DOWNLOAD",
+                                "warn",
+                                &payload.to_string(),
+                            );
+                            return false;
+                        }
+                    };
+                    let safe_name = sanitize_download_filename(destination.as_path(), &url);
+                    let target = unique_download_path(&dir, &safe_name);
+                    let final_name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&safe_name)
+                        .to_string();
+                    *destination = target;
+                    let payload = serde_json::json!({ "phase": "start", "name": final_name });
+                    crate::emit_log(&app_dl, "BROWSER_DOWNLOAD", "info", &payload.to_string());
+                    true
+                }
+                tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                    let name = path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| sanitize_download_filename(std::path::Path::new(""), &url));
+                    let payload = serde_json::json!({
+                        "phase": if success { "done" } else { "fail" },
+                        "name": name,
+                    });
+                    crate::emit_log(&app_dl, "BROWSER_DOWNLOAD", "info", &payload.to_string());
+                    true
+                }
+                _ => false,
             })
             .on_page_load(move |wv, payload| {
                 let phase = match payload.event() {
@@ -1538,8 +2022,14 @@ pub async fn browser_embed_open(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    if let Some(dir) = crate::paths::webview_dir("browser-embed") {
-        crate::paths::audit_confined_tree(&dir)?;
+    {
+        let dir = match crate::paths::webview_dir("browser-embed") {
+            Some(d) => {
+                crate::paths::audit_confined_tree(&d)?;
+                d
+            }
+            None => crate::paths::data_dir(&app)?.join("browser-embed-webview"),
+        };
         b = b.data_directory(dir);
     }
     if let Some(pu) = proxy_url {
@@ -1790,6 +2280,80 @@ pub fn browser_embed_deliver_xmr402(
     }
 }
 
+/// Stop an in-flight navigation inside `ros-embed` (`window.stop()`).
+#[tauri::command]
+pub fn browser_embed_stop(app: AppHandle) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(EMBED_LABEL) {
+        wv.eval("window.stop()").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Highlight and jump to matches inside `ros-embed` (`window.find`), or clear selection when empty.
+#[tauri::command]
+pub fn browser_embed_find(
+    app: AppHandle,
+    query: String,
+    backwards: Option<bool>,
+) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(EMBED_LABEL) {
+        let js = if query.is_empty() {
+            "try{var s=window.getSelection&&window.getSelection();if(s)s.removeAllRanges();}catch(_){}".to_string()
+        } else {
+            let q_json = serde_json::to_string(&query).map_err(|e| e.to_string())?;
+            let back = backwards.unwrap_or(false);
+            format!(
+                "try{{window.find({q_json},false,{back},true,false,false,false);}}catch(_){{}}"
+            )
+        };
+        wv.eval(&js).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Wipe cookies, cache, IndexedDB, and site storage for the Browser's isolated webview data store.
+#[tauri::command]
+pub async fn browser_embed_clear_data(app: AppHandle) -> Result<(), String> {
+    if let Some(wv) = app.get_webview(EMBED_LABEL) {
+        let _ = wv.clear_all_browsing_data();
+        let _ = wv.close();
+    }
+    crate::tor::stop_webview_listener("browser-embed");
+    if let Ok(mut g) = EMBED_MODE.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = EMBED_URL.lock() {
+        *g = None;
+    }
+    #[cfg(target_os = "macos")]
+    if !crate::paths::is_portable() && macos_has_custom_datastore() {
+        let _ = app.run_on_main_thread(|| {
+            use block2::RcBlock;
+            use objc2_foundation::{NSError, NSUUID};
+            use objc2_web_kit::WKWebsiteDataStore;
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            let uuid = NSUUID::from_bytes(BROWSER_STORE_ID);
+            let done = RcBlock::new(|_err: *mut NSError| {});
+            unsafe {
+                WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(
+                    &uuid, &done, mtm,
+                );
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = crate::paths::webview_dir("browser-embed")
+            .or_else(|| crate::paths::data_dir(&app).ok().map(|d| d.join("browser-embed-webview")));
+        if let Some(d) = dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    Ok(())
+}
+
 /// Compare two dotted versions numerically (ignoring any -prerelease/+build
 /// suffix). Returns true if `a` is strictly newer than `b`.
 fn version_gt(a: &str, b: &str) -> bool {
@@ -1816,10 +2380,12 @@ fn version_gt(a: &str, b: &str) -> bool {
     #[cfg(test)]
 mod tests {
     use super::{
-        decode_fetch_body, embed_navigation_route, is_onion, normalize_socks5h_proxy,
-        resolve_browser_proxy, resolve_fetch_route, rewrite_kyc_api_to_onion,
-        target_matches_configured_origin, validate_agent_web_url, validate_non_onion_host,
-        version_gt, EmbedNav, RosFetchReq, KYC_API_ONION,
+        decode_fetch_body, embed_navigation_route, embed_new_window_route, is_onion,
+        normalize_socks5h_proxy, parse_embed_title_signal, resolve_browser_proxy,
+        resolve_fetch_route, rewrite_kyc_api_to_onion, sanitize_download_filename,
+        target_matches_configured_origin, unique_download_path, validate_agent_web_url,
+        validate_non_onion_host, version_gt, EmbedNav, EmbedTitleSignal, RosFetchReq,
+        KYC_API_ONION,
     };
 
     #[test]
@@ -1936,6 +2502,84 @@ mod tests {
             embed_navigation_route(&u("ros://local/index.html")),
             EmbedNav::Refuse
         );
+    }
+
+    #[test]
+    fn embed_new_window_routes_http_to_new_tab_and_refuses_non_web_schemes() {
+        let u = |s: &str| -> tauri::Url { s.parse().unwrap() };
+        assert_eq!(
+            embed_new_window_route(&u("https://app.ros.rip/nostr")),
+            Some("DEEP_LINK")
+        );
+        assert_eq!(
+            embed_new_window_route(&u("https://docs.getmonero.org/")),
+            Some("BROWSER_NEW_TAB")
+        );
+        assert_eq!(
+            embed_new_window_route(&u("http://example.onion/")),
+            Some("BROWSER_NEW_TAB")
+        );
+        for bad in [
+            "monero:4abc?tx_amount=1",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "ros://local/index.html",
+            "about:blank",
+        ] {
+            assert_eq!(embed_new_window_route(&u(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn embed_title_signal_requires_matching_nonce_and_strips_zwsp() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("\u{2063}RCTX:{nonce}:{{\"link\":\"https://a.example/\"}}"),
+                nonce
+            ),
+            EmbedTitleSignal::ContextMenu("{\"link\":\"https://a.example/\"}".into())
+        );
+        assert_eq!(
+            parse_embed_title_signal("\u{2063}RCTX:wrong:{}", nonce),
+            EmbedTitleSignal::Ignore
+        );
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("\u{2063}RNEWTAB:{nonce}:https://getmonero.org/"),
+                nonce
+            ),
+            EmbedTitleSignal::NewTab("https://getmonero.org/".into())
+        );
+        assert_eq!(
+            parse_embed_title_signal("Monero Docs\u{200b}", nonce),
+            EmbedTitleSignal::Title("Monero Docs".into())
+        );
+    }
+
+    #[test]
+    fn download_filename_sanitizes_traversal_and_never_clobbers() {
+        let url: tauri::Url = "https://example.org/files/report.pdf?x=1".parse().unwrap();
+        assert_eq!(
+            sanitize_download_filename(std::path::Path::new("../../.bashrc"), &url),
+            "bashrc"
+        );
+        assert_eq!(
+            sanitize_download_filename(std::path::Path::new("CON.txt"), &url),
+            "_CON.txt"
+        );
+        assert_eq!(
+            sanitize_download_filename(std::path::Path::new(""), &url),
+            "report.pdf"
+        );
+        let tmp = std::env::temp_dir().join(format!("ros-dl-test-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p1 = unique_download_path(&tmp, "wallet.pdf");
+        std::fs::write(&p1, b"1").unwrap();
+        let p2 = unique_download_path(&tmp, "wallet.pdf");
+        assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "wallet (1).pdf");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

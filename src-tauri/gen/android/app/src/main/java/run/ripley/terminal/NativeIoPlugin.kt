@@ -92,6 +92,10 @@ import javax.crypto.spec.GCMParameterSpec
 }
 @InvokeArg class EmbedVisibleArgs { var visible: Boolean = true }
 @InvokeArg class EmbedZoomArgs { var zoom: Double = 1.0 }
+@InvokeArg class EmbedFindArgs {
+  var query: String = ""
+  var backwards: Boolean = false
+}
 @InvokeArg class XappOpenArgs {
   lateinit var url: String
   var script: String? = null
@@ -578,6 +582,24 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(JSObject().put("ok", true).put("navigated", moved))
       }
     } catch (e: Exception) { invoke.reject(e.message ?: "Browser history failed") }
+  }
+
+  @Command fun embedStop(invoke: Invoke) {
+    mainActivity()?.embedStop()
+    invoke.resolve(JSObject().put("ok", true))
+  }
+
+  @Command fun embedFind(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(EmbedFindArgs::class.java)
+      mainActivity()?.embedFind(a.query, a.backwards)
+      invoke.resolve(JSObject().put("ok", true))
+    } catch (e: Exception) { invoke.reject(e.message ?: "Browser find failed") }
+  }
+
+  @Command fun embedClearData(invoke: Invoke) {
+    mainActivity()?.embedClearData()
+    invoke.resolve(JSObject().put("cleared", true))
   }
 
   @Command fun embedClose(invoke: Invoke) {

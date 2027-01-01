@@ -272,9 +272,8 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder
-        .menu(build_macos_menu)
-        .on_menu_event(handle_macos_menu_event);
+    let builder = builder.menu(build_macos_menu);
+    let builder = builder.on_menu_event(handle_app_menu_event);
     let app = builder
         // macOS: closing the main window via its titlebar traffic-light button HIDES it
         // and the app stays in the Dock, so reopening (Dock click or Window → Show Ripley Terminal)
@@ -829,6 +828,9 @@ pub fn run() {
             commands::system::browser_embed_zoom,
             commands::system::browser_embed_visible,
             commands::system::browser_embed_history,
+            commands::system::browser_embed_stop,
+            commands::system::browser_embed_find,
+            commands::system::browser_embed_clear_data,
             commands::system::browser_embed_close,
             commands::system::browser_embed_deliver_xmr402,
             commands::xapp::xapp_open,
@@ -1062,7 +1064,11 @@ fn build_macos_menu(app_handle: &AppHandle) -> tauri::Result<tauri::menu::Menu<t
 }
 
 #[cfg(target_os = "macos")]
-fn handle_macos_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
+fn handle_app_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
+    if commands::system::handle_browser_context_menu_event(app, event.id().as_ref()) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
     match event.id().as_ref() {
         "ros-show-main" => restore_main_window(app),
         "ros-close-active" => {

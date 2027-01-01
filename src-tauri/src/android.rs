@@ -583,6 +583,9 @@ pub extern "system" fn Java_run_ripley_terminal_MainActivity_nativeBrowserEvent(
             "BROWSER_LOAD"
                 | "BROWSER_URI"
                 | "BROWSER_THEME"
+                | "BROWSER_NEW_TAB"
+                | "BROWSER_META"
+                | "BROWSER_DOWNLOAD"
                 | "DEEP_LINK"
                 | "XAPP_LOAD"
                 | "XAPP_URI"
@@ -1304,6 +1307,37 @@ async fn browser_embed_history(
 }
 
 #[tauri::command]
+async fn browser_embed_stop(app: AppHandle, webview: WebviewWindow) -> Result<(), String> {
+    require_local(&webview)?;
+    run_native_io(&app, "embedStop", json!({})).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_embed_find(
+    app: AppHandle,
+    webview: WebviewWindow,
+    query: String,
+    backwards: Option<bool>,
+) -> Result<(), String> {
+    require_local(&webview)?;
+    run_native_io(
+        &app,
+        "embedFind",
+        json!({ "query": query, "backwards": backwards.unwrap_or(false) }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn browser_embed_clear_data(app: AppHandle, webview: WebviewWindow) -> Result<(), String> {
+    require_local(&webview)?;
+    run_native_io(&app, "embedClearData", json!({})).await?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn browser_embed_close(app: AppHandle, webview: WebviewWindow) -> Result<(), String> {
     require_local(&webview)?;
     run_native_io(&app, "embedClose", json!({})).await?;
@@ -1964,6 +1998,9 @@ pub fn run() {
             browser_embed_visible,
             browser_embed_zoom,
             browser_embed_history,
+            browser_embed_stop,
+            browser_embed_find,
+            browser_embed_clear_data,
             browser_embed_close,
             browser_embed_deliver_xmr402,
             // Built-in X App Overlay & XMRadar Bridge

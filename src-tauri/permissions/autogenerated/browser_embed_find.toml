@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-embed-find"
+description = "Enables the browser_embed_find command without any pre-configured scope."
+commands.allow = ["browser_embed_find"]
+
+[[permission]]
+identifier = "deny-browser-embed-find"
+description = "Denies the browser_embed_find command without any pre-configured scope."
+commands.deny = ["browser_embed_find"]

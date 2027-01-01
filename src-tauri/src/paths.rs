@@ -68,6 +68,14 @@ pub fn log_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to resolve app log dir: {e}"))
 }
 
+#[cfg(target_os = "android")]
+pub fn download_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .download_dir()
+        .or_else(|_| app.path().app_cache_dir())
+        .map_err(|e| format!("Failed to resolve download dir: {e}"))
+}
+
 // ============================================================================
 // Desktop Portable Mode state & initialization
 // ============================================================================
@@ -205,6 +213,24 @@ pub fn log_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_log_dir()
         .map_err(|e| format!("Failed to resolve app log dir: {e}"))
+}
+
+/// Resolve the browser download directory. In Portable Mode, downloads stay strictly
+/// confined under `<portable_root>/downloads` so host `~/Downloads` is never touched.
+#[cfg(not(target_os = "android"))]
+pub fn download_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(s) = PORTABLE.get() {
+        let dir = s.root.join("downloads");
+        ensure_app_subdir(&dir)?;
+        return Ok(dir);
+    }
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Failed to resolve download dir: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create download dir {}: {e}", dir.display()))?;
+    Ok(dir)
 }
 
 #[cfg(not(target_os = "android"))]

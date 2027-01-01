@@ -984,6 +984,15 @@ class MainActivity : TauriActivity() {
               }
             }
 
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+              super.onReceivedTitle(view, title)
+              val u = view?.url ?: ""
+              if (u.isNotBlank() || !title.isNullOrBlank()) {
+                val payload = JSONObject().put("url", u).put("title", title ?: "").toString()
+                nativeBrowserEvent("BROWSER_META", payload)
+              }
+            }
+
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
               if (!isUserGesture || view == null) return false
               val target = view.hitTestResult.extra
@@ -996,10 +1005,8 @@ class MainActivity : TauriActivity() {
                   nativeBrowserEvent("BROWSER_URI", target)
                   return true
                 }
-                if (target.startsWith("https://") || target.startsWith("http://")) {
-                  try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
-                  } catch (_: Exception) { }
+                if (isSafeBrowserUrl(target, allowOnion)) {
+                  nativeBrowserEvent("BROWSER_NEW_TAB", target)
                   return true
                 }
               }
@@ -1016,7 +1023,11 @@ class MainActivity : TauriActivity() {
             }
             override fun doUpdateVisitedHistory(view: WebView?, u: String?, isReload: Boolean) {
               super.doUpdateVisitedHistory(view, u, isReload)
-              if (!u.isNullOrBlank()) nativeBrowserEvent("BROWSER_LOAD", "end|$u")
+              if (!u.isNullOrBlank()) {
+                nativeBrowserEvent("BROWSER_LOAD", "end|$u")
+                val payload = JSONObject().put("url", u).put("title", view?.title ?: "").toString()
+                nativeBrowserEvent("BROWSER_META", payload)
+              }
               scheduleThemeSample(view, "BROWSER_THEME")
             }
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -1124,6 +1135,36 @@ class MainActivity : TauriActivity() {
         else -> false
       }
       onDone(moved)
+    }
+  }
+
+  fun embedStop() {
+    runOnUiThread {
+      embedWeb?.stopLoading()
+    }
+  }
+
+  fun embedFind(query: String, backwards: Boolean) {
+    runOnUiThread {
+      val child = embedWeb ?: return@runOnUiThread
+      if (query.isEmpty()) {
+        child.clearMatches()
+      } else {
+        child.findAllAsync(query)
+        child.findNext(!backwards)
+      }
+    }
+  }
+
+  fun embedClearData() {
+    runOnUiThread {
+      embedWeb?.let { child ->
+        child.stopLoading()
+        child.clearCache(true)
+        child.clearHistory()
+        child.clearFormData()
+      }
+      embedClose()
     }
   }
 
