@@ -2174,13 +2174,27 @@ pub async fn browser_embed_open(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let dir = match crate::paths::webview_dir("browser-embed") {
+        let base_dir = match crate::paths::webview_dir("browser-embed") {
             Some(d) => {
                 crate::paths::audit_confined_tree(&d)?;
                 d
             }
             None => crate::paths::data_dir(&app)?.join("browser-embed-webview"),
         };
+        #[cfg(target_os = "windows")]
+        let dir = if proxy_url.is_some() {
+            // WebView2 requires distinct userDataFolders when child WebViews carry distinct `--proxy-server` ports.
+            let sub = base_dir.join(&tab_key);
+            if crate::paths::is_portable() {
+                crate::paths::ensure_app_subdir(&sub)?;
+                crate::paths::audit_confined_tree(&sub)?;
+            }
+            sub
+        } else {
+            base_dir
+        };
+        #[cfg(not(target_os = "windows"))]
+        let dir = base_dir;
         b = b.data_directory(dir);
     }
     if let Some(pu) = proxy_url {

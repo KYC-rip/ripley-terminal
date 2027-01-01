@@ -1063,7 +1063,6 @@ fn build_macos_menu(app_handle: &AppHandle) -> tauri::Result<tauri::menu::Menu<t
     )
 }
 
-#[cfg(target_os = "macos")]
 fn handle_app_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     if commands::system::handle_browser_context_menu_event(app, event.id().as_ref()) {
         return;
