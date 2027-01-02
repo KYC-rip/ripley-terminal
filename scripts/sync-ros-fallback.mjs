@@ -19,6 +19,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -35,6 +36,7 @@ import * as zlib from 'node:zlib';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FALLBACK_PATH = join(ROOT, 'src-tauri', 'resources', 'ros-fallback.tar.zst');
+const LINUX_RES_DIR = join(ROOT, 'src-tauri', 'resources', 'linux');
 const OTA_RS_PATH = join(ROOT, 'src-tauri', 'src', 'updater', 'ota.rs');
 const ROS_DIR = resolve(process.env.ROS_DIR || join(ROOT, '..', 'ripley-os'));
 
@@ -77,17 +79,15 @@ function newestMtimeMs(dir) {
       if (ent.name === '.DS_Store') continue;
       const full = join(cur, ent.name);
       if (ent.isDirectory()) {
-        if (
-          full === join(dir, 'linux') ||
-          full === join(dir, 'monero')
-        ) {
+        if (full === join(dir, 'monero')) {
           continue;
         }
         stack.push(full);
       } else {
         if (
-          full.includes(`${join('dist', 'linux')}`) ||
           full.includes(`${join('dist', 'monero')}`) ||
+          (full.includes(`${join('dist', 'linux')}`) &&
+            (ent.name.endsWith('.wasm') || /\.erofs(?:\.\d+)?$/.test(ent.name))) ||
           ent.name.startsWith('xmrlab') ||
           ent.name.startsWith('linuxlab') ||
           (cur.endsWith(join('dist', 'assets')) &&
@@ -152,12 +152,13 @@ function compressTarZst(distDir, outPath) {
         '--exclude=./monero/*',
         '--exclude=./xmrlab*',
         '--exclude=./linuxlab*',
-        // Exclude browser-only WASM Linux rootfs/kernel (~16.5 MB; loaded on demand via
-        // SHA-256-verified fallback) and browser WebLLM (~12 MB; native uses llama.cpp).
-        // Keep `./assets/react-globe.gl-*.js` (~450 KB compressed) so Network Globe works
-        // natively on `ros://local`, and keep `./assets/i18n-*.js` for offline localization.
-        '--exclude=./linux',
-        '--exclude=./linux/*',
+        // Exclude multi-MB WASM Linux kernel/rootfs images (~15 MB + 20 MB toolbox; loaded on
+        // demand via SHA-256-verified fallback and cached in IndexedDB) and browser WebLLM (~12 MB;
+        // native uses llama.cpp), while keeping `./linux/web.mjs`, `./linux/_chunks/*`, and
+        // `./linux/*.json` (~310 KB compressed) so `/linux-worker.mjs` boots cleanly on `ros://local`.
+        '--exclude=./linux/*.wasm',
+        '--exclude=./linux/*.erofs',
+        '--exclude=./linux/*.erofs.*',
         '--exclude=./assets/webllm-*.js',
         '--exclude=./assets/webllm.worker-*.js',
         '-cf',
@@ -179,7 +180,78 @@ function compressTarZst(distDir, outPath) {
   }
 }
 
-function main() {
+const PINNED_LINUX_IMAGES = [
+  ['unkernel.wasm', '820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12'],
+  ['alpine.erofs', '9d6c94d4bede21d514c1648d82a148b9033445de5e9cf2016ac1ba272b8ce961'],
+  ['toolbox.erofs.00', '7b327bc0cb8abe3dd51cde01269ef454cc6782507dc042a730978fb5c3d0f316'],
+  ['toolbox.erofs.01', '9c1b8d549c1a1049a15d05f6de2a01b6262fa3283c2133b62ca2f7520dbe393b'],
+  ['toolbox.erofs.02', '25ee11a38f8be24507f2eb38799db93ebbc006aabd1eebdc4fd214ac3d7bd55b'],
+  ['toolbox.erofs.03', '2f44857d73d0f8306d2892cafd99c2ff466f8ea953b3ccb8139840e01950ec5e'],
+  ['toolbox.erofs.04', '39030af660c30982e5f48e7b0cdad9d6b114f5528400376f53ecb08a61cae970'],
+  ['toolbox.erofs.05', '5f30a37ca8151eddd56b3da076610afae8c5b6e0e5446041aa61d151b88bc3cb'],
+];
+
+function ensureLinuxResDir() {
+  mkdirSync(LINUX_RES_DIR, { recursive: true });
+  const readme = join(LINUX_RES_DIR, 'README.txt');
+  if (!existsSync(readme)) {
+    writeFileSync(
+      readme,
+      'On-demand SHA-256-verified Linux VM assets for Desktop (unkernel.wasm, alpine.erofs, toolbox.erofs.*).\n'
+    );
+  }
+}
+
+function syncDesktopLinuxResources(distDir) {
+  ensureLinuxResDir();
+  const srcLinux = join(distDir, 'linux');
+  if (!existsSync(srcLinux)) return 0;
+  let copied = 0;
+  for (const ent of readdirSync(srcLinux, { withFileTypes: true })) {
+    if (!ent.isFile()) continue;
+    if (!(ent.name.endsWith('.wasm') || /\.erofs(?:\.\d+)?$/.test(ent.name))) continue;
+    const src = join(srcLinux, ent.name);
+    const dst = join(LINUX_RES_DIR, ent.name);
+    const srcStat = statSync(src);
+    if (existsSync(dst)) {
+      const dstStat = statSync(dst);
+      if (dstStat.size === srcStat.size && dstStat.mtimeMs >= srcStat.mtimeMs) continue;
+    }
+    copyFileSync(src, dst);
+    copied += 1;
+  }
+  return copied;
+}
+
+async function fetchStandaloneLinuxResources() {
+  ensureLinuxResDir();
+  if (process.env.ROS_SKIP_LINUX_FETCH === '1') return;
+  let fetched = 0;
+  for (const [name, expectedSha] of PINNED_LINUX_IMAGES) {
+    const dst = join(LINUX_RES_DIR, name);
+    if (existsSync(dst) && sha256File(dst) === expectedSha) continue;
+    const url = `https://app.ros.rip/linux/${name}`;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(45_000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const actual = createHash('sha256').update(buf).digest('hex');
+      if (actual !== expectedSha) {
+        throw new Error(`SHA-256 mismatch for ${name}: got ${actual}, expected ${expectedSha}`);
+      }
+      writeFileSync(dst, buf);
+      fetched += 1;
+    } catch (err) {
+      console.warn(`[ros-fallback] optional offline Linux image ${name} not pre-bundled (${err.message}); app will fetch on demand`);
+      return;
+    }
+  }
+  if (fetched > 0) {
+    console.log(`[ros-fallback] fetched & SHA-256-verified ${fetched} desktop Linux runtime image(s)`);
+  }
+}
+
+async function main() {
   if (skip) {
     const sha = verifyFallbackPin();
     console.log(`[ros-fallback] skipped sync; verified pinned bundle (${sha.slice(0, 12)})`);
@@ -188,6 +260,7 @@ function main() {
 
   if (!existsSync(join(ROS_DIR, 'package.json'))) {
     const sha = verifyFallbackPin();
+    await fetchStandaloneLinuxResources();
     console.log(`[ros-fallback] standalone build; verified committed bundle (${sha.slice(0, 12)})`);
     return;
   }
@@ -201,6 +274,11 @@ function main() {
 
   if (!existsSync(distIndex)) {
     throw new Error(`RipleyOS dist missing after build: ${distIndex}`);
+  }
+
+  const copiedLinux = syncDesktopLinuxResources(distDir);
+  if (copiedLinux > 0) {
+    console.log(`[ros-fallback] synced ${copiedLinux} desktop Linux runtime image(s) -> ${LINUX_RES_DIR}`);
   }
 
   const fallbackExists = existsSync(FALLBACK_PATH);
@@ -228,4 +306,7 @@ function main() {
   );
 }
 
-main();
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

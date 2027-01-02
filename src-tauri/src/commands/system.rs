@@ -175,6 +175,75 @@ pub(crate) fn macos_has_custom_datastore() -> bool {
     })
 }
 
+/// Reset `proxyConfigurations` to an empty array on a dedicated macOS 14+ `WKWebsiteDataStore`
+/// whenever a WebView opens in direct (clearnet) mode (`!has_proxy`). `wry` only writes
+/// `proxyConfigurations` when `proxy_config` is `Some(...)`, which otherwise leaves the store
+/// pointing at a stopped Tor/SOCKS port after a Tor -> Clearnet switch.
+#[cfg(target_os = "macos")]
+pub(crate) async fn reset_macos_datastore_proxy_if_direct(
+    app: &AppHandle,
+    store_id: [u8; 16],
+    has_proxy: bool,
+) {
+    if has_proxy || crate::paths::is_portable() || !macos_has_custom_datastore() {
+        return;
+    }
+    let clear_on_main = move |mtm: objc2::MainThreadMarker| {
+        use objc2_foundation::{ns_string, NSArray, NSObject, NSObjectNSKeyValueCoding, NSUUID};
+        use objc2_web_kit::WKWebsiteDataStore;
+        let uuid = NSUUID::from_bytes(store_id);
+        let empty = NSArray::<NSObject>::new();
+        unsafe {
+            let ds = WKWebsiteDataStore::dataStoreForIdentifier(&uuid, mtm);
+            let _ = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+                ds.setValue_forKey(Some(&empty), ns_string!("proxyConfigurations"));
+            }));
+        }
+    };
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        clear_on_main(mtm);
+        return;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    if app
+        .run_on_main_thread(move || {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                clear_on_main(mtm);
+            }
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.await;
+    }
+}
+
+/// Choose the WebView SOCKS5 listener scope for an embedded Browser tab:
+/// - On Windows, WebView2 allocates per-tab `userDataFolder`s when proxied, so each tab
+///   gets its own `"browser-embed:<tab_key>"` listener.
+/// - On macOS (`BROWSER_STORE_ID`) and Linux (`browser-embed-webview`), all embedded Browser
+///   tabs share a single WebView data store whose proxy setting is store-wide; binding one
+///   shared `"browser-embed"` listener prevents closing one tab from killing the proxy port
+///   used by remaining open tabs (while `EMBED_DOMAIN` still isolates circuits per domain).
+pub(crate) fn embed_proxy_scope_for_tab(tab_key: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!("browser-embed:{tab_key}")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tab_key;
+        "browser-embed".to_string()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub fn android_renderer_ready(app: AppHandle) -> Result<(), String> {
+    crate::flush_boot_logs(&app);
+    Ok(())
+}
+
 /// Authority-anchored rewrite of `https://api.kyc.rip/...` to its `.onion` hidden service
 /// (`http://{KYC_API_ONION}/api{path}...`). Parses with `reqwest::Url::parse` and ONLY
 /// rewrites when `scheme == "https"`, `host_str == Some("api.kyc.rip")`, `port.is_none()`,
@@ -781,6 +850,7 @@ pub(crate) fn decode_fetch_body(req: &RosFetchReq) -> Result<Vec<u8>, String> {
 async fn route_fetch(
     app: &AppHandle,
     req: &RosFetchReq,
+    binary_stream: bool,
 ) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
     let app = app.clone();
     let mode = crate::wallet::scanner::read_routing_mode(&app);
@@ -819,18 +889,37 @@ async fn route_fetch(
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
 
+    let req_timeout = if binary_stream {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(60)
+    };
+    let reqwest_timeout = if binary_stream {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(30)
+    };
+
     match route {
         "tor" => match app.state::<crate::tor::TorState>().get_fetch_client().await {
             Some(tor) => {
+                // Multi-MB binary downloads (`unkernel.wasm`, `toolbox.erofs.*`) derive their own
+                // isolated circuit so parallel chunk downloads don't bottleneck one exit circuit.
+                let client = if binary_stream {
+                    tor.isolated_client()
+                } else {
+                    tor
+                };
                 let m =
                     hyper::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-                crate::tor::tor_request_full(
-                    &tor,
+                crate::tor::tor_request_full_with_timeout(
+                    &client,
                     m,
                     &target,
                     body,
                     &header_pairs,
                     Some(FETCH_MAX_RESPONSE),
+                    req_timeout,
                 )
                 .await
             }
@@ -851,6 +940,7 @@ async fn route_fetch(
                     &req.headers,
                     &body,
                     has_body,
+                    reqwest_timeout,
                 )
                 .await
             }
@@ -864,6 +954,7 @@ async fn route_fetch(
                     &req.headers,
                     &body,
                     has_body,
+                    reqwest_timeout,
                 )
                 .await;
             }
@@ -900,7 +991,16 @@ async fn route_fetch(
                     builder = builder.resolve_to_addrs(bare_host, &addrs);
                 }
             }
-            ros_reqwest(builder, &method, &target, &req.headers, &body, has_body).await
+            ros_reqwest(
+                builder,
+                &method,
+                &target,
+                &req.headers,
+                &body,
+                has_body,
+                reqwest_timeout,
+            )
+            .await
         }
     }
 }
@@ -909,7 +1009,7 @@ async fn route_fetch(
 /// Returns `{ ok, status, headers, body }` across Tor, custom SOCKS5h, and clearnet.
 #[tauri::command]
 pub async fn ros_native_fetch(app: AppHandle, req: RosFetchReq) -> Result<Value, String> {
-    match route_fetch(&app, &req).await {
+    match route_fetch(&app, &req, false).await {
         Ok((status, headers, bytes)) => Ok(json!({
             "ok": status < 400,
             "status": status,
@@ -932,7 +1032,7 @@ pub async fn ros_native_fetch_bytes(
     app: AppHandle,
     req: RosFetchReq,
 ) -> Result<tauri::ipc::Response, String> {
-    let (status, _headers, bytes) = route_fetch(&app, &req).await?;
+    let (status, _headers, bytes) = route_fetch(&app, &req, true).await?;
     if status >= 400 {
         return Err(format!("upstream {status}"));
     }
@@ -947,9 +1047,10 @@ async fn ros_reqwest(
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &[u8],
     has_body: bool,
+    timeout: Duration,
 ) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
     let client = builder
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .redirect(safe_redirect_policy())
         .build()
         .map_err(|e| e.to_string())?;
@@ -1079,9 +1180,12 @@ pub async fn open_native_browser(
         crate::paths::audit_confined_tree(&dir)?;
         b = b.data_directory(dir);
     }
+    let has_proxy = proxy_url.is_some();
     if let Some(pu) = proxy_url {
         b = b.proxy_url(pu);
     }
+    #[cfg(target_os = "macos")]
+    reset_macos_datastore_proxy_if_direct(&app, BROWSER_STORE_ID, has_proxy).await;
     b.build().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1170,6 +1274,73 @@ struct EmbedTabRecord {
     mode: String,
     url: String,
     seq: u64,
+    ext_channel: String,
+    ext_secret: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EmbedExtMenuItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub contexts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EmbedExtConfig {
+    enabled: bool,
+    manifest_json: String,
+    ext_base_url: String,
+    x_main_script: String,
+    isolated_script: String,
+    content_css: String,
+    context_menus: Vec<EmbedExtMenuItem>,
+}
+
+const EXT_SCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
+const EXT_SEND_MAX_BYTES: usize = 12 * 1024 * 1024;
+const EXT_CHUNK_MAX_PARTS: usize = 128;
+const EXT_CHUNK_MAX_BYTES: usize = 16 * 1024;
+
+static EMBED_EXT_CONFIG: std::sync::LazyLock<std::sync::Mutex<EmbedExtConfig>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(EmbedExtConfig::default()));
+
+static EMBED_EXT_CHUNKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<Option<String>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn reassemble_ext_chunk(
+    tab_key: &str,
+    msg_id: &str,
+    idx: usize,
+    total: usize,
+    data: String,
+) -> Option<String> {
+    if total == 0 || total > EXT_CHUNK_MAX_PARTS || idx >= total || data.len() > EXT_CHUNK_MAX_BYTES {
+        return None;
+    }
+    let key = format!("{tab_key}:{msg_id}");
+    let mut map = EMBED_EXT_CHUNKS.lock().ok()?;
+    if map.len() > 64 && !map.contains_key(&key) {
+        map.clear();
+    }
+    let slots = map.entry(key.clone()).or_insert_with(|| vec![None; total]);
+    if slots.len() != total {
+        map.remove(&key);
+        return None;
+    }
+    slots[idx] = Some(data);
+    if slots.iter().all(Option::is_some) {
+        let taken = map.remove(&key)?;
+        let mut out = String::new();
+        for part in taken.into_iter().flatten() {
+            out.push_str(&part);
+        }
+        if out.len() <= EXT_SEND_MAX_BYTES {
+            return Some(out);
+        }
+    }
+    None
 }
 
 static EMBED_TABS: std::sync::LazyLock<
@@ -1328,15 +1499,10 @@ pub(crate) fn resolve_scoped_browser_proxy(
     Ok(base)
 }
 
-/// Pre-navigation gate for the case where we reuse an EXISTING webview (whose proxy
-/// is already fixed) and only have the target URL + the current routing config —
-/// mirrors `resolve_browser_proxy`'s rules so an embed can't be pointed at a leaky
-/// target while Tor is down or at an onion outside Tor/Custom-SOCKS5 mode.
-fn guard_browser_target_for_tab(
-    app: &AppHandle,
-    tab_key: &str,
-    url: &tauri::Url,
-) -> Result<(), String> {
+/// Pre-open gate for spawning a NEW Browser tab or window (whose fresh WebView will be
+/// created under the current routing config). Enforces Tor-ready and `.onion` fail-closed
+/// invariants without rejecting when the opener tab was created before a routing-mode switch.
+fn guard_new_browser_tab_target(app: &AppHandle, url: &tauri::Url) -> Result<(), String> {
     let mode = crate::wallet::scanner::read_routing_mode(app);
     let tor_ready = crate::tor::socks_port() != 0;
     if mode == "tor" && !tor_ready {
@@ -1353,6 +1519,61 @@ fn guard_browser_target_for_tab(
     if onion && !((mode == "tor" && tor_ready) || custom_socks_ready) {
         return Err("This is a .onion address — switch routing to Tor to open it.".into());
     }
+    Ok(())
+}
+
+fn emit_embed_new_tab(app: &AppHandle, tab_key: &str, url: &tauri::Url) {
+    if is_self_app_link(url) {
+        crate::emit_log(app, "DEEP_LINK", "info", url.as_str());
+        return;
+    }
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return;
+    }
+    match guard_new_browser_tab_target(app, url) {
+        Ok(()) => {
+            let msg = if tab_key == "default" {
+                url.to_string()
+            } else {
+                format!("@{tab_key}|{url}")
+            };
+            crate::emit_log(app, "BROWSER_NEW_TAB", "info", &msg);
+        }
+        Err(reason) => {
+            crate::emit_log(app, "BROWSER", "warn", &reason);
+        }
+    }
+}
+
+fn emit_embed_new_win(app: &AppHandle, url: &tauri::Url) {
+    if is_self_app_link(url) {
+        crate::emit_log(app, "DEEP_LINK", "info", url.as_str());
+        return;
+    }
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return;
+    }
+    match guard_new_browser_tab_target(app, url) {
+        Ok(()) => {
+            crate::emit_log(app, "BROWSER_NEW_WIN", "info", url.as_str());
+        }
+        Err(reason) => {
+            crate::emit_log(app, "BROWSER", "warn", &reason);
+        }
+    }
+}
+
+/// Pre-navigation gate for the case where we reuse an EXISTING webview (whose proxy
+/// is already fixed) and only have the target URL + the current routing config —
+/// mirrors `resolve_browser_proxy`'s rules so an embed can't be pointed at a leaky
+/// target while Tor is down or at an onion outside Tor/Custom-SOCKS5 mode.
+fn guard_browser_target_for_tab(
+    app: &AppHandle,
+    tab_key: &str,
+    url: &tauri::Url,
+) -> Result<(), String> {
+    guard_new_browser_tab_target(app, url)?;
+    let mode = crate::wallet::scanner::read_routing_mode(app);
     let created_opt = EMBED_TABS
         .lock()
         .ok()
@@ -1449,11 +1670,52 @@ pub(crate) fn is_self_app_link(url: &tauri::Url) -> bool {
 /// in a webview either, so they go to the Browser's URI router too.
 pub(crate) fn embed_navigation_route(url: &tauri::Url) -> EmbedNav {
     match url.scheme() {
-        "ros" | "tauri" | "ipc" | "asset" | "file" => EmbedNav::Refuse,
+        "ros" | "tauri" | "ipc" | "asset" | "file" | "ripley-embed-sig" => EmbedNav::Refuse,
         "http" | "https" if is_self_app_link(url) => EmbedNav::Forward("DEEP_LINK"),
         "monero" | "bitcoin" | "lightning" | "solana" | "ethereum" | "xmr402" | "ripley"
         | "monero-signin" => EmbedNav::Forward("BROWSER_URI"),
         _ => EmbedNav::Load,
+    }
+}
+
+fn percent_decode_sig(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse a synchronous `ripley-embed-sig:<nonce>:<KIND>:<percent-encoded-payload>` navigation
+/// emitted by the main-frame init script (`on_navigation` intercepts and cancels it immediately,
+/// avoiding `document.title` KVO coalescing and background timer throttling).
+pub(crate) fn parse_embed_nav_signal(url: &tauri::Url, nonce: &str) -> Option<EmbedTitleSignal> {
+    if !url.scheme().eq_ignore_ascii_case("ripley-embed-sig") || nonce.is_empty() {
+        return None;
+    }
+    let rest = url.as_str().split_once(':')?.1;
+    let (given, after_nonce) = rest.split_once(':')?;
+    if given != nonce {
+        return None;
+    }
+    let (kind, encoded) = after_nonce.split_once(':')?;
+    if !matches!(kind, "RCTX" | "RNEWTAB" | "RNEWWIN" | "RKEY" | "RURI") {
+        return None;
+    }
+    let decoded = percent_decode_sig(encoded)?;
+    let synth = format!("\u{2063}{kind}:{nonce}:{decoded}");
+    match parse_embed_title_signal(&synth, nonce) {
+        EmbedTitleSignal::Ignore | EmbedTitleSignal::Title(_) => None,
+        sig => Some(sig),
     }
 }
 
@@ -1489,6 +1751,16 @@ static EMBED_CTX_HIT: std::sync::Mutex<Option<EmbedContextHit>> = std::sync::Mut
 pub(crate) enum EmbedTitleSignal {
     ContextMenu(String),
     NewTab(String),
+    NewWin(String),
+    Shortcut(String),
+    Uri(String),
+    Ext(String),
+    ExtChunk {
+        id: String,
+        idx: usize,
+        total: usize,
+        data: String,
+    },
     Spa { url: String, title: String },
     Title(String),
     Ignore,
@@ -1507,6 +1779,70 @@ pub(crate) fn parse_embed_title_signal(raw: &str, nonce: &str) -> EmbedTitleSign
         if let Some((given, target)) = rest.split_once(':') {
             if !nonce.is_empty() && given == nonce && target.len() <= 4096 {
                 return EmbedTitleSignal::NewTab(target.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}RNEWWIN:") {
+        if let Some((given, target)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && target.len() <= 4096 {
+                return EmbedTitleSignal::NewWin(target.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}RKEY:") {
+        if let Some((given, cmd)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && !cmd.is_empty() && cmd.len() <= 64 {
+                return EmbedTitleSignal::Shortcut(cmd.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}RURI:") {
+        if let Some((given, target)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && target.len() <= 8192 {
+                if let Ok(u) = tauri::Url::parse(target.trim()) {
+                    if matches!(
+                        u.scheme(),
+                        "monero" | "bitcoin" | "lightning" | "solana" | "ethereum" | "xmr402" | "ripley" | "monero-signin"
+                    ) {
+                        return EmbedTitleSignal::Uri(u.to_string());
+                    }
+                }
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}REXT:") {
+        if let Some((given, payload)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce && payload.len() <= 32768 {
+                return EmbedTitleSignal::Ext(payload.to_string());
+            }
+        }
+        return EmbedTitleSignal::Ignore;
+    }
+    if let Some(rest) = raw.strip_prefix("\u{2063}REXTC:") {
+        if let Some((given, after_nonce)) = rest.split_once(':') {
+            if !nonce.is_empty() && given == nonce {
+                if let Some((msg_id, after_id)) = after_nonce.split_once(':') {
+                    if !msg_id.is_empty() && msg_id.len() <= 32 {
+                        if let Some((counts, data)) = after_id.split_once(':') {
+                            if let Some((idx_s, tot_s)) = counts.split_once('/') {
+                                if let (Ok(idx), Ok(total)) = (idx_s.parse::<usize>(), tot_s.parse::<usize>()) {
+                                    if total > 0 && total <= EXT_CHUNK_MAX_PARTS && idx < total && data.len() <= EXT_CHUNK_MAX_BYTES {
+                                        return EmbedTitleSignal::ExtChunk {
+                                            id: msg_id.to_string(),
+                                            idx,
+                                            total,
+                                            data: data.to_string(),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         return EmbedTitleSignal::Ignore;
@@ -1531,7 +1867,7 @@ pub(crate) fn parse_embed_title_signal(raw: &str, nonce: &str) -> EmbedTitleSign
         }
         return EmbedTitleSignal::Ignore;
     }
-    if raw.starts_with('\u{2063}') {
+    if raw.starts_with('\u{2063}') || raw.contains("\u{2063}R") {
         return EmbedTitleSignal::Ignore;
     }
     EmbedTitleSignal::Title(raw.replace('\u{200b}', "").trim().to_string())
@@ -1636,6 +1972,9 @@ fn popup_embed_context_menu(app: &AppHandle, tab_key: &str, raw_json: &str) {
         if let Ok(i) = MenuItem::with_id(app, "br-ctx-open-tab", "Open Link in New Tab", true, None::<&str>) {
             mb = mb.item(&i);
         }
+        if let Ok(i) = MenuItem::with_id(app, "br-ctx-open-win", "Open Link in New Window", true, None::<&str>) {
+            mb = mb.item(&i);
+        }
         if let Ok(i) = MenuItem::with_id(app, "br-ctx-copy-link", "Copy Link Address", true, None::<&str>) {
             mb = mb.item(&i);
         }
@@ -1691,6 +2030,41 @@ fn popup_embed_context_menu(app: &AppHandle, tab_key: &str, raw_json: &str) {
     if let Ok(i) = MenuItem::with_id(app, "br-ctx-copy-page", "Copy Page URL", true, None::<&str>) {
         mb = mb.item(&i);
     }
+    if let Ok(ext_cfg) = EMBED_EXT_CONFIG.lock() {
+        if ext_cfg.enabled && !ext_cfg.context_menus.is_empty() {
+            let matching: Vec<(usize, &EmbedExtMenuItem)> = ext_cfg
+                .context_menus
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    if item.contexts.is_empty() || item.contexts.iter().any(|c| c == "all" || c == "page") {
+                        return true;
+                    }
+                    if !sel_trimmed.is_empty() && item.contexts.iter().any(|c| c == "selection") {
+                        return true;
+                    }
+                    if valid_link.is_some() && item.contexts.iter().any(|c| c == "link") {
+                        return true;
+                    }
+                    if hit.edit && item.contexts.iter().any(|c| c == "editable") {
+                        return true;
+                    }
+                    false
+                })
+                .collect();
+            if !matching.is_empty() {
+                if let Ok(sep) = PredefinedMenuItem::separator(app) {
+                    mb = mb.item(&sep);
+                }
+                for (idx, item) in matching {
+                    let menu_id = format!("br-ctx-ext-{idx}");
+                    if let Ok(mi) = MenuItem::with_id(app, menu_id, &item.title, true, None::<&str>) {
+                        mb = mb.item(&mi);
+                    }
+                }
+            }
+        }
+    }
 
     if let Ok(menu) = mb.build() {
         let _ = win.popup_menu(&menu);
@@ -1713,30 +2087,19 @@ pub(crate) fn handle_browser_context_menu_event(app: &AppHandle, id: &str) -> bo
     match id {
         "br-ctx-open-tab" => {
             if let Ok(u) = tauri::Url::parse(&hit.link) {
-                if is_self_app_link(&u) {
-                    crate::emit_log(app, "DEEP_LINK", "info", u.as_str());
-                } else if guard_browser_target_for_tab(app, &tab_key, &u).is_ok() {
-                    crate::emit_log(app, "BROWSER_NEW_TAB", "info", u.as_str());
-                }
+                emit_embed_new_tab(app, &tab_key, &u);
             }
         }
-        "br-ctx-copy-link" => {
-            if !hit.link.is_empty() {
-                let _ = app.clipboard().write_text(hit.link);
-            }
-        }
-        "br-ctx-open-ext" => {
-            if let Ok(parsed) = validate_external_url(&hit.link) {
-                let _ = open::that(parsed.as_str());
+        "br-ctx-open-win" => {
+            if let Ok(u) = tauri::Url::parse(&hit.link) {
+                emit_embed_new_win(app, &u);
             }
         }
         "br-ctx-search-sel" => {
             let q = hit.sel.trim();
             if !q.is_empty() {
                 if let Ok(u) = tauri::Url::parse_with_params("https://duckduckgo.com/", &[("q", q)]) {
-                    if guard_browser_target_for_tab(app, &tab_key, &u).is_ok() {
-                        crate::emit_log(app, "BROWSER_NEW_TAB", "info", u.as_str());
-                    }
+                    emit_embed_new_tab(app, &tab_key, &u);
                 }
             }
         }
@@ -1770,109 +2133,496 @@ pub(crate) fn handle_browser_context_menu_event(app: &AppHandle, id: &str) -> bo
                 let _ = app.clipboard().write_text(cur);
             }
         }
+        other if other.starts_with("br-ctx-ext-") => {
+            let idx_opt = other.strip_prefix("br-ctx-ext-").and_then(|s| s.parse::<usize>().ok());
+            let item_id = idx_opt.and_then(|idx| {
+                EMBED_EXT_CONFIG
+                    .lock()
+                    .ok()
+                    .and_then(|cfg| cfg.context_menus.get(idx).map(|m| m.id.clone()))
+            });
+            if let Some(menu_item_id) = item_id {
+                let cur = EMBED_TABS
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&tab_key).map(|r| r.url.clone()))
+                    .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
+                    .unwrap_or_default();
+                let payload = serde_json::json!({
+                    "tabId": tab_key,
+                    "menuItemId": menu_item_id,
+                    "pageUrl": cur,
+                    "linkUrl": hit.link,
+                    "selectionText": hit.sel,
+                });
+                crate::emit_log(app, "BROWSER_EXT_CTX", "info", &payload.to_string());
+            }
+        }
         _ => return false,
     }
     true
 }
 
-/// Main-frame enhancement script for `ros-embed` (zero Tauri IPC exposed to remote pages):
+/// Main-frame enhancement & MV3 isolated-world extension script builder for `ros-embed`
+/// (zero Tauri IPC exposed to remote pages):
 /// 1. Suppresses the raw WebView Inspect menu and signals a native OS context menu via per-view nonce.
-/// 2. Routes trusted Cmd/Ctrl-click and middle-click on `<a href>` into a new Browser tab.
-/// 3. Tracks SPA `history.pushState` / `replaceState` / `popstate` / `hashchange` so the URL bar and
-///    tab title stay live without aborting active WebSockets or violating site CSP.
-const EMBED_ENHANCE_SCRIPT: &str = r#"(function(){
-  var NONCE = '__RIPLEY_NONCE__';
-  if (window.top !== window) {
-    document.addEventListener('contextmenu', function(e){ e.preventDefault(); }, true);
+/// 2. Routes trusted Cmd/Ctrl-click and middle-click on `<a href>` into a new Browser tab, and trusted
+///    wallet/SIWM URI clicks (even with `target="_blank"` or inside open Shadow DOMs) into `BROWSER_URI`.
+/// 3. Tracks SPA `history.pushState` / `replaceState` / `popstate` / `hashchange` via a serialized FIFO
+///    title-signal queue so concurrent signals never coalesce.
+/// 4. When an MV3 extension bundle (e.g. XMRadar v0.6.27) is configured, runs its MAIN-world script and
+///    executes its content script inside a lexical Isolated-World closure where `globalThis.browser` and
+///    `globalThis.chrome` are completely hidden from the untrusted web page.
+pub(crate) fn build_embed_init_script(
+    nonce: &str,
+    tab_key: &str,
+    ext_channel: &str,
+    ext_secret: &str,
+) -> String {
+    let nonce_lit = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into());
+    let tab_lit = serde_json::to_string(tab_key).unwrap_or_else(|_| "\"default\"".into());
+    let chan_lit = serde_json::to_string(ext_channel).unwrap_or_else(|_| "\"\"".into());
+    let sec_lit = serde_json::to_string(ext_secret).unwrap_or_else(|_| "\"\"".into());
+
+    let ext_snapshot = EMBED_EXT_CONFIG.lock().ok().map(|c| c.clone()).unwrap_or_default();
+
+    let mut out = format!(
+        r#"(function(){{
+  var NONCE = {nonce_lit};
+  var TAB_ID = {tab_lit};
+  var _addEL = EventTarget.prototype.addEventListener;
+  var _stopImm = Event.prototype.stopImmediatePropagation;
+  if (window.top !== window) {{
+    document.addEventListener('contextmenu', function(e){{ e.preventDefault(); }}, true);
     return;
-  }
+  }}
   if (window.__ripleyEmbedInit) return;
   window.__ripleyEmbedInit = true;
 
-  function findLink(e) {
-    var path = e.composedPath ? e.composedPath() : [e.target];
-    for (var i = 0; i < path.length; i++) {
-      var n = path[i];
-      if (n && n.tagName === 'A' && n.hasAttribute('href')) {
-        try {
-          var u = new URL(n.href, location.href);
-          if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
-        } catch (_) {}
-        return '';
-      }
-    }
-    return '';
-  }
+  var _sigQ = [];
+  var _sigBusy = false;
+  var _savedTitle = '';
+  function _drainSignals() {{
+    if (_sigQ.length === 0) {{
+      _sigBusy = false;
+      if ((document.title || '').indexOf('\u2063') !== -1) {{
+        document.title = _savedTitle;
+      }}
+      return;
+    }}
+    _sigBusy = true;
+    var cur = document.title || '';
+    var sigIdx = cur.indexOf('\u2063');
+    if (sigIdx === -1) _savedTitle = cur;
+    else if (sigIdx > 0) _savedTitle = cur.slice(0, sigIdx).trim();
+    var item = _sigQ.shift();
+    document.title = '\u2063' + item.p + ':' + NONCE + ':' + item.b;
+    setTimeout(_drainSignals, 10);
+  }}
+  function sendTitleSignal(prefix, body) {{
+    _sigQ.push({{ p: prefix, b: body }});
+    if (!_sigBusy) _drainSignals();
+  }}
+  function sendNavSignal(prefix, body) {{
+    location.href = 'ripley-embed-sig:' + NONCE + ':' + prefix + ':' + encodeURIComponent(String(body == null ? '' : body));
+  }}
 
-  function isEditable(el) {
+  function findAnchorEl(e) {{
+    var path = e.composedPath ? e.composedPath() : [e.target];
+    for (var i = 0; i < path.length; i++) {{
+      var n = path[i];
+      if (n && n.tagName === 'A' && n.hasAttribute('href')) {{
+        return n;
+      }}
+    }}
+    return null;
+  }}
+
+  function findAnchorHref(e) {{
+    var a = findAnchorEl(e);
+    return a ? String(a.getAttribute('href') || '').trim() : '';
+  }}
+
+  function findLink(e) {{
+    var raw = findAnchorHref(e);
+    if (!raw) return '';
+    try {{
+      var u = new URL(raw, location.href);
+      if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+    }} catch (_) {{}}
+    return '';
+  }}
+
+  function isNewTabTarget(a) {{
+    if (!a) return false;
+    var t = String(a.getAttribute('target') || '').trim();
+    if (!t && document.querySelector) {{
+      var baseEl = document.querySelector('base[target]');
+      if (baseEl) t = String(baseEl.getAttribute('target') || '').trim();
+    }}
+    if (!t) return false;
+    return !/^_(?:self|parent|top)$/i.test(t);
+  }}
+
+  function isEditable(el) {{
     if (!el || el.nodeType !== 1) return false;
     if (el.isContentEditable) return true;
     var tag = (el.tagName || '').toUpperCase();
     if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;
-    if (tag === 'INPUT') {
+    if (tag === 'INPUT') {{
       var t = (el.type || 'text').toLowerCase();
       return !el.readOnly && !el.disabled && !/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/.test(t);
-    }
+    }}
     return false;
-  }
+  }}
 
-  function sendTitleSignal(prefix, body) {
-    var prev = document.title || '';
-    document.title = '\u2063' + prefix + ':' + NONCE + ':' + body;
-    setTimeout(function(){
-      if ((document.title || '').indexOf('\u2063') === 0) document.title = prev;
-    }, 16);
-  }
-
-  document.addEventListener('contextmenu', function(e){
+  function onCaptureContextMenu(e) {{
     e.preventDefault();
     if (!e.isTrusted) return;
     var link = findLink(e);
     var sel = '';
-    try { sel = String(window.getSelection ? window.getSelection() : '').trim().slice(0, 600); } catch (_) {}
+    try {{ sel = String(window.getSelection ? window.getSelection() : '').trim().slice(0, 600); }} catch (_) {{}}
     var edit = isEditable(e.target);
-    sendTitleSignal('RCTX', JSON.stringify({ link: link, sel: sel, edit: edit }));
-  }, true);
+    sendNavSignal('RCTX', JSON.stringify({{ link: link, sel: sel, edit: edit }}));
+  }}
 
-  function onModifiedLinkClick(e, isAux) {
-    if (!e.isTrusted || e.defaultPrevented) return;
-    if (isAux ? e.button !== 1 : (e.button !== 0 || !(e.metaKey || e.ctrlKey))) return;
+  function onCaptureClick(e) {{
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 0) return;
+    var raw = findAnchorHref(e);
+    if (raw && /^(?:monero|bitcoin|lightning|solana|ethereum|xmr402|ripley|monero-signin):/i.test(raw)) {{
+      e.preventDefault();
+      e.stopPropagation();
+      sendNavSignal('RURI', raw);
+      return;
+    }}
+    if (e.metaKey || e.ctrlKey) {{
+      var link = findLink(e);
+      if (!link) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendNavSignal('RNEWTAB', link);
+      return;
+    }}
+    if (e.shiftKey && !e.altKey) {{
+      var winLink = findLink(e);
+      if (!winLink) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendNavSignal('RNEWWIN', winLink);
+    }}
+  }}
+
+  function onBubbleClick(e) {{
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var a = findAnchorEl(e);
+    if (!isNewTabTarget(a) || a.hasAttribute('download')) return;
+    var link = findLink(e);
+    if (!link) return;
+    e.preventDefault();
+    sendNavSignal('RNEWTAB', link);
+  }}
+
+  function onCaptureAuxClick(e) {{
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 1) return;
     var link = findLink(e);
     if (!link) return;
     e.preventDefault();
     e.stopPropagation();
-    sendTitleSignal('RNEWTAB', link);
-  }
-  document.addEventListener('click', function(e){ onModifiedLinkClick(e, false); }, true);
-  document.addEventListener('auxclick', function(e){ onModifiedLinkClick(e, true); }, true);
+    sendNavSignal('RNEWTAB', link);
+  }}
+
+  document.addEventListener('contextmenu', onCaptureContextMenu, true);
+  document.addEventListener('click', onCaptureClick, true);
+  document.addEventListener('click', onBubbleClick, false);
+  document.addEventListener('auxclick', onCaptureAuxClick, true);
+
+  if (typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.attachShadow === 'function') {{
+    var _origAttachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function(init) {{
+      var sr = _origAttachShadow.apply(this, arguments);
+      if (init && init.mode === 'closed' && sr && typeof sr.addEventListener === 'function') {{
+        sr.addEventListener('contextmenu', onCaptureContextMenu, true);
+        sr.addEventListener('click', onCaptureClick, true);
+        sr.addEventListener('click', onBubbleClick, false);
+        sr.addEventListener('auxclick', onCaptureAuxClick, true);
+      }}
+      return sr;
+    }};
+  }}
+
+  var _origWinOpen = window.open;
+  window.open = function(url, target) {{
+    if (url != null && String(url).trim() !== '') {{
+      var tgt = target == null ? '' : String(target).trim();
+      if (!tgt || !/^_(?:self|parent|top)$/i.test(tgt)) {{
+        try {{
+          var u = new URL(String(url), location.href);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {{
+            sendNavSignal('RNEWTAB', u.href);
+            return null;
+          }}
+        }} catch (_) {{}}
+      }}
+    }}
+    return _origWinOpen ? _origWinOpen.apply(this, arguments) : null;
+  }};
+
+  document.addEventListener('keydown', function(e){{
+    if (!e.isTrusted || e.defaultPrevented) return;
+    var mod = e.metaKey || e.ctrlKey;
+    if (!mod || e.altKey) return;
+    var k = String(e.key || '').toLowerCase();
+    var cmd = '';
+    if (k === 'w') cmd = e.shiftKey ? 'close-win' : 'close-tab';
+    else if (k === 't') cmd = e.shiftKey ? 'reopen-tab' : 'new-tab';
+    else if (k === 'n' && !e.shiftKey) cmd = 'new-win';
+    else if (k === 'l' && !e.shiftKey) cmd = 'focus-addr';
+    else if (k === 'r' && !e.shiftKey) cmd = 'reload';
+    else if (k === 'f' && !e.shiftKey) cmd = 'find';
+    else if (k === 'd' && !e.shiftKey) cmd = 'bookmark';
+    else if (e.key === '[' && !e.shiftKey) cmd = 'back';
+    else if (e.key === ']' && !e.shiftKey) cmd = 'forward';
+    else if (!e.shiftKey && /^[1-9]$/.test(k)) cmd = 'tab-' + k;
+    if (cmd) {{
+      e.preventDefault();
+      e.stopPropagation();
+      sendNavSignal('RKEY', cmd);
+    }}
+  }}, true);
 
   var lastHref = location.href;
   var syncScheduled = false;
-  function notifySpaRoute() {
+  function notifySpaRoute() {{
     if (syncScheduled) return;
     syncScheduled = true;
-    setTimeout(function(){
+    setTimeout(function(){{
       syncScheduled = false;
       if (location.href === lastHref) return;
       lastHref = location.href;
       var cur = document.title || '';
-      if (cur.indexOf('\u2063') === 0) return;
-      sendTitleSignal('RSPA', JSON.stringify({ url: location.href, title: cur }));
-    }, 25);
-  }
-  ['pushState', 'replaceState'].forEach(function(fn){
+      if (cur.indexOf('\u2063') === 0) cur = _savedTitle;
+      sendTitleSignal('RSPA', JSON.stringify({{ url: location.href, title: cur }}));
+    }}, 25);
+  }}
+  ['pushState', 'replaceState'].forEach(function(fn){{
     var orig = history[fn];
-    if (typeof orig === 'function') {
-      history[fn] = function(){
+    if (typeof orig === 'function') {{
+      history[fn] = function(){{
         var r = orig.apply(this, arguments);
         notifySpaRoute();
         return r;
-      };
-    }
-  });
+      }};
+    }}
+  }});
   window.addEventListener('popstate', notifySpaRoute);
   window.addEventListener('hashchange', notifySpaRoute);
-})();"#;
+"#
+    );
+
+    if ext_snapshot.enabled && !ext_snapshot.isolated_script.is_empty() {
+        let manifest_lit = if ext_snapshot.manifest_json.trim().is_empty() {
+            "\"{}\"".to_string()
+        } else {
+            serde_json::to_string(&ext_snapshot.manifest_json).unwrap_or_else(|_| "\"{}\"".into())
+        };
+        let base_lit = serde_json::to_string(&ext_snapshot.ext_base_url)
+            .unwrap_or_else(|_| "\"/extensions/xmradar/\"".into());
+        let css_lit = serde_json::to_string(&ext_snapshot.content_css)
+            .unwrap_or_else(|_| "\"\"".into());
+
+        if !ext_snapshot.x_main_script.trim().is_empty() {
+            out.push_str("\n  try {\n");
+            out.push_str(&ext_snapshot.x_main_script);
+            out.push_str("\n  } catch (_extMainErr) {}\n");
+        }
+
+        out.push_str(&format!(
+            r#"
+  (function() {{
+    var EXT_CHANNEL = {chan_lit};
+    var EXT_SECRET = {sec_lit};
+    var EXT_BASE = String({base_lit} || '/extensions/xmradar/').replace(/\/?$/, '/');
+    var CONTENT_CSS = {css_lit};
+    var MANIFEST = {{}};
+    try {{ MANIFEST = JSON.parse({manifest_lit}); }} catch (_) {{}}
+
+    var _reqSeq = 0;
+    var _chunkSeq = 0;
+    var _pending = new Map();
+    var _msgListeners = new Set();
+    var _storageListeners = {{ all: new Set(), local: new Set(), sync: new Set(), session: new Set() }};
+
+    function makeEvent(set) {{
+      return {{
+        addListener: function(fn) {{ if (typeof fn === 'function') set.add(fn); }},
+        removeListener: function(fn) {{ set.delete(fn); }},
+        hasListener: function(fn) {{ return set.has(fn); }}
+      }};
+    }}
+
+    function sendExtPayload(obj) {{
+      var raw = JSON.stringify(obj);
+      if (raw.length <= 6000) {{
+        sendTitleSignal('REXT', raw);
+        return;
+      }}
+      var cid = 'c' + (++_chunkSeq);
+      var size = 6000;
+      var total = Math.ceil(raw.length / size);
+      for (var i = 0; i < total; i++) {{
+        sendTitleSignal('REXTC', cid + ':' + i + '/' + total + ':' + raw.slice(i * size, (i + 1) * size));
+      }}
+    }}
+
+    function extRpc(method, params) {{
+      return new Promise(function(resolve, reject) {{
+        var id = 'r' + (++_reqSeq);
+        var timer = setTimeout(function() {{
+          if (_pending.delete(id)) reject(new Error(method + ' timed out'));
+        }}, 300000);
+        _pending.set(id, {{ resolve: resolve, reject: reject, timer: timer }});
+        sendExtPayload({{ kind: 'rpc', reqId: id, method: method, params: params || {{}} }});
+      }});
+    }}
+
+    _addEL.call(window, '__ripley_ext_' + EXT_CHANNEL, function(ev) {{
+      _stopImm.call(ev);
+      var d = ev && ev.detail;
+      if (!d || d.token !== EXT_SECRET || !d.msg) return;
+      var m = d.msg;
+      if (m.kind === 'reply' && m.reqId) {{
+        var p = _pending.get(m.reqId);
+        if (!p) return;
+        _pending.delete(m.reqId);
+        clearTimeout(p.timer);
+        if (m.ok) p.resolve(m.value);
+        else p.reject(new Error(m.error || 'Extension error'));
+        return;
+      }}
+      if (m.kind === 'storage-changed' && m.changes) {{
+        var area = m.area || 'local';
+        if (_storageListeners[area]) {{
+          _storageListeners[area].forEach(function(fn) {{ try {{ fn(m.changes); }} catch (_) {{}} }});
+        }}
+        _storageListeners.all.forEach(function(fn) {{ try {{ fn(m.changes, area); }} catch (_) {{}} }});
+        return;
+      }}
+      if (m.kind === 'runtime-msg') {{
+        var listeners = Array.from(_msgListeners);
+        var answered = false;
+        var finish = function(ok, val, err) {{
+          if (answered || !m.reqId) return;
+          answered = true;
+          sendExtPayload({{ kind: 'tab-reply', reqId: m.reqId, ok: ok, value: val, error: err }});
+        }};
+        for (var i = 0; i < listeners.length; i++) {{
+          try {{
+            var asyncHold = false;
+            var res = listeners[i](m.message, m.sender || {{ id: 'xmradar@ripley' }}, function(resp) {{
+              finish(true, resp);
+            }});
+            if (res === true) {{
+              asyncHold = true;
+            }} else if (res && typeof res.then === 'function') {{
+              asyncHold = true;
+              res.then(function(v) {{ finish(true, v); }}, function(e) {{ finish(false, undefined, String(e && e.message || e)); }});
+            }}
+            if (asyncHold) return;
+          }} catch (e) {{
+            finish(false, undefined, String(e && e.message || e));
+            return;
+          }}
+        }}
+        finish(true, undefined);
+      }}
+    }}, true);
+
+    function makeStorageArea(area) {{
+      return {{
+        get: function(keys) {{ return extRpc('storage.get', {{ area: area, keys: keys === undefined ? null : keys }}); }},
+        set: function(items) {{ return extRpc('storage.set', {{ area: area, items: items || {{}} }}); }},
+        remove: function(keys) {{ return extRpc('storage.remove', {{ area: area, keys: keys }}); }},
+        clear: function() {{ return extRpc('storage.clear', {{ area: area }}); }},
+        onChanged: makeEvent(_storageListeners[area])
+      }};
+    }}
+
+    var extBrowser = {{
+      runtime: {{
+        id: 'xmradar@ripley',
+        lastError: undefined,
+        getManifest: function() {{ return MANIFEST; }},
+        getURL: function(p) {{ return EXT_BASE + String(p || '').replace(/^\/+/, ''); }},
+        sendMessage: function(msg) {{ return extRpc('runtime.sendMessage', {{ message: msg, url: location.href }}); }},
+        onMessage: makeEvent(_msgListeners),
+        connect: function(info) {{
+          var noop = makeEvent(new Set());
+          return {{ name: (info && info.name) || '', postMessage: function(){{}}, disconnect: function(){{}}, onMessage: noop, onDisconnect: noop }};
+        }},
+        onConnect: makeEvent(new Set())
+      }},
+      storage: {{
+        local: makeStorageArea('local'),
+        sync: makeStorageArea('sync'),
+        session: makeStorageArea('session'),
+        onChanged: makeEvent(_storageListeners.all)
+      }},
+      i18n: {{
+        getMessage: function(k) {{ return String(k || ''); }}
+      }}
+    }};
+
+    var nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+    var cssTargetUrl = extBrowser.runtime.getURL('/content-scripts/content.css');
+    function extFetch(input, init) {{
+      var u = typeof input === 'string' ? input : (input && input.url ? String(input.url) : String(input));
+      if (u === cssTargetUrl || u.indexOf('/extensions/xmradar/content-scripts/content.css') !== -1) {{
+        return Promise.resolve(new Response(CONTENT_CSS, {{ status: 200, headers: {{ 'content-type': 'text/css; charset=utf-8' }} }}));
+      }}
+      return nativeFetch(input, init);
+    }}
+
+    var localContentSlot = undefined;
+    var isolatedGlobal = new Proxy(window, {{
+      get: function(target, prop) {{
+        if (prop === 'browser' || prop === 'chrome') return extBrowser;
+        if (prop === 'fetch') return extFetch;
+        if (prop === 'content' && localContentSlot !== undefined) return localContentSlot;
+        var desc = Reflect.getOwnPropertyDescriptor(target, prop) ||
+          Reflect.getOwnPropertyDescriptor(Object.getPrototypeOf(target) || {{}}, prop);
+        if (desc && desc.get) return desc.get.call(target);
+        var val = Reflect.get(target, prop, target);
+        if (typeof val === 'function' && !val.prototype) return val.bind(target);
+        return val;
+      }},
+      set: function(target, prop, value) {{
+        if (prop === 'content') {{
+          localContentSlot = value;
+          return true;
+        }}
+        return Reflect.set(target, prop, value, target);
+      }}
+    }});
+
+    try {{
+      (function(globalThis, browser, chrome, fetch) {{
+"#
+        ));
+        out.push_str(&ext_snapshot.isolated_script);
+        out.push_str(
+            r#"
+      })(isolatedGlobal, extBrowser, extBrowser, extFetch);
+    } catch (_extErr) {
+      try { console.error('[ripley-ext] content script error:', _extErr); } catch (_) {}
+    }
+  })();
+"#,
+        );
+    }
+
+    out.push_str("\n})();");
+    out
+}
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -1897,7 +2647,7 @@ pub async fn browser_embed_open(
     let effective_proxy =
         proxy.or_else(|| Some(crate::wallet::scanner::read_proxy_address(&app)));
     crate::tor::set_embed_tab_domain(&tab_key, parsed.host_str());
-    let embed_scope = format!("browser-embed:{tab_key}");
+    let embed_scope = embed_proxy_scope_for_tab(&tab_key);
     let proxy_url = resolve_scoped_browser_proxy(
         &app,
         &parsed,
@@ -1950,12 +2700,16 @@ pub async fn browser_embed_open(
         if let Some(wv) = app.get_webview(&ev_label) {
             let _ = wv.close();
         }
+        crate::tor::clear_embed_tab_domain(&ev_key);
+        #[cfg(target_os = "windows")]
         crate::tor::stop_webview_listener(&format!("browser-embed:{ev_key}"));
         crate::emit_log(&app, "BROWSER_TAB_HIBERNATED", "info", &ev_key);
     }
-    for other_lbl in other_labels {
-        if let Some(wv) = app.get_webview(&other_lbl) {
-            let _ = wv.hide();
+    if tab_key == "default" {
+        for other_lbl in other_labels {
+            if let Some(wv) = app.get_webview(&other_lbl) {
+                let _ = wv.hide();
+            }
         }
     }
 
@@ -1974,34 +2728,76 @@ pub async fn browser_embed_open(
     let app_new = app.clone();
     let app_title = app.clone();
     let app_dl = app.clone();
-    let nonce = {
+    let (nonce, ext_channel, ext_secret) = {
         use rand::Rng;
-        let b: [u8; 16] = rand::thread_rng().gen();
-        hex::encode(b)
+        let mut rng = rand::thread_rng();
+        let b1: [u8; 16] = rng.gen();
+        let b2: [u8; 16] = rng.gen();
+        let b3: [u8; 16] = rng.gen();
+        (hex::encode(b1), hex::encode(b2), hex::encode(b3))
     };
+    let nav_nonce = nonce.clone();
     let title_nonce = nonce.clone();
+    let tk_nav = tab_key.clone();
     let tk_new = tab_key.clone();
     let tk_title = tab_key.clone();
     let tk_dl = tab_key.clone();
     let tk_load = tab_key.clone();
     let z = zoom.unwrap_or(1.0);
+    let init_script = build_embed_init_script(&nonce, &tab_key, &ext_channel, &ext_secret);
     let mut b =
         tauri::WebviewBuilder::new(&label, tauri::WebviewUrl::External(parsed.clone()))
-            .initialization_script(EMBED_ENHANCE_SCRIPT.replace("__RIPLEY_NONCE__", &nonce))
-            .on_navigation(move |url| match embed_navigation_route(url) {
-                EmbedNav::Load => true,
-                EmbedNav::Forward(source) => {
-                    crate::emit_log(&app_nav, source, "info", url.as_str());
-                    false
+            .accept_first_mouse(true)
+            .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
+            .initialization_script(&init_script)
+            .on_navigation(move |url| {
+                if url.scheme().eq_ignore_ascii_case("ripley-embed-sig") {
+                    if let Some(sig) = parse_embed_nav_signal(url, &nav_nonce) {
+                        match sig {
+                            EmbedTitleSignal::ContextMenu(raw_json) => {
+                                popup_embed_context_menu(&app_nav, &tk_nav, &raw_json);
+                            }
+                            EmbedTitleSignal::NewTab(raw_url) => {
+                                if let Ok(u) = tauri::Url::parse(raw_url.trim()) {
+                                    emit_embed_new_tab(&app_nav, &tk_nav, &u);
+                                }
+                            }
+                            EmbedTitleSignal::NewWin(raw_url) => {
+                                if let Ok(u) = tauri::Url::parse(raw_url.trim()) {
+                                    emit_embed_new_win(&app_nav, &u);
+                                }
+                            }
+                            EmbedTitleSignal::Shortcut(cmd) => {
+                                let msg = if tk_nav == "default" {
+                                    cmd
+                                } else {
+                                    format!("@{tk_nav}|{cmd}")
+                                };
+                                crate::emit_log(&app_nav, "BROWSER_SHORTCUT", "info", &msg);
+                            }
+                            EmbedTitleSignal::Uri(raw_uri) => {
+                                crate::emit_log(&app_nav, "BROWSER_URI", "info", &raw_uri);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return false;
                 }
-                EmbedNav::Refuse => {
-                    crate::emit_log(
-                        &app_nav,
-                        "BROWSER",
-                        "warn",
-                        &format!("navigation refused ({})", url.scheme()),
-                    );
-                    false
+                match embed_navigation_route(url) {
+                    EmbedNav::Load => true,
+                    EmbedNav::Forward(source) => {
+                        crate::emit_log(&app_nav, source, "info", url.as_str());
+                        false
+                    }
+                    EmbedNav::Refuse => {
+                        crate::emit_log(
+                            &app_nav,
+                            "BROWSER",
+                            "warn",
+                            &format!("navigation refused ({})", url.scheme()),
+                        );
+                        false
+                    }
                 }
             })
             .on_new_window(move |url, _features| {
@@ -2010,9 +2806,7 @@ pub async fn browser_embed_open(
                         crate::emit_log(&app_new, "DEEP_LINK", "info", url.as_str());
                     }
                     Some("BROWSER_NEW_TAB") => {
-                        if guard_browser_target_for_tab(&app_new, &tk_new, &url).is_ok() {
-                            crate::emit_log(&app_new, "BROWSER_NEW_TAB", "info", url.as_str());
-                        }
+                        emit_embed_new_tab(&app_new, &tk_new, &url);
                     }
                     _ => {}
                 }
@@ -2025,13 +2819,55 @@ pub async fn browser_embed_open(
                     }
                     EmbedTitleSignal::NewTab(raw_url) => {
                         if let Ok(u) = tauri::Url::parse(raw_url.trim()) {
-                            if is_self_app_link(&u) {
-                                crate::emit_log(&app_title, "DEEP_LINK", "info", u.as_str());
-                            } else if matches!(u.scheme(), "http" | "https")
-                                && guard_browser_target_for_tab(&app_title, &tk_title, &u).is_ok()
-                            {
-                                crate::emit_log(&app_title, "BROWSER_NEW_TAB", "info", u.as_str());
-                            }
+                            emit_embed_new_tab(&app_title, &tk_title, &u);
+                        }
+                    }
+                    EmbedTitleSignal::NewWin(raw_url) => {
+                        if let Ok(u) = tauri::Url::parse(raw_url.trim()) {
+                            emit_embed_new_win(&app_title, &u);
+                        }
+                    }
+                    EmbedTitleSignal::Shortcut(cmd) => {
+                        let msg = if tk_title == "default" {
+                            cmd
+                        } else {
+                            format!("@{tk_title}|{cmd}")
+                        };
+                        crate::emit_log(&app_title, "BROWSER_SHORTCUT", "info", &msg);
+                    }
+                    EmbedTitleSignal::Uri(raw_uri) => {
+                        crate::emit_log(&app_title, "BROWSER_URI", "info", &raw_uri);
+                    }
+                    EmbedTitleSignal::Ext(raw_payload) => {
+                        let cur_url = EMBED_TABS
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&tk_title).map(|r| r.url.clone()))
+                            .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
+                            .unwrap_or_default();
+                        let envelope = serde_json::json!({
+                            "tabId": tk_title,
+                            "url": cur_url,
+                            "payload": raw_payload,
+                        });
+                        crate::emit_log(&app_title, "BROWSER_EXT", "info", &envelope.to_string());
+                    }
+                    EmbedTitleSignal::ExtChunk { id, idx, total, data } => {
+                        if let Some(full_payload) =
+                            reassemble_ext_chunk(&tk_title, &id, idx, total, data)
+                        {
+                            let cur_url = EMBED_TABS
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(&tk_title).map(|r| r.url.clone()))
+                                .or_else(|| EMBED_URL.lock().ok().and_then(|g| g.clone()))
+                                .unwrap_or_default();
+                            let envelope = serde_json::json!({
+                                "tabId": tk_title,
+                                "url": cur_url,
+                                "payload": full_payload,
+                            });
+                            crate::emit_log(&app_title, "BROWSER_EXT", "info", &envelope.to_string());
                         }
                     }
                     EmbedTitleSignal::Spa { url: spa_url, title: clean_title } => {
@@ -2197,12 +3033,15 @@ pub async fn browser_embed_open(
         let dir = base_dir;
         b = b.data_directory(dir);
     }
+    let has_proxy = proxy_url.is_some();
     if let Some(pu) = proxy_url {
         b = b.proxy_url(pu);
     }
     if let Some(c) = bg.as_deref().and_then(parse_rgb) {
         b = b.background_color(c);
     }
+    #[cfg(target_os = "macos")]
+    reset_macos_datastore_proxy_if_direct(&app, BROWSER_STORE_ID, has_proxy).await;
     let wv = win
         .add_child(
             b,
@@ -2223,6 +3062,8 @@ pub async fn browser_embed_open(
                 mode: created_mode.clone(),
                 url: parsed.to_string(),
                 seq,
+                ext_channel,
+                ext_secret,
             },
         );
     }
@@ -2385,15 +3226,20 @@ pub fn browser_embed_visible(
                     }
                 }
             }
-            for other_lbl in other_labels {
-                if let Some(wv) = app.get_webview(&other_lbl) {
-                    let _ = wv.hide();
+            if key == "default" {
+                for other_lbl in other_labels {
+                    if let Some(wv) = app.get_webview(&other_lbl) {
+                        let _ = wv.hide();
+                    }
                 }
             }
             if let Ok(mut g) = EMBED_ACTIVE_KEY.lock() {
                 *g = Some(key);
             }
             if let Some((m, u)) = active_mode_url {
+                if let Ok(parsed) = u.parse::<tauri::Url>() {
+                    crate::tor::set_embed_domain(parsed.host_str());
+                }
                 if let Ok(mut g) = EMBED_MODE.lock() {
                     *g = Some(m);
                 }
@@ -2448,6 +3294,8 @@ pub fn browser_embed_close(app: AppHandle, tab_id: Option<String>) -> Result<(),
         } else {
             false
         };
+        crate::tor::clear_embed_tab_domain(&key);
+        #[cfg(target_os = "windows")]
         crate::tor::stop_webview_listener(&format!("browser-embed:{key}"));
         if empty {
             crate::tor::stop_all_embed_webview_listeners();
@@ -2604,6 +3452,107 @@ pub fn browser_embed_deliver_xmr402(
     }
 }
 
+/// Configure the MV3 WebExtension content-script bundle & native context menu items injected into
+/// `ros-embed*` Browser tabs at `document_start`. Callable strictly from trusted RipleyOS views.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn browser_embed_ext_configure(
+    webview: tauri::Webview,
+    enabled: bool,
+    manifest_json: Option<String>,
+    ext_base_url: Option<String>,
+    x_main_script: Option<String>,
+    isolated_script: Option<String>,
+    content_css: Option<String>,
+    context_menus_json: Option<String>,
+) -> Result<bool, String> {
+    let url = webview.url().map_err(|e| e.to_string())?;
+    if !crate::commands::xapp::bridge_reply_caller_ok(webview.label(), &url) {
+        return Err("not allowed".into());
+    }
+    let mut cfg = EMBED_EXT_CONFIG
+        .lock()
+        .map_err(|_| "extension state unavailable".to_string())?;
+    cfg.enabled = enabled;
+    if let Some(m) = manifest_json {
+        if m.len() > 64 * 1024 {
+            return Err("manifest too large".into());
+        }
+        cfg.manifest_json = m;
+    }
+    if let Some(b) = ext_base_url {
+        if b.len() > 1024 {
+            return Err("ext_base_url too large".into());
+        }
+        cfg.ext_base_url = b;
+    }
+    if let Some(xm) = x_main_script {
+        if xm.len() > EXT_SCRIPT_MAX_BYTES {
+            return Err("x_main_script too large".into());
+        }
+        cfg.x_main_script = xm;
+    }
+    if let Some(iso) = isolated_script {
+        if iso.len() > EXT_SCRIPT_MAX_BYTES {
+            return Err("isolated_script too large".into());
+        }
+        cfg.isolated_script = iso;
+    }
+    if let Some(css) = content_css {
+        if css.len() > 512 * 1024 {
+            return Err("content_css too large".into());
+        }
+        cfg.content_css = css;
+    }
+    if let Some(menus_raw) = context_menus_json {
+        if menus_raw.len() > 32 * 1024 {
+            return Err("context_menus_json too large".into());
+        }
+        let parsed: Vec<EmbedExtMenuItem> =
+            serde_json::from_str(&menus_raw).map_err(|e| format!("bad context menus: {e}"))?;
+        cfg.context_menus = parsed.into_iter().take(16).collect();
+    }
+    Ok(true)
+}
+
+/// Deliver an MV3 extension message/reply from RipleyOS's Extension Host into the target tab's
+/// isolated-world content-script closure via its per-tab secret event channel.
+#[tauri::command]
+pub fn browser_embed_ext_send(
+    app: AppHandle,
+    webview: tauri::Webview,
+    tab_id: Option<String>,
+    message: String,
+) -> Result<bool, String> {
+    let url = webview.url().map_err(|e| e.to_string())?;
+    if !crate::commands::xapp::bridge_reply_caller_ok(webview.label(), &url) {
+        return Err("not allowed".into());
+    }
+    if message.len() > EXT_SEND_MAX_BYTES {
+        return Err("extension message too large".into());
+    }
+    let _: serde_json::Value =
+        serde_json::from_str(&message).map_err(|_| "message is not valid JSON".to_string())?;
+    let tab_key = resolve_active_or_given_tab_key(tab_id.as_deref());
+    let rec = EMBED_TABS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tab_key).cloned())
+        .ok_or_else(|| "unknown embed tab".to_string())?;
+    let Some(wv) = app.get_webview(&rec.label) else {
+        return Ok(false);
+    };
+    let ev_name_lit = serde_json::to_string(&format!("__ripley_ext_{}", rec.ext_channel))
+        .map_err(|e| e.to_string())?;
+    let tok_lit = serde_json::to_string(&rec.ext_secret).map_err(|e| e.to_string())?;
+    let msg_lit = serde_json::to_string(&message).map_err(|e| e.to_string())?;
+    let js = format!(
+        "window.dispatchEvent(new CustomEvent({ev_name_lit},{{detail:{{token:{tok_lit},msg:JSON.parse({msg_lit})}}}}))"
+    );
+    wv.eval(&js).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// Stop an in-flight navigation inside the active or specified tab webview (`window.stop()`).
 #[tauri::command]
 pub fn browser_embed_stop(app: AppHandle, tab_id: Option<String>) -> Result<(), String> {
@@ -2723,12 +3672,28 @@ fn version_gt(a: &str, b: &str) -> bool {
 mod tests {
     use super::{
         decode_fetch_body, embed_label_for_tab, embed_navigation_route, embed_new_window_route,
-        is_onion, normalize_socks5h_proxy, parse_embed_title_signal, resolve_browser_proxy,
-        resolve_fetch_route, rewrite_kyc_api_to_onion, sanitize_download_filename,
-        sanitize_embed_tab_key, target_matches_configured_origin, unique_download_path,
-        validate_agent_web_url, validate_non_onion_host, version_gt, EmbedNav, EmbedTitleSignal,
-        RosFetchReq, KYC_API_ONION,
+        embed_proxy_scope_for_tab, is_onion, normalize_socks5h_proxy, parse_embed_title_signal,
+        resolve_browser_proxy, resolve_fetch_route, rewrite_kyc_api_to_onion,
+        sanitize_download_filename, sanitize_embed_tab_key, target_matches_configured_origin,
+        unique_download_path, validate_agent_web_url, validate_non_onion_host, version_gt,
+        EmbedNav, EmbedTitleSignal, RosFetchReq, KYC_API_ONION,
     };
+
+    #[test]
+    fn shared_datastore_platforms_use_single_browser_embed_proxy_listener() {
+        let sc1 = embed_proxy_scope_for_tab("tab-alpha");
+        let sc2 = embed_proxy_scope_for_tab("tab-beta");
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(sc1, "browser-embed:tab-alpha");
+            assert_eq!(sc2, "browser-embed:tab-beta");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(sc1, "browser-embed");
+            assert_eq!(sc2, "browser-embed");
+        }
+    }
 
     #[test]
     fn custom_socks_mode_routes_onion_through_custom_not_embedded_tor() {
@@ -2910,11 +3875,91 @@ mod tests {
                 title: "Resources".into()
             }
         );
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("\u{2063}RURI:{nonce}:monero:888tNk?tx_amount=0.1"),
+                nonce
+            ),
+            EmbedTitleSignal::Uri("monero:888tNk?tx_amount=0.1".into())
+        );
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("\u{2063}RURI:{nonce}:javascript:alert(1)"),
+                nonce
+            ),
+            EmbedTitleSignal::Ignore
+        );
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("\u{2063}REXT:{nonce}:{{\"kind\":\"rpc\",\"reqId\":\"r1\"}}"),
+                nonce
+            ),
+            EmbedTitleSignal::Ext("{\"kind\":\"rpc\",\"reqId\":\"r1\"}".into())
+        );
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("\u{2063}REXTC:{nonce}:c7:0/2:hello-"),
+                nonce
+            ),
+            EmbedTitleSignal::ExtChunk {
+                id: "c7".into(),
+                idx: 0,
+                total: 2,
+                data: "hello-".into(),
+            }
+        );
+        assert_eq!(super::reassemble_ext_chunk("t1", "c7", 0, 2, "hello-".into()), None);
+        assert_eq!(
+            super::reassemble_ext_chunk("t1", "c7", 1, 2, "world".into()),
+            Some("hello-world".into())
+        );
         assert_eq!(sanitize_embed_tab_key(None), "default");
         assert_eq!(sanitize_embed_tab_key(Some("btab-12_a")), "btab-12_a");
         assert_eq!(sanitize_embed_tab_key(Some("../evil/..")), "evil");
         assert_eq!(embed_label_for_tab("default"), "ros-embed");
         assert_eq!(embed_label_for_tab("btab-1"), "ros-embed-btab-1");
+        // Page title mutations prepending unread badges during an REXT signal must never leak as a clean Title.
+        assert_eq!(
+            parse_embed_title_signal(
+                &format!("(44) \u{2063}REXT:{nonce}:{{\"kind\":\"rpc\"}}"),
+                nonce
+            ),
+            EmbedTitleSignal::Ignore
+        );
+        // Synchronous `ripley-embed-sig:<nonce>:<kind>:<percent-encoded>` navigation signals:
+        let u = |s: &str| s.parse::<tauri::Url>().unwrap();
+        assert_eq!(
+            super::parse_embed_nav_signal(
+                &u(&format!(
+                    "ripley-embed-sig:{nonce}:RNEWTAB:https%3A%2F%2Fsageswap.io%2F%3Futm_source%3Dxmr.club"
+                )),
+                nonce
+            ),
+            Some(EmbedTitleSignal::NewTab(
+                "https://sageswap.io/?utm_source=xmr.club".into()
+            ))
+        );
+        assert_eq!(
+            super::parse_embed_nav_signal(
+                &u("ripley-embed-sig:wrong:RNEWTAB:https%3A%2F%2Fsageswap.io%2F"),
+                nonce
+            ),
+            None
+        );
+        assert_eq!(
+            super::parse_embed_nav_signal(
+                &u(&format!("ripley-embed-sig:{nonce}:RURI:monero%3A888tNk%3Ftx_amount%3D0.5")),
+                nonce
+            ),
+            Some(EmbedTitleSignal::Uri("monero:888tNk?tx_amount=0.5".into()))
+        );
+        assert_eq!(
+            super::parse_embed_nav_signal(
+                &u(&format!("ripley-embed-sig:{nonce}:RKEY:close-tab")),
+                nonce
+            ),
+            Some(EmbedTitleSignal::Shortcut("close-tab".into()))
+        );
     }
 
     #[test]
@@ -3681,13 +4726,16 @@ pub async fn capture_window_png(
     use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
     use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 
-    if !(width >= 1.0 && height >= 1.0) {
+    let full_view = !label.is_empty() && width == 0.0 && height == 0.0;
+    if !full_view && !(width >= 1.0 && height >= 1.0) {
         return Err("capture rect must have a positive size".into());
     }
 
     // The main webview is labelled "main" or "ros" depending on ui_mode, so the caller is not asked
     // to know: an empty label prefers the primary ROS/main webview (using `get_webview`, NOT
     // `get_webview_window`, so capturing keeps working after child embeds `ros-embed` / `xapp` attach).
+    // An `"embed:<tabId>"` label resolves to that Browser tab's child `WKWebView` (or `ros-embed`),
+    // and any other non-empty label resolves directly via `app.get_webview(&label)`.
     let win = if label.is_empty() {
         app.get_webview("ros")
             .or_else(|| app.get_webview("main"))
@@ -3697,6 +4745,16 @@ pub async fn capture_window_png(
                 wins.into_iter().map(|(_, w)| w).next()
             })
             .ok_or_else(|| "no webview window to capture".to_string())?
+    } else if let Some(raw_tk) = label.strip_prefix("embed:") {
+        let tk = sanitize_embed_tab_key(Some(raw_tk));
+        let target_lbl = EMBED_TABS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&tk).map(|r| r.label.clone()))
+            .unwrap_or_else(|| embed_label_for_tab(&tk));
+        app.get_webview(&target_lbl)
+            .or_else(|| app.get_webview(EMBED_LABEL))
+            .ok_or_else(|| format!("no embedded browser webview '{target_lbl}'"))?
     } else {
         app.get_webview(&label)
             .ok_or_else(|| format!("no webview window '{label}'"))?
@@ -3719,8 +4777,10 @@ pub async fn capture_window_png(
             }
         };
         let cfg = unsafe { WKSnapshotConfiguration::new(mtm) };
-        unsafe {
-            cfg.setRect(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
+        if !full_view {
+            unsafe {
+                cfg.setRect(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
+            }
         }
 
         let tx2 = tx.clone();

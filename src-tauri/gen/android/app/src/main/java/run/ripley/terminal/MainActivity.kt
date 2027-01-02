@@ -1296,7 +1296,7 @@ class MainActivity : TauriActivity() {
         if (req.length > 16384) return Promise.reject(new Error('request too large'));
         var id = nextId++;
         return new Promise(function(resolve, reject) {
-          var t = setTimeout(function() { pending.delete(id); reject(new Error('RipleyOS didn’t answer')); }, 20000);
+          var t = setTimeout(function() { pending.delete(id); reject(new Error('RipleyOS didn’t answer')); }, 300000);
           pending.set(id, { resolve: resolve, reject: reject, t: t });
           try { window.__RipleyXBridge.post(String(id), req); }
           catch (e) { pending.delete(id); clearTimeout(t); reject(e); }

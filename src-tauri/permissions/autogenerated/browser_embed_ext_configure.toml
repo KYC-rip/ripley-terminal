@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-embed-ext-configure"
+description = "Enables the browser_embed_ext_configure command without any pre-configured scope."
+commands.allow = ["browser_embed_ext_configure"]
+
+[[permission]]
+identifier = "deny-browser-embed-ext-configure"
+description = "Denies the browser_embed_ext_configure command without any pre-configured scope."
+commands.deny = ["browser_embed_ext_configure"]

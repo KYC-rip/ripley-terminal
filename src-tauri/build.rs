@@ -88,6 +88,7 @@ const APP_COMMANDS: &[&str] = &[
     "ros_native_fetch",
     // RipleyOS windows only (granted in ros_local / ros_remote): the binary-safe fetch, the
     // shell version for the Feedback app, and the rev-addressed wallpaper file store.
+    "android_renderer_ready",
     "ros_native_fetch_bytes",
     "app_version",
     // Desktop reduced-motion probe for the ROS windows (goal #597; gsettings/gdbus, fixed argv).
@@ -108,6 +109,8 @@ const APP_COMMANDS: &[&str] = &[
     "browser_embed_clear_data",
     "browser_embed_close",
     "browser_embed_deliver_xmr402",
+    "browser_embed_ext_configure",
+    "browser_embed_ext_send",
     "xapp_open",
     "xapp_bounds",
     "xapp_navigate",
@@ -337,6 +340,8 @@ const ANDROID_COMMANDS: &[&str] = &[
     "browser_embed_clear_data",
     "browser_embed_close",
     "browser_embed_deliver_xmr402",
+    "browser_embed_ext_configure",
+    "browser_embed_ext_send",
     // Built-in X App Overlay & XMRadar Bridge
     "xapp_open",
     "xapp_bounds",

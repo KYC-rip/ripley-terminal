@@ -51,7 +51,21 @@ pub async fn tor_circuit(state: State<'_, TorState>) -> Result<serde_json::Value
 
 #[tauri::command]
 pub async fn restart_tor(app: AppHandle, state: State<'_, TorState>) -> Result<String, String> {
+    crate::emit_log(&app, "Tor", "info", "🧅 Restarting Tor...");
     state.disconnect().await;
-    state.connect(&app).await?;
-    Ok("Tor connected".to_string())
+    match state.connect(&app).await {
+        Ok(()) => {
+            crate::emit_log(
+                &app,
+                "Tor",
+                "success",
+                "🧅 Tor reconnected — circuits refreshed",
+            );
+            Ok("Tor connected".to_string())
+        }
+        Err(e) => {
+            crate::emit_log(&app, "Tor", "error", &format!("❌ Tor restart failed: {e}"));
+            Err(e)
+        }
+    }
 }

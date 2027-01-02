@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-embed-ext-send"
+description = "Enables the browser_embed_ext_send command without any pre-configured scope."
+commands.allow = ["browser_embed_ext_send"]
+
+[[permission]]
+identifier = "deny-browser-embed-ext-send"
+description = "Denies the browser_embed_ext_send command without any pre-configured scope."
+commands.deny = ["browser_embed_ext_send"]

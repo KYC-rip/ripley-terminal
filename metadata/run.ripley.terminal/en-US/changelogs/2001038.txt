@@ -1,0 +1,5 @@
+Ripley Terminal v2.1.38
+
+- Tor & .onion: auto-recover disabled Arti guard sets, unblock http://*.onion in macOS & Android WebViews, share Browser data-store proxy across tabs, and replay boot logs into Console
+- Browser & X: bundled XMRadar v0.6.27 MV3 extension with "Always allow" signing, quoted-post screenshots, omnibox autocomplete, Cmd+W tab close, and standalone X PWA
+- Linux Subsystem: instant offline Alpine & Privacy Toolbox on Desktop + multi-circuit Tor fallback

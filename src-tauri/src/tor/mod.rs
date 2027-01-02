@@ -11,9 +11,9 @@ use zeroize::Zeroizing;
 mod socks;
 #[allow(unused_imports)]
 pub use socks::{
-    auth_socks_port, is_tor_ready, set_browser_win_domain, set_embed_domain, set_embed_tab_domain,
-    socks_port, stop_all_embed_webview_listeners, stop_all_listeners as stop_all_socks_listeners,
-    stop_webview_listener, webview_socks_port,
+    auth_socks_port, clear_embed_tab_domain, is_tor_ready, set_browser_win_domain,
+    set_embed_domain, set_embed_tab_domain, socks_port, stop_all_embed_webview_listeners,
+    stop_all_listeners as stop_all_socks_listeners, stop_webview_listener, webview_socks_port,
 };
 mod transport;
 pub use transport::{
@@ -24,7 +24,8 @@ pub use transport::{
 #[allow(unused_imports)]
 pub use transport::{
     parse_url, socks_get, socks_get_capped, socks_get_with_headers, tor_get, tor_get_capped,
-    tor_get_with_headers, tor_http, tor_request_full, tor_request_with_headers,
+    tor_get_with_headers, tor_http, tor_request_full, tor_request_full_with_timeout,
+    tor_request_with_headers,
 };
 
 /// Maximum number of domain/scope-isolated `TorClient` handles cached in the LRU pool.
@@ -235,6 +236,11 @@ impl TorState {
                 TorClientConfig::default()
             };
 
+            // Recover from mass-disabled guard sets (`TooManyIndeterminateFailures` across
+            // >=75% of sampled guards or <3 usable guards left after transient offline/VPN
+            // disruptions) BEFORE Arti loads `guards.json` into `tor-guardmgr`.
+            maybe_heal_arti_guards(app, portable);
+
             // Fresh UNBOOTSTRAPPED client each attempt so we can stream progress
             // to the UI (first run can take 30-120s).
             let client = match TorClient::with_runtime(runtime.clone())
@@ -260,6 +266,7 @@ impl TorState {
             let app_clone = app.clone();
             let progress = tokio::spawn(async move {
                 use futures::StreamExt;
+                let mut last_logged_milestone: u8 = 0;
                 while let Some(status) = events.next().await {
                     let percent = (status.as_frac() * 100.0).round() as u8;
                     {
@@ -269,6 +276,16 @@ impl TorState {
                         }
                     }
                     emit_tor_status(&app_clone, "bootstrapping", Some(percent), None);
+                    let milestone = (percent / 25) * 25;
+                    if (25..100).contains(&milestone) && milestone > last_logged_milestone {
+                        last_logged_milestone = milestone;
+                        crate::emit_log(
+                            &app_clone,
+                            "Tor",
+                            "info",
+                            &format!("🧅 Tor bootstrap {percent}%…"),
+                        );
+                    }
                     if status.ready_for_traffic() {
                         break;
                     }
@@ -444,6 +461,154 @@ impl TorState {
     }
 }
 
+/// Inspect an Arti `guards.json` document and clear `"disabled"` flags ONLY when a
+/// guard set is exhausted by mass indeterminate failures (`usable < 3` or `>= 75%`
+/// of sampled guards disabled). Preserves all sampled guard identities and `confirmed`
+/// guard pinning so normal Tor guard-rotation resistance remains intact.
+pub(crate) fn heal_exhausted_guards_json(raw: &str) -> Option<(String, usize, usize)> {
+    let mut root: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let sets = root.as_object_mut()?;
+    let mut healed_total = 0usize;
+    let mut affected_set_total = 0usize;
+
+    for (_set_name, set_val) in sets.iter_mut() {
+        let Some(guards) = set_val
+            .as_object_mut()
+            .and_then(|o| o.get_mut("guards"))
+            .and_then(|g| g.as_array_mut())
+        else {
+            continue;
+        };
+        let set_total = guards.len();
+        if set_total == 0 {
+            continue;
+        }
+        let mut set_disabled = 0usize;
+        let mut set_usable = 0usize;
+        for g in guards.iter() {
+            let is_disabled = g.get("disabled").is_some_and(|v| !v.is_null());
+            let is_unlisted = g.get("unlisted_since").is_some_and(|v| !v.is_null());
+            if is_disabled {
+                set_disabled += 1;
+            }
+            if !is_disabled && !is_unlisted {
+                set_usable += 1;
+            }
+        }
+        if set_disabled > 0 && (set_usable < 3 || set_disabled * 4 >= set_total * 3) {
+            let mut cleared_in_set = 0usize;
+            for g in guards.iter_mut() {
+                if let Some(obj) = g.as_object_mut() {
+                    if obj.get("disabled").is_some_and(|v| !v.is_null()) {
+                        obj.remove("disabled");
+                        cleared_in_set += 1;
+                    }
+                }
+            }
+            if cleared_in_set > 0 {
+                healed_total += cleared_in_set;
+                affected_set_total += set_total;
+            }
+        }
+    }
+
+    if healed_total == 0 {
+        return None;
+    }
+    let out = serde_json::to_string_pretty(&root).ok()?;
+    Some((out, healed_total, affected_set_total))
+}
+
+fn arti_guards_candidate_paths(app: &AppHandle, portable: bool) -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "android")]
+    let base_opt = {
+        use tauri::Manager;
+        let _ = portable;
+        app.path().app_data_dir().ok().map(|d| d.join("arti-state"))
+    };
+    #[cfg(not(target_os = "android"))]
+    let base_opt = {
+        let _ = app;
+        if portable {
+            crate::paths::arti_state_dir()
+        } else {
+            directories::ProjectDirs::from("org", "torproject", "Arti")
+                .map(|p| p.data_local_dir().to_path_buf())
+        }
+    };
+    match base_opt {
+        Some(base) => vec![
+            base.join("state").join("guards.json"),
+            base.join("guards.json"),
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn write_healed_guards_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular guards.json",
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing guards.json parent")
+    })?;
+    let tmp = parent.join(format!("guards.json.heal-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn maybe_heal_arti_guards(app: &AppHandle, portable: bool) {
+    for path in arti_guards_candidate_paths(app, portable) {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some((patched, healed, total)) = heal_exhausted_guards_json(&raw) else {
+            continue;
+        };
+        match write_healed_guards_atomic(&path, &patched) {
+            Ok(()) => {
+                crate::emit_log(
+                    app,
+                    "Tor",
+                    "info",
+                    &format!(
+                        "🧅 Recovered {healed}/{total} disabled Tor guards after transient network disruption"
+                    ),
+                );
+            }
+            Err(e) => {
+                log::warn!("[tor] failed to write healed guards.json: {e}");
+            }
+        }
+    }
+}
+
 fn is_permission_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("mistrust")
@@ -609,5 +774,74 @@ mod tor_portable_tests {
             assert!(perm, "real Arti fs-mistrust error must be classified permanent; got: {msg}");
             assert!(msg.contains("LUKS2/ext4"));
         }
+    }
+
+    #[test]
+    fn heals_mass_disabled_arti_guards_while_preserving_pinned_identities() {
+        let mut guards = Vec::new();
+        for i in 0..60 {
+            guards.push(serde_json::json!({
+                "id": {
+                    "ed25519": format!("ed-key-{i}"),
+                    "rsa": format!("{i:040x}"),
+                },
+                "orports": [format!("192.0.2.{}:443", (i % 200) + 1)],
+                "added_at": "2026-03-13T14:33:10Z",
+                "disabled": {
+                    "type": "TooManyIndeterminateFailures",
+                    "failure_ratio": 1.0,
+                    "threshold_ratio": 0.7,
+                },
+                "confirmed_at": "2026-06-06T05:21:50Z",
+                "unlisted_since": if i < 17 { serde_json::json!("2026-10-01T00:00:00Z") } else { serde_json::Value::Null },
+            }));
+        }
+        let doc = serde_json::json!({
+            "default": {
+                "guards": guards,
+                "confirmed": [{"ed25519": "ed-key-0", "rsa": format!("{:040x}", 0)}],
+            },
+            "restricted": {
+                "guards": [],
+                "confirmed": [],
+            }
+        });
+        let raw = serde_json::to_string(&doc).unwrap();
+        let (healed_json, healed, total) =
+            super::heal_exhausted_guards_json(&raw).expect("60/60 disabled guards must heal");
+        assert_eq!(healed, 60);
+        assert_eq!(total, 60);
+
+        let parsed: serde_json::Value = serde_json::from_str(&healed_json).unwrap();
+        let after = parsed["default"]["guards"].as_array().unwrap();
+        assert_eq!(after.len(), 60);
+        assert!(after.iter().all(|g| g.get("disabled").is_none()));
+        assert_eq!(after[0]["id"]["ed25519"], "ed-key-0");
+        assert_eq!(parsed["default"]["confirmed"].as_array().unwrap().len(), 1);
+        // Re-running on already healed JSON is a no-op.
+        assert!(super::heal_exhausted_guards_json(&healed_json).is_none());
+    }
+
+    #[test]
+    fn leaves_healthy_guard_sample_untouched() {
+        let mut guards = Vec::new();
+        for i in 0..20 {
+            guards.push(serde_json::json!({
+                "id": { "ed25519": format!("ed-{i}") },
+                "orports": ["198.51.100.1:443"],
+                "disabled": if i < 2 {
+                    serde_json::json!({"type": "TooManyIndeterminateFailures"})
+                } else {
+                    serde_json::Value::Null
+                },
+                "unlisted_since": serde_json::Value::Null,
+            }));
+        }
+        let doc = serde_json::json!({ "default": { "guards": guards, "confirmed": [] } });
+        let raw = serde_json::to_string(&doc).unwrap();
+        assert!(
+            super::heal_exhausted_guards_json(&raw).is_none(),
+            "2/20 disabled guards with 18 usable must NOT be modified"
+        );
     }
 }

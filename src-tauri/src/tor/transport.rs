@@ -674,6 +674,19 @@ pub async fn tor_request_full(
     extra_headers: &[(String, String)],
     limit: Option<usize>,
 ) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
+    tor_request_full_with_timeout(tor, method, url, body, extra_headers, limit, TOR_REQUEST_TIMEOUT)
+        .await
+}
+
+pub async fn tor_request_full_with_timeout(
+    tor: &TorClient<PreferredRuntime>,
+    method: Method,
+    url: &str,
+    body: Vec<u8>,
+    extra_headers: &[(String, String)],
+    limit: Option<usize>,
+    timeout: Duration,
+) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
     let (https, host, port, path) = parse_url(url)?;
     let request = build_tor_web_request(method, &host, &path, body, extra_headers)?;
     let exchange = async {
@@ -693,7 +706,7 @@ pub async fn tor_request_full(
             http_over_stream_full(stream, request, limit).await
         }
     };
-    tokio::time::timeout(TOR_REQUEST_TIMEOUT, exchange)
+    tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| format!("Tor request to {host} timed out"))?
 }

@@ -14,5 +14,8 @@
         "android-terminal"
       ]
     }
+  },
+  "bundle": {
+    "resources": null
   }
 }

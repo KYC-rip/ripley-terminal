@@ -65,6 +65,20 @@ base-uri 'none'; \
 form-action 'self'; \
 frame-ancestors 'none'";
 
+const MOBILE_EXT_CSP: &str = "default-src 'self'; \
+script-src 'self' 'wasm-unsafe-eval'; \
+worker-src 'self' blob:; \
+style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob: https: asset: http://asset.localhost https://asset.localhost; \
+font-src 'self' data:; \
+connect-src 'self' data: blob: ipc: http://ipc.localhost https://ipc.localhost https: wss:; \
+media-src 'self' data: blob: https:; \
+frame-src 'self' https:; \
+object-src 'none'; \
+base-uri 'none'; \
+form-action 'self'; \
+frame-ancestors 'self'";
+
 static ANDROID_APP: OnceLock<AppHandle> = OnceLock::new();
 static ANDROID_FOREGROUND: AtomicBool = AtomicBool::new(true);
 
@@ -72,6 +86,9 @@ pub(crate) fn is_app_foreground() -> bool {
     ANDROID_FOREGROUND.load(Ordering::SeqCst)
 }
 static RENDERER_READY: AtomicBool = AtomicBool::new(false);
+static BOOT_LOGS: std::sync::LazyLock<
+    Mutex<std::collections::VecDeque<(String, String, String)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::with_capacity(64)));
 static PENDING_SOLO_BOOT: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_DEEP_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PENDING_SHARE_INBOX: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -107,11 +124,34 @@ async fn run_native_io(app: &AppHandle, method: &str, args: Value) -> Result<Val
     .map_err(|_| "Android IO worker failed".to_string())?
 }
 
+fn is_console_log_source(source: &str) -> bool {
+    !matches!(
+        source,
+        "SYNC_DATA"
+            | "TOR_STATUS"
+            | "BALANCE_DATA"
+            | "WALLET_STATE"
+            | "PROXY_STATUS"
+            | "SHORTCUT"
+            | "DEEP_LINK"
+            | "SHARE_INBOX"
+    ) && !source.starts_with("BROWSER_")
+        && !source.starts_with("XAPP_")
+}
+
 /// Shared log/event emitter — identical signature to `desktop.rs` so all shared
 /// wallet, scanner, Tor, and updater modules compile unchanged.
 pub fn emit_log(app: &AppHandle, source: &str, level: &str, message: &str) {
     if source != "SYNC_DATA" && source != "TOR_STATUS" && source != "BALANCE_DATA" {
         println!("[{source}/{level}] {message}");
+    }
+    if !RENDERER_READY.load(Ordering::Acquire) && is_console_log_source(source) {
+        if let Ok(mut q) = BOOT_LOGS.lock() {
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back((source.to_string(), level.to_string(), message.to_string()));
+        }
     }
     let _ = app.emit(
         "core-log",
@@ -681,6 +721,20 @@ fn android_runtime_status(webview: WebviewWindow) -> Result<RuntimeStatus, Strin
 fn android_renderer_ready(app: AppHandle, webview: WebviewWindow) -> Result<(), String> {
     require_local(&webview)?;
     RENDERER_READY.store(true, Ordering::SeqCst);
+    let boot_logs: Vec<(String, String, String)> = BOOT_LOGS
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default();
+    for (source, level, message) in boot_logs {
+        let _ = app.emit(
+            "core-log",
+            json!({
+                "source": source,
+                "level": level,
+                "message": message,
+            }),
+        );
+    }
     let drained: Vec<String> = PENDING_DEEP_LINKS
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
@@ -1372,6 +1426,32 @@ async fn browser_embed_deliver_xmr402(_txid: String, _proof: String) -> Result<(
     Err("Embedded XMR402 auto-delivery is not yet supported on Android — copy the proof manually".into())
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn browser_embed_ext_configure(
+    webview: WebviewWindow,
+    _enabled: bool,
+    _manifest_json: Option<String>,
+    _ext_base_url: Option<String>,
+    _x_main_script: Option<String>,
+    _isolated_script: Option<String>,
+    _content_css: Option<String>,
+    _context_menus_json: Option<String>,
+) -> Result<bool, String> {
+    require_local(&webview)?;
+    Ok(false)
+}
+
+#[tauri::command]
+async fn browser_embed_ext_send(
+    webview: WebviewWindow,
+    _tab_id: Option<String>,
+    _message: String,
+) -> Result<bool, String> {
+    require_local(&webview)?;
+    Ok(false)
+}
+
 // ── Built-in X App Overlay Commands (with XMRadar document-start script + bridge) ──
 
 fn is_x_host(host: &str) -> bool {
@@ -1770,10 +1850,15 @@ pub fn run() {
                 }
             };
             let cache_control = cache_control_for(&path);
+            let csp = if path.trim_start_matches('/').starts_with("extensions/") {
+                MOBILE_EXT_CSP
+            } else {
+                MOBILE_CSP
+            };
             tauri::http::Response::builder()
                 .status(status)
                 .header("Content-Type", mime)
-                .header("Content-Security-Policy", MOBILE_CSP)
+                .header("Content-Security-Policy", csp)
                 .header("Cache-Control", cache_control)
                 .body(body.to_vec())
                 .unwrap()
@@ -2026,6 +2111,8 @@ pub fn run() {
             browser_embed_clear_data,
             browser_embed_close,
             browser_embed_deliver_xmr402,
+            browser_embed_ext_configure,
+            browser_embed_ext_send,
             // Built-in X App Overlay & XMRadar Bridge
             xapp_open,
             xapp_bounds,

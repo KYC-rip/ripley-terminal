@@ -114,6 +114,15 @@ pub fn set_embed_tab_domain(tab_key: &str, host: Option<&str>) {
     }
 }
 
+/// Remove a closed or evicted Browser tab's domain entry without clearing the shared
+/// `EMBED_DOMAIN` used by remaining active tabs on the shared WebView data store.
+pub fn clear_embed_tab_domain(tab_key: &str) {
+    let clean_key = sanitize_scope(tab_key);
+    if let Ok(mut map) = EMBED_TAB_DOMAINS.lock() {
+        map.remove(&clean_key);
+    }
+}
+
 /// Record the active top-level domain for the standalone native Browser window.
 pub fn set_browser_win_domain(host: Option<&str>) {
     if let Ok(mut g) = WIN_BROWSER_DOMAIN.lock() {

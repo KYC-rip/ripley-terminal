@@ -30,6 +30,26 @@ const ROS_REMOTE_URL: &str = "https://app.ros.rip";
 /// `ROS_URL` still overrides both defaults.
 const ROS_DEV_URL: &str = "http://localhost:5174";
 
+static RENDERER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BOOT_LOGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<(String, String, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+
+fn is_console_log_source(source: &str) -> bool {
+    !matches!(
+        source,
+        "SYNC_DATA"
+            | "TOR_STATUS"
+            | "BALANCE_DATA"
+            | "WALLET_STATE"
+            | "PROXY_STATUS"
+            | "SHORTCUT"
+            | "DEEP_LINK"
+            | "SHARE_INBOX"
+    ) && !source.starts_with("BROWSER_")
+        && !source.starts_with("XAPP_")
+}
+
 /// Emit a log event to the frontend console (same format as Electron's core-log).
 pub fn emit_log(app: &AppHandle, source: &str, level: &str, message: &str) {
     // Mirror app-console logs to stdout so they're visible when running headless /
@@ -37,6 +57,14 @@ pub fn emit_log(app: &AppHandle, source: &str, level: &str, message: &str) {
     // the high-frequency SYNC_DATA/TOR_STATUS machine channels to avoid spam.
     if source != "SYNC_DATA" && source != "TOR_STATUS" && source != "BALANCE_DATA" {
         println!("[{}/{}] {}", source, level, message);
+    }
+    if !RENDERER_READY.load(std::sync::atomic::Ordering::Acquire) && is_console_log_source(source) {
+        if let Ok(mut q) = BOOT_LOGS.lock() {
+            if q.len() >= 64 {
+                q.pop_front();
+            }
+            q.push_back((source.to_string(), level.to_string(), message.to_string()));
+        }
     }
     let _ = app.emit(
         "core-log",
@@ -46,6 +74,26 @@ pub fn emit_log(app: &AppHandle, source: &str, level: &str, message: &str) {
             "message": message,
         }),
     );
+}
+
+/// Replay early startup logs (such as warm-cached Tor bootstrap) once RipleyOS's
+/// `core-log` listener has attached (`android_renderer_ready`).
+pub(crate) fn flush_boot_logs(app: &AppHandle) {
+    RENDERER_READY.store(true, std::sync::atomic::Ordering::Release);
+    let drained: Vec<(String, String, String)> = BOOT_LOGS
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default();
+    for (source, level, message) in drained {
+        let _ = app.emit(
+            "core-log",
+            serde_json::json!({
+                "source": source,
+                "level": level,
+                "message": message,
+            }),
+        );
+    }
 }
 
 /// Push a balance update to the frontend (piconero). Piggybacked on core-log with
@@ -81,6 +129,58 @@ pub fn emit_sync_status(
         "level": "info",
         "message": format!("{}|{}|{}|{:.1}|{}|{}", status, height, daemon_height, percent, node_label, scan_start),
     }));
+}
+
+/// Serve bundled desktop Linux runtime images (`unkernel.wasm`, `alpine.erofs`,
+/// `toolbox.erofs.00`..`05`) directly from `resource_dir()/linux/` on demand so
+/// `RosBundle` never holds 35 MiB of VM images in startup RAM, while Desktop boots
+/// Alpine & Privacy Toolbox offline in <300ms (still SHA-256 & Ed25519 verified in JS).
+fn resolve_bundled_linux_asset(
+    app: &AppHandle,
+    uri: &str,
+) -> Option<updater::protocol::RosResponse> {
+    let clean = uri.split(['?', '#']).next().unwrap_or("");
+    let rel = clean
+        .strip_prefix("ros://localhost/")
+        .or_else(|| clean.strip_prefix("ros://local/"))
+        .or_else(|| clean.strip_prefix("http://ros.localhost/"))
+        .or_else(|| clean.strip_prefix("https://ros.localhost/"))?;
+    let leaf = rel.trim_start_matches('/').strip_prefix("linux/")?;
+    if leaf.is_empty()
+        || leaf.starts_with('.')
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains("..")
+        || !leaf
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let is_wasm = leaf.ends_with(".wasm");
+    let is_erofs = leaf.ends_with(".erofs")
+        || leaf
+            .rsplit_once(".erofs.")
+            .is_some_and(|(_, ext)| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_digit()));
+    if !is_wasm && !is_erofs {
+        return None;
+    }
+    let path = app.path().resource_dir().ok()?.join("linux").join(leaf);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 32 * 1024 * 1024
+    {
+        return None;
+    }
+    let body = std::fs::read(&path).ok()?;
+    Some(updater::protocol::RosResponse {
+        status: 200,
+        content_type: if is_wasm {
+            "application/wasm"
+        } else {
+            "application/octet-stream"
+        },
+        body: bytes::Bytes::from(body),
+    })
 }
 
 pub(crate) fn is_app_foreground() -> bool {
@@ -307,7 +407,7 @@ pub fn run() {
         // Tauri injects its config CSP into a manually-registered scheme.
         .register_uri_scheme_protocol("ros", |ctx, request| {
             let uri = request.uri().to_string();
-            let resp = match ctx
+            let mut resp = match ctx
                 .app_handle()
                 .try_state::<std::sync::Arc<updater::BundleSlot>>()
                 .and_then(|slot| slot.get_timeout(std::time::Duration::from_secs(30)))
@@ -319,12 +419,17 @@ pub fn run() {
                     body: bytes::Bytes::from_static(b"ROS bundle not loaded"),
                 },
             };
+            if resp.status == 404 {
+                if let Some(linux_resp) = resolve_bundled_linux_asset(ctx.app_handle(), &uri) {
+                    resp = linux_resp;
+                }
+            }
             let mut builder = tauri::http::Response::builder()
                 .status(resp.status)
                 .header(tauri::http::header::CONTENT_TYPE, resp.content_type);
             if resp.content_type == "text/html" {
                 builder = builder
-                    .header("Content-Security-Policy", updater::protocol::ROS_CSP);
+                    .header("Content-Security-Policy", updater::protocol::csp_for_uri(&uri));
             }
             builder
                 .body(std::borrow::Cow::<'static, [u8]>::Owned(resp.body.to_vec()))
@@ -732,6 +837,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::system::android_renderer_ready,
             commands::system::clipboard_write_image,
             commands::system::app_version,
             commands::system::get_desktop_reduced_motion,
@@ -833,6 +939,8 @@ pub fn run() {
             commands::system::browser_embed_clear_data,
             commands::system::browser_embed_close,
             commands::system::browser_embed_deliver_xmr402,
+            commands::system::browser_embed_ext_configure,
+            commands::system::browser_embed_ext_send,
             commands::xapp::xapp_open,
             commands::xapp::xapp_bounds,
             commands::xapp::xapp_navigate,
@@ -1144,6 +1252,7 @@ mod ipc_manifest_tests {
     #[test]
     fn ros_only_commands_are_granted_to_both_ros_windows() {
         let ros_only = [
+            "allow-android-renderer-ready",
             "allow-ros-native-fetch-bytes",
             "allow-app-version",
             "allow-get-desktop-reduced-motion",

@@ -27,10 +27,44 @@ img-src 'self' data: blob: https:; \
 font-src 'self' data:; \
 connect-src 'self' ipc: http://ipc.localhost https: wss:; \
 media-src 'self' data: blob:; \
+frame-src 'self' https:; \
 object-src 'none'; \
 base-uri 'none'; \
 form-action 'self'; \
 frame-ancestors 'none'";
+
+/// CSP for bundled MV3 WebExtension UI pages (`ros://local/extensions/...`), allowing
+/// same-origin framing inside RipleyOS's Browser popup, sidepanel, and extension tabs
+/// while still denying any external framing.
+pub const ROS_EXT_CSP: &str = "default-src 'self'; \
+script-src 'self' 'wasm-unsafe-eval'; \
+worker-src 'self' blob:; \
+style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob: https:; \
+font-src 'self' data:; \
+connect-src 'self' data: blob: ipc: http://ipc.localhost https: wss:; \
+media-src 'self' data: blob:; \
+frame-src 'self' https:; \
+object-src 'none'; \
+base-uri 'none'; \
+form-action 'self'; \
+frame-ancestors 'self'";
+
+/// Select `ROS_EXT_CSP` strictly for `/extensions/...` bundle paths and `ROS_CSP` everywhere else.
+pub fn csp_for_uri(uri: &str) -> &'static str {
+    let clean = uri.split(['?', '#']).next().unwrap_or("");
+    let path = clean
+        .strip_prefix("ros://localhost/")
+        .or_else(|| clean.strip_prefix("ros://local/"))
+        .or_else(|| clean.strip_prefix("http://ros.localhost/"))
+        .or_else(|| clean.strip_prefix("https://ros.localhost/"))
+        .unwrap_or(clean);
+    if path.starts_with("/extensions/") || path.starts_with("extensions/") {
+        ROS_EXT_CSP
+    } else {
+        ROS_CSP
+    }
+}
 
 /// An in-memory, verified ROS UI bundle. Built once at launch, then read-only.
 /// Bodies are `Bytes` so a per-request clone is a refcount bump, not a copy of the
@@ -289,5 +323,14 @@ mod tests {
         assert!(ROS_CSP.contains("worker-src 'self'"));
         assert!(!ROS_CSP.contains("script-src 'self' 'unsafe-inline'"));
         assert!(!ROS_CSP.contains("script-src https:"));
+    }
+
+    #[test]
+    fn csp_for_uri_allows_same_origin_framing_only_under_extensions() {
+        assert_eq!(csp_for_uri("ros://local/index.html"), ROS_CSP);
+        assert_eq!(csp_for_uri("ros://local/browser.html"), ROS_CSP);
+        assert_eq!(csp_for_uri("ros://local/extensions/xmradar/popup.html"), ROS_EXT_CSP);
+        assert_eq!(csp_for_uri("ros://localhost/extensions/xmradar/sidepanel.html?tab=1"), ROS_EXT_CSP);
+        assert!(ROS_EXT_CSP.contains("frame-ancestors 'self'"));
     }
 }

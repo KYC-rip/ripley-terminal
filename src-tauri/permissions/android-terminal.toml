@@ -130,6 +130,8 @@ commands.allow = [
   "browser_embed_clear_data",
   "browser_embed_close",
   "browser_embed_deliver_xmr402",
+  "browser_embed_ext_configure",
+  "browser_embed_ext_send",
   "xapp_open",
   "xapp_bounds",
   "xapp_navigate",

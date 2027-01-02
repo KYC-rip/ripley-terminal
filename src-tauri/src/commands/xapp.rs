@@ -34,8 +34,8 @@ static XAPP_LAST_X: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(Non
 // waiting for RipleyOS's answer, by id. Bounded: request size, answer size, how many at once, how long.
 const BRIDGE_MAX_REQUEST: usize = 16 * 1024;
 const BRIDGE_MAX_ANSWER: usize = 64 * 1024;
-const BRIDGE_MAX_IN_FLIGHT: usize = 8;
-const BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const BRIDGE_MAX_IN_FLIGHT: usize = 32;
+const BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Ripley's settings pushed into X's page (`xapp_push`).
 const PUSH_MAX: usize = 64 * 1024;
 static BRIDGE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -187,16 +187,17 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Main-frame only: an external link clicked in X (not a new tab) is sent to the Browser
-/// instead of replacing X. X links, payment URIs and anything modified (ctrl / meta → new
-/// window, handled by on_new_window) are left alone.
+/// Main-frame only: an external link clicked in X (including target=_blank / Cmd+Click / middle-click /
+/// window.open link cards, which WKWebView drops when `noopener` yields an empty popup URL) is sent
+/// to the Browser instead of replacing X. X links and payment URIs stay scoped to X / the wallet.
 const LINK_SCRIPT: &str = r#"(function(){ var NONCE = '__RIPLEY_NONCE__';
   if (window.top !== window || window.__ripleyXLinks) return; window.__ripleyXLinks = true;
   var isX = function(h){ h = (h||'').toLowerCase(); return h==='x.com'||h==='twitter.com'||/\.(x|twitter)\.com$/.test(h); };
+  var openExt = function(href){ location.href = 'ripley-open:' + encodeURIComponent(href); };
   // the link may sit in a shadow root (XMRadar's tip popup): composedPath sees into open ones.
   // Only real clicks count: a click made by the page's own script (a.click()) is not the user's.
-  document.addEventListener('click', function(e){
-    if (!e.isTrusted || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  var handleLinkEvent = function(e){
+    if (!e.isTrusted || e.defaultPrevented || e.altKey) return;
     var path = e.composedPath ? e.composedPath() : [e.target], a = null;
     for (var i = 0; i < path.length && !a; i++) { var n = path[i]; if (n && n.tagName === 'A' && n.hasAttribute('href')) a = n; }
     if (!a) return;
@@ -208,8 +209,24 @@ const LINK_SCRIPT: &str = r#"(function(){ var NONCE = '__RIPLEY_NONCE__';
     }
     if ((u.protocol !== 'https:' && u.protocol !== 'http:') || isX(u.hostname)) return;
     e.preventDefault(); e.stopPropagation();
-    location.href = 'ripley-open:' + encodeURIComponent(u.href);
-  }, true);
+    openExt(u.href);
+  };
+  document.addEventListener('click', function(e){ if (e.button === 0) handleLinkEvent(e); }, true);
+  document.addEventListener('auxclick', function(e){ if (e.button === 1) handleLinkEvent(e); }, true);
+  var origOpen = window.open;
+  window.open = function(url, target){
+    if (url != null && String(url).trim() !== '') {
+      try {
+        var u = new URL(String(url), location.href);
+        if (u.protocol === 'https:' || u.protocol === 'http:') {
+          if (!isX(u.hostname)) { openExt(u.href); return null; }
+          var tgt = target == null ? '' : String(target).trim();
+          if (!tgt || tgt === '_blank') { location.href = u.href; return null; }
+        }
+      } catch (_) {}
+    }
+    return origOpen ? origOpen.apply(this, arguments) : null;
+  };
 })();"#;
 
 const NO_CONTEXT_MENU: &str = "document.addEventListener('contextmenu',function(e){e.preventDefault();},true);";
@@ -306,6 +323,8 @@ pub async fn xapp_open(
     let nav_nonce = nonce.clone();
     let z = zoom.unwrap_or(1.0);
     let mut b = tauri::WebviewBuilder::new(XAPP_LABEL, tauri::WebviewUrl::External(parsed.clone()))
+        .accept_first_mouse(true)
+        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .initialization_script(NO_CONTEXT_MENU)
         .initialization_script(LINK_SCRIPT.replace("__RIPLEY_NONCE__", &nonce))
         .on_navigation(move |url| match xapp_navigation_route(url, &nav_nonce) {
@@ -429,12 +448,15 @@ pub async fn xapp_open(
         };
         b = b.data_directory(dir);
     }
+    let has_proxy = proxy_url.is_some();
     if let Some(pu) = proxy_url {
         b = b.proxy_url(pu);
     }
     if let Some(c) = bg.as_deref().and_then(parse_rgb) {
         b = b.background_color(c);
     }
+    #[cfg(target_os = "macos")]
+    super::system::reset_macos_datastore_proxy_if_direct(&app, XAPP_STORE_ID, has_proxy).await;
     win.add_child(b, tauri::LogicalPosition::new(x, y), tauri::LogicalSize::new(w, h))
         .map_err(|e| e.to_string())?;
     let created_mode = effective_mode
