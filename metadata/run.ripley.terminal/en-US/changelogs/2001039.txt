@@ -1,0 +1,5 @@
+Ripley Terminal v2.1.39
+
+- Android Lock-Screen Wallpaper Sync: default-on "Also set as lock screen" syncs active wallpapers, daily auto-rotation, skin presets, and vector wallpapers to Android WallpaperManager
+- Nostr Profile & Threads: fix post click-to-open when prior text selections exist, restore X-style pointer cursor on clickable post text, and return to Profile on Back
+- OTA & Light Mode: .onion /ota/* routing on app.ros.rip and crisp light-mode desktop/launcher chrome

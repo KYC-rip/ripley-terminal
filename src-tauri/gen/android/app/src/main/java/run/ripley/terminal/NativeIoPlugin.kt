@@ -3,6 +3,7 @@ package run.ripley.terminal
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.WallpaperManager
 import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -15,6 +16,10 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
@@ -63,6 +68,13 @@ import javax.crypto.spec.GCMParameterSpec
 @InvokeArg class ExportArgs { lateinit var name: String; lateinit var base64: String; var mime: String = "application/octet-stream" }
 @InvokeArg class SecureScreenArgs { var enabled: Boolean = false }
 @InvokeArg class SystemBarsArgs { var light: Boolean = false }
+@InvokeArg class SystemWallpaperArgs {
+  lateinit var filePath: String
+  var fit: String = "cover"
+  var baseColor: String = "#080B14"
+  var target: String = "lock"
+  var deleteAfter: Boolean = false
+}
 @InvokeArg class AppIconArgs { lateinit var iconId: String }
 @InvokeArg class ProxyArgs { var proxyUrl: String? = null }
 @InvokeArg class PinShortcutArgs {
@@ -1890,6 +1902,135 @@ class NativeIoPlugin(private val activity: Activity) : Plugin(activity) {
       }
     } catch (e: Exception) {
       invoke.reject(e.message ?: "Could not open app settings")
+    }
+  }
+
+  private val wallpaperExecutor = Executors.newSingleThreadExecutor()
+
+  private fun parseWallpaperBaseColor(raw: String?): Int {
+    val t = raw?.trim().orEmpty()
+    if (t.isEmpty()) return Color.rgb(8, 11, 20)
+    return try {
+      Color.parseColor(t)
+    } catch (_: Exception) {
+      Color.rgb(8, 11, 20)
+    }
+  }
+
+  @Command fun setSystemWallpaper(invoke: Invoke) {
+    try {
+      val a = invoke.parseArgs(SystemWallpaperArgs::class.java)
+      val file = java.io.File(a.filePath)
+      val appCtx = activity.applicationContext
+      val dm = activity.resources.displayMetrics
+      val screenW = dm.widthPixels.coerceIn(720, 3840)
+      val screenH = dm.heightPixels.coerceIn(720, 3840)
+      val fitMode = a.fit.trim().lowercase(Locale.US)
+      val bgColor = parseWallpaperBaseColor(a.baseColor)
+      val targetMode = a.target.trim().lowercase(Locale.US)
+      val cleanup = a.deleteAfter
+
+      wallpaperExecutor.execute {
+        var srcBmp: Bitmap? = null
+        var outBmp: Bitmap? = null
+        try {
+          if (!file.isFile) {
+            invoke.resolve(JSObject().put("ok", false).put("reason", "missing_file"))
+            return@execute
+          }
+          val wm = WallpaperManager.getInstance(appCtx)
+          if (!wm.isWallpaperSupported || !wm.isSetWallpaperAllowed) {
+            invoke.resolve(JSObject().put("ok", false).put("reason", "not_allowed"))
+            return@execute
+          }
+
+          val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+          BitmapFactory.decodeFile(file.absolutePath, bounds)
+          if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            invoke.resolve(JSObject().put("ok", false).put("reason", "decode_bounds_failed"))
+            return@execute
+          }
+          val maxTarget = maxOf(screenW, screenH) * 2
+          var sample = 1
+          while (bounds.outWidth / (sample * 2) >= maxTarget || bounds.outHeight / (sample * 2) >= maxTarget) {
+            sample *= 2
+          }
+          val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+          }
+          srcBmp = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+          val decoded = srcBmp
+          if (decoded == null || decoded.width <= 0 || decoded.height <= 0) {
+            invoke.resolve(JSObject().put("ok", false).put("reason", "decode_failed"))
+            return@execute
+          }
+
+          outBmp = Bitmap.createBitmap(screenW, screenH, Bitmap.Config.ARGB_8888)
+          val canvas = Canvas(outBmp)
+          canvas.drawColor(bgColor)
+          val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+          val sw = decoded.width.toFloat()
+          val sh = decoded.height.toFloat()
+          val dw = screenW.toFloat()
+          val dh = screenH.toFloat()
+
+          when (fitMode) {
+            "contain" -> {
+              val scale = minOf(dw / sw, dh / sh)
+              val rw = sw * scale
+              val rh = sh * scale
+              val left = (dw - rw) * 0.5f
+              val top = (dh - rh) * 0.5f
+              canvas.drawBitmap(decoded, null, RectF(left, top, left + rw, top + rh), paint)
+            }
+            "center" -> {
+              val left = (dw - sw) * 0.5f
+              val top = (dh - sh) * 0.5f
+              canvas.drawBitmap(decoded, null, RectF(left, top, left + sw, top + sh), paint)
+            }
+            "tile" -> {
+              val stepX = decoded.width.coerceAtLeast(16)
+              val stepY = decoded.height.coerceAtLeast(16)
+              var y = 0
+              while (y < screenH) {
+                var x = 0
+                while (x < screenW) {
+                  canvas.drawBitmap(decoded, x.toFloat(), y.toFloat(), paint)
+                  x += stepX
+                }
+                y += stepY
+              }
+            }
+            else -> {
+              val scale = maxOf(dw / sw, dh / sh)
+              val rw = sw * scale
+              val rh = sh * scale
+              val left = (dw - rw) * 0.5f
+              val top = (dh - rh) * 0.5f
+              canvas.drawBitmap(decoded, null, RectF(left, top, left + rw, top + rh), paint)
+            }
+          }
+
+          val which = when (targetMode) {
+            "system" -> WallpaperManager.FLAG_SYSTEM
+            "both" -> WallpaperManager.FLAG_LOCK or WallpaperManager.FLAG_SYSTEM
+            else -> WallpaperManager.FLAG_LOCK
+          }
+          wm.setBitmap(outBmp, null, true, which)
+          invoke.resolve(JSObject().put("ok", true).put("target", targetMode))
+        } catch (e: Exception) {
+          invoke.reject(e.message ?: "Failed to set Android wallpaper")
+        } finally {
+          try { srcBmp?.recycle() } catch (_: Exception) { }
+          try { outBmp?.recycle() } catch (_: Exception) { }
+          if (cleanup) {
+            try { file.delete() } catch (_: Exception) { }
+          }
+        }
+      }
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Failed to set Android wallpaper")
     }
   }
 }

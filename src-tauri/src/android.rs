@@ -708,6 +708,7 @@ fn android_runtime_status(webview: WebviewWindow) -> Result<RuntimeStatus, Strin
             "notificationListener": true,
             "backgroundLimits": true,
             "immersiveStatusBar": true,
+            "systemWallpaper": true,
             "nativePreferences": true,
             "nativeClipboardText": true,
             "nativeNotifications": true,
@@ -930,6 +931,102 @@ async fn android_dismiss_keyguard(
 ) -> Result<Value, String> {
     require_local(&webview)?;
     run_native_io(&app, "dismissKeyguard", json!({})).await
+}
+
+#[tauri::command]
+async fn android_set_system_wallpaper(
+    app: AppHandle,
+    webview: WebviewWindow,
+    key: Option<String>,
+    rev: Option<u64>,
+    image_base64: Option<String>,
+    fit: Option<String>,
+    base_color: Option<String>,
+    target: Option<String>,
+) -> Result<Value, String> {
+    require_local(&webview)?;
+    let fit_norm = match fit.as_deref().map(str::trim) {
+        Some("contain") => "contain",
+        Some("center") => "center",
+        Some("tile") => "tile",
+        _ => "cover",
+    };
+    let target_norm = match target.as_deref().map(str::trim) {
+        Some("system") => "system",
+        Some("both") => "both",
+        _ => "lock",
+    };
+    let bg = base_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() <= 16 && s.starts_with('#'))
+        .unwrap_or("#080B14");
+
+    if let (Some(k), Some(r)) = (key.as_deref(), rev) {
+        if k.is_empty() || k.len() > 128 {
+            return Err("invalid wallpaper key".into());
+        }
+        match commands::wallpaper::resolve_stored_file(&app, k, r)? {
+            Some(path) => {
+                return run_native_io(
+                    &app,
+                    "setSystemWallpaper",
+                    json!({
+                        "filePath": path.to_string_lossy(),
+                        "fit": fit_norm,
+                        "baseColor": bg,
+                        "target": target_norm,
+                        "deleteAfter": false,
+                    }),
+                )
+                .await;
+            }
+            None if image_base64.is_none() => {
+                return Ok(json!({ "ok": false, "reason": "missing_file" }));
+            }
+            None => {}
+        }
+    }
+
+    let raw_b64 = image_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing wallpaper source".to_string())?;
+    let payload = raw_b64
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw_b64);
+    if payload.len() > 16 * 1024 * 1024 {
+        return Err("wallpaper payload exceeds limit".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|_| "invalid base64 wallpaper payload".to_string())?;
+    if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+        return Err("wallpaper decoded size out of bounds".into());
+    }
+    let cache_dir = paths::cache_dir(&app)?;
+    paths::ensure_app_subdir(&cache_dir).map_err(|e| format!("cache mkdir: {e}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = cache_dir.join(format!("sys-wp-{nonce}.img"));
+    paths::write_atomic_confined(&staging, &bytes, false)?;
+
+    run_native_io(
+        &app,
+        "setSystemWallpaper",
+        json!({
+            "filePath": staging.to_string_lossy(),
+            "fit": fit_norm,
+            "baseColor": bg,
+            "target": target_norm,
+            "deleteAfter": true,
+        }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1992,6 +2089,7 @@ pub fn run() {
             android_open_settings,
             android_set_lock_screen_prefs,
             android_dismiss_keyguard,
+            android_set_system_wallpaper,
             android_list_device_apps,
             android_launch_device_app,
             android_list_device_notifications,

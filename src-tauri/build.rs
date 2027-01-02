@@ -221,6 +221,7 @@ const ANDROID_COMMANDS: &[&str] = &[
     "android_open_settings",
     "android_set_lock_screen_prefs",
     "android_dismiss_keyguard",
+    "android_set_system_wallpaper",
     "android_list_device_apps",
     "android_launch_device_app",
     "android_list_device_notifications",

@@ -35,6 +35,18 @@ fn file_for(app: &AppHandle, key: &str, rev: u64) -> Result<PathBuf, String> {
     Ok(dir(app)?.join(format!("{}.{}.img", sanitize(key), rev)))
 }
 
+/// Resolve an already-saved wallpaper path inside `$APPDATA/wallpapers/` for native host use
+/// (e.g. syncing RipleyOS's active wallpaper to Android's `WallpaperManager`).
+#[cfg(target_os = "android")]
+pub(crate) fn resolve_stored_file(
+    app: &AppHandle,
+    key: &str,
+    rev: u64,
+) -> Result<Option<PathBuf>, String> {
+    let path = file_for(app, key, rev)?;
+    Ok(path.is_file().then_some(path))
+}
+
 /// Remove every stored rev of `key` except `keep` (u64::MAX ⇒ remove all).
 fn prune(app: &AppHandle, key: &str, keep: u64) -> Result<(), String> {
     let stem = sanitize(key);
